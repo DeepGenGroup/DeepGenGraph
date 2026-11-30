@@ -10,6 +10,7 @@ namespace mlir::frisk {
 std::unique_ptr<mlir::Pass> createConvertFriskToBasePass();
 std::unique_ptr<mlir::Pass> createReorderWorkgroupsPass();
 std::unique_ptr<mlir::Pass> createTileAttentionPass();
+std::unique_ptr<mlir::Pass> createBlockLazySoftmaxBasePass(float threshold = 8.0f);
 std::unique_ptr<mlir::Pass> createNormalizeAttentionKLayoutPass();
 std::unique_ptr<mlir::Pass> createPlanWmmaLayoutConversionsPass();
 std::unique_ptr<mlir::Pass> createConvertFriskBaseToThreadLevelIRPass();
@@ -18,8 +19,6 @@ std::unique_ptr<mlir::Pass> createConvertFragmentToThreadIRPass();
 std::unique_ptr<mlir::Pass> createFragmentMaskAddBypassPass();
 std::unique_ptr<mlir::Pass> createFragmentDeferLaneSumPass(
     bool approximate = false, unsigned waveSize = 0);
-std::unique_ptr<mlir::Pass> createFragmentLazySoftmaxBasePass(
-    float threshold = 8.0f, unsigned waveSize = 64);
 std::unique_ptr<mlir::Pass> createFinalizeThreadTilingPass();
 std::unique_ptr<mlir::Pass> createFriskFragIRReorderPass();
 std::unique_ptr<mlir::Pass> createPrefetchFragmentLDSPass(unsigned distance = 0,

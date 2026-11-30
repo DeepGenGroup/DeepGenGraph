@@ -1,4 +1,7 @@
 #include "deepgengraph/Dialect/Frisk/IR/FriskDialect.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/IR/Matchers.h"
 #include "deepgengraph/Dialect/Frisk/IR/FriskInterfaces.cpp.inc"
 
 namespace mlir::frisk {
@@ -12,6 +15,29 @@ bool registerValues(Operation *op) {
 }
 } // namespace
 
+ControlUniformity getControlUniformity(Value value, unsigned depth) {
+  using U = ControlUniformity;
+  if (depth > 64) return U::Unknown;
+  if (matchPattern(value, m_Constant())) return U::Workgroup;
+  auto meet = [](U a, U b) { return static_cast<U>(std::min(int(a), int(b))); };
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    auto loop = dyn_cast<affine::AffineForOp>(arg.getOwner()->getParentOp());
+    if (!loop || arg != loop.getInductionVar()) return U::Unknown;
+    U result = U::Workgroup;
+    for (Value input : loop.getControlOperands()) result = meet(result, getControlUniformity(input, depth + 1));
+    return result;
+  }
+  Operation *op = value.getDefiningOp();
+  if (!op) return U::Unknown;
+  if (isa<WaveAnyOp, SoftmaxRebaseRequiredOp>(op)) return U::Wave;
+  if (isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op)) return U::Workgroup;
+  if (!value.getType().isIntOrIndex() ||
+      (!isa<affine::AffineApplyOp>(op) && op->getName().getDialectNamespace() != "arith")) return U::Unknown;
+  U result = U::Workgroup;
+  for (Value input : op->getOperands()) result = meet(result, getControlUniformity(input, depth + 1));
+  return result;
+}
+
 ExecutionSemantics inferExecutionSemantics(Operation *op) {
   using S = ExecutionScope;
   using K = ScheduleKind;
@@ -21,6 +47,8 @@ ExecutionSemantics inferExecutionSemantics(Operation *op) {
     return {S::Warp, K::MMA, true, true, true};
   if (isa<WaveAnyOp>(op))
     return {S::Warp, K::Compute, true, true, true};
+  if (isa<SoftmaxRebaseRequiredOp>(op))
+    return {S::Warp, K::Compute, registerValues(op), true, true};
   if (isa<GemmOp>(op))
     return {S::Workgroup, K::MMA, registerValues(op), true, true};
   if (auto reduce = dyn_cast<ReduceFragOp>(op)) {

@@ -228,6 +228,14 @@ public:
     auto *op = s.value.getDefiningOp();
     if (!op) return false;
     if (isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op)) return true;
+    if (auto vote = dyn_cast<WaveAnyOp>(op)) return vote.getWaveSize() == wave;
+    if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      auto result = dyn_cast<OpResult>(s.value);
+      if (!result || !uniform({branch.getCondition()}, wave - 1, false, depth + 1)) return false;
+      unsigned index = result.getResultNumber();
+      return uniform({branch.thenYield().getOperand(index), s.element}, group, collectives, depth + 1) &&
+             uniform({branch.elseYield().getOperand(index), s.element}, group, collectives, depth + 1);
+    }
     if (auto reduce = dyn_cast<ReduceFragOp>(op))
       return collectives && reduce.getWarpThreads() == wave &&
              (groupMask(reduce) & group) == group;
@@ -266,13 +274,25 @@ public:
 // Follow every affected component, including dead/overwritten carrier fields.
 // Arithmetic and side effects are endpoints, never transparent aliases.
 bool flowsTo(Slice s, Operation *end, unsigned operand, int64_t element,
-             unsigned &reads, unsigned &budget, unsigned depth = 0) {
+             unsigned &reads, unsigned &budget, unsigned depth = 0,
+             Operation *bypass = nullptr, unsigned bypassOperand = 0,
+             int64_t bypassElement = 0, unsigned *bypassReads = nullptr) {
   if (depth > 512 || !budget) return false;
   --budget;
   for (OpOperand &use : s.value.getUses()) {
     Operation *user = use.getOwner();
     if (user == end && use.getOperandNumber() == operand && s.element == element) {
       ++reads; continue;
+    }
+    if (user == bypass && use.getOperandNumber() == bypassOperand && s.element == bypassElement) {
+      ++*bypassReads; continue;
+    }
+    if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+      auto branch = dyn_cast<scf::IfOp>(yield->getParentOp());
+      if (!branch || !flowsTo({branch.getResult(use.getOperandNumber()), s.element},
+          end, operand, element, reads, budget, depth + 1,
+          bypass, bypassOperand, bypassElement, bypassReads)) return false;
+      continue;
     }
     if (user->getNumResults() != 1) return false;
     Value out = user->getResult(0);
@@ -281,7 +301,8 @@ bool flowsTo(Slice s, Operation *end, unsigned operand, int64_t element,
     for (int64_t i = 0; i < n; ++i) {
       auto input = view({out, i});
       if (!input) return false;
-      if (*input == s && !flowsTo({out, i}, end, operand, element, reads, budget, depth + 1))
+      if (*input == s && !flowsTo({out, i}, end, operand, element, reads, budget, depth + 1,
+          bypass, bypassOperand, bypassElement, bypassReads))
         return false;
     }
   }
@@ -324,7 +345,7 @@ bool safeFunction(func::FuncOp function, unsigned wave) {
       StringRef name = op->getName().getStringRef();
       if (!isa<LoadFragOp, StoreFragOp, ExtractFragOp, InsertFragOp, PackFragOp,
                UnpackFragOp, GemmFragOp, ElementwiseFragOp, BroadcastFragOp,
-               ReduceFragOp, LaneReduceFragOp, ConvertLayoutFragOp, MaskFragOp,
+               ReduceFragOp, LaneReduceFragOp, WaveAnyOp, ConvertLayoutFragOp, MaskFragOp,
                MaskYieldOp, ToThreadTileOp, FromThreadTileOp>(op) &&
           name != "gpu.thread_id" && name != "gpu.block_id" && name != "gpu.block_dim" &&
           name != "gpu.grid_dim" && name != "gpu.lane_id" && name != "gpu.barrier" &&
@@ -403,8 +424,30 @@ std::optional<Candidate> match(Loop loop, unsigned index, Proof &proof, unsigned
             scale = mul; stateOperand = operand; stateElement = old.element; break;
           }
         if (!scale || !onlyFlows(old, update, 1 - side, back.element)) continue;
+      } else if (auto branch = old.value.getDefiningOp<scf::IfOp>()) {
+        if (branch->getBlock() != loop.body ||
+            !proof.uniform({branch.getCondition()}, wave - 1, false)) continue;
+        unsigned index = cast<OpResult>(old.value).getResultNumber();
+        Slice scaled = resolve({branch.thenYield().getOperand(index), old.element});
+        Slice bypass = resolve({branch.elseYield().getOperand(index), old.element});
+        auto *mul = scaled.value.getDefiningOp();
+        if (!(bypass == Slice{state, j}) || !kind(mul, "mul") ||
+            mul->getBlock() != &branch.getThenRegion().front()) continue;
+        for (unsigned operand = 0; operand < 2; ++operand)
+          if (resolve({mul->getOperand(operand), scaled.element}) == Slice{state, j} &&
+              proof.uniform({mul->getOperand(1 - operand), scaled.element}, groupMask(reduce))) {
+            scale = mul; stateOperand = operand; stateElement = scaled.element; break;
+          }
+        unsigned reads = 0, bypassReads = 0, budget = 65536;
+        if (!scale || !onlyFlows(scaled, update, 1 - side, back.element) ||
+            !flowsTo({state, j}, scale, stateOperand, stateElement, reads, budget, 0,
+                     branch.elseYield(), index, old.element, &bypassReads) ||
+            reads != 1 || bypassReads != 1) continue;
+        // Remaining sum/backedge checks are shared below; the state has two
+        // mutually exclusive reads, both proved above.
+        stateOperand = ~0u;
       } else if (!(old == Slice{state, j})) continue;
-      if (!onlyFlows({state, j}, scale ? scale : update, stateOperand, stateElement) ||
+      if ((stateOperand != ~0u && !onlyFlows({state, j}, scale ? scale : update, stateOperand, stateElement)) ||
           !onlyFlows(sum, update, side, back.element) ||
           !onlyFlows(back, loop.body->getTerminator(), index, j)) continue;
       candidate.reduce = reduce;

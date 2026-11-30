@@ -1168,10 +1168,34 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
     // Online softmax carries alpha * O + PV. Only a single-use, row-wise
     // scale is eligible; prove that projecting the C permutation onto rows
     // leaves alpha's lane/register coordinates unchanged before moving it.
+    Value conditionalState;
+    scf::IfOp conditional = carrier.getDefiningOp<scf::IfOp>();
+    frisk::CastOp bypassCast;
     frisk::MulOp scale = carrier.getDefiningOp<frisk::MulOp>();
+    if (conditional) {
+      if (!conditional->hasAttr("frisk.lazy_rebase") ||
+          conditional->getBlock() != loop.getBody() || !carrier.hasOneUse() ||
+          getControlUniformity(conditional.getCondition()) == ControlUniformity::Unknown)
+        continue;
+      unsigned slot = cast<OpResult>(carrier).getResultNumber();
+      scale = conditional.thenYield().getOperand(slot).getDefiningOp<frisk::MulOp>();
+      Value bypass = conditional.elseYield().getOperand(slot);
+      bypassCast = bypass.getDefiningOp<frisk::CastOp>();
+      if (bypassCast) {
+        auto a = dyn_cast<ShapedType>(bypassCast.getOperand().getType());
+        auto b = dyn_cast<ShapedType>(bypass.getType());
+        if (!bypassCast->hasOneUse() || !a || !b || a.getShape() != b.getShape() ||
+            a.getElementType() != b.getElementType()) continue;
+        bypass = bypassCast.getOperand();
+      }
+      if (!scale || !scale->hasOneUse() ||
+          scale->getBlock() != &conditional.getThenRegion().front() ||
+          (scale.getLhs() != bypass && scale.getRhs() != bypass)) continue;
+      conditionalState = carrier;
+    }
     Value alpha;
     if (scale) {
-      if (scale->getBlock() != loop.getBody() || !scale->hasOneUse())
+      if ((!conditional && scale->getBlock() != loop.getBody()) || !scale->hasOneUse())
         continue;
       carrier = scale.getLhs();
       alpha = scale.getRhs();
@@ -1202,6 +1226,8 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
       continue;
     if (llvm::any_of(carrier.getUses(), [&](OpOperand &use) {
           return use.getOwner() != (scale ? scale.getOperation() : recurrence) &&
+                 !(conditional && use.getOwner() == (bypassCast ? bypassCast.getOperation()
+                                                         : conditional.elseYield().getOperation())) &&
                  use.getOwner() != copy &&
                  use.getOwner() != yield;
         }))
@@ -1257,6 +1283,8 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
       if (info.buffer != carrier && info.buffer != writeback &&
           !(seedCast && info.buffer == seedCast->getResult(0)) &&
           !(scale && info.buffer == scale.getResult()) &&
+          !(conditionalState && info.buffer == conditionalState) &&
+          !(bypassCast && info.buffer == bypassCast.getResult()) &&
           !(info.buffer == result && info.op == loop) &&
           !(info.buffer == loop.getInits()[index] && info.op == loop))
         continue;
@@ -2049,6 +2077,71 @@ static FailureOr<Value> materializeElementwiseOperand(
     return failure();
   return broadcastLocalVectorToTile(*casted, resultType, rewriter, loc, resultInfo);
 }
+
+// Lower block control results with explicit layout bridges on BOTH arms.
+// A vector at block level still denotes all logical rows, not lane registers.
+class LazyRebaseIfTiling : public OpConversionPattern<scf::IfOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &b) const override {
+    if (!op->hasAttr("frisk.lazy_rebase") || isTiled(op)) return failure();
+    SmallVector<LowerInfo, 0> layouts;
+    SmallVector<Type> types;
+    for (Value result : op.getResults()) {
+      auto info = findLowerInfoForValue(result, op);
+      if (!info) return b.notifyMatchFailure(op, "missing conditional result layout");
+      auto type = getFullThreadTileType(result, *info);
+      if (failed(type)) return failure();
+      layouts.push_back(*info); types.push_back(*type);
+    }
+    auto next = b.create<scf::IfOp>(op.getLoc(), types, adaptor.getCondition(), true);
+    next->setAttrs(op->getAttrs());
+    markTiled(next, b);
+    for (auto pair : {std::make_pair(&op.getThenRegion(), &next.getThenRegion()),
+                      std::make_pair(&op.getElseRegion(), &next.getElseRegion())}) {
+      b.inlineRegionBefore(*pair.first, *pair.second, pair.second->begin());
+      // Discard the builder's empty region block.
+      b.eraseBlock(&pair.second->back());
+      auto yield = cast<scf::YieldOp>(pair.second->front().getTerminator());
+      b.setInsertionPoint(yield);
+      SmallVector<Value> values;
+      for (auto [i, value] : llvm::enumerate(yield.getOperands()))
+        values.push_back(toThreadTile(value, types[i], layouts[i], b, op.getLoc()));
+      b.replaceOpWithNewOp<scf::YieldOp>(yield, values);
+    }
+    b.setInsertionPointAfter(next);
+    SmallVector<Value> results;
+    for (auto [i, result] : llvm::enumerate(next.getResults()))
+      results.push_back(fromThreadTile(result, op.getResult(i).getType(), layouts[i], b, op.getLoc()));
+    b.replaceOp(op, results);
+    return success();
+  }
+};
+
+class SoftmaxRebaseRequiredTiling : public OpConversionPattern<SoftmaxRebaseRequiredOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(SoftmaxRebaseRequiredOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &b) const override {
+    auto info = findLowerInfoForValue(op.getPeak(), op);
+    if (!info || info->warp_threads != 64 || info->get_block_layout()[1] != 1)
+      return b.notifyMatchFailure(op, "lazy rebasing requires wave64 with wave-owned complete rows");
+    auto type = getFullThreadTileType(op.getPeak(), *info);
+    if (failed(type)) return failure();
+    Value tile = toThreadTile(adaptor.getPeak(), *type, *info, b, op.getLoc());
+    Value peak;
+    for (int64_t r = 0; r < type->getDimSize(0); ++r) {
+      Value scalar = b.create<vector::ExtractOp>(op.getLoc(), tile, ArrayRef<int64_t>{r, 0});
+      peak = peak ? b.create<arith::MaxNumFOp>(op.getLoc(), peak, scalar) : scalar;
+    }
+    Value threshold = b.create<arith::ConstantOp>(op.getLoc(), op.getThresholdAttr());
+    Value over = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OGT, peak, threshold);
+    Value any = b.create<WaveAnyOp>(op.getLoc(), b.getI1Type(), over, 64);
+    b.replaceOpWithNewOp<arith::OrIOp>(op, adaptor.getFirst(), any);
+    return success();
+  }
+};
 
 // add/sub/mul/div 共用的重写模板：查询结果 LowerInfo -> 推导线程形状 ->
 // 物化两端线程操作数 -> 逐 fragment 创建 arith 向量计算 ->
@@ -2850,6 +2943,40 @@ static bool forwardReductionTemporary(frisk::ReduceOp op, Value result,
   if (!isa_and_nonnull<frisk::AllocBufferOp, memref::AllocOp>(allocation) ||
       cast<MemRefType>(dst.getType()).getMemorySpaceAsInt() != int(friskMs::Shared))
     return false;
+  // A lazy-rebase predicate and nested pure branches read one dominating
+  // reduction. Preserve that SSA value instead of storing it to LDS and
+  // reloading under a wave-uniform (not workgroup-uniform) branch.
+  if (llvm::any_of(dst.getUsers(), [](Operation *u) { return isa<SoftmaxRebaseRequiredOp>(u); })) {
+    SmallVector<OpOperand *> readers;
+    SmallVector<LowerInfo, 0> targets;
+    auto type = cast<VectorType>(result.getType());
+    auto blockType = cast<ShapedType>(dst.getType());
+    auto function = op->getParentOfType<func::FuncOp>();
+    auto threads = function->getAttrOfType<IntegerAttr>("thread_num");
+    for (OpOperand &use : dst.getUses()) {
+      Operation *reader = use.getOwner();
+      if (reader == op && use.getOperandNumber() == 1) continue;
+      if (!reader->hasTrait<ComputedTile>() && !isa<SoftmaxRebaseRequiredOp>(reader)) return false;
+      Operation *root = reader;
+      while (root->getBlock() != op->getBlock()) {
+        root = root->getParentOp();
+        if (!root || !isa<scf::IfOp>(root)) return false;
+      }
+      if (!op->isBeforeInBlock(root)) return false;
+      auto target = findLowerInfoForValue(dst, reader);
+      auto targetType = target ? getFullThreadTileType(dst, *target) : FailureOr<VectorType>(failure());
+      if (!threads || !target || failed(targetType) || *targetType != type ||
+          !sameThreadTileCoordinates(effectiveThreadTileMap(resultInfo, blockType, type, op.getContext()),
+                                     effectiveThreadTileMap(*target, blockType, type, op.getContext()),
+                                     type, threads.getInt())) return false;
+      readers.push_back(&use); targets.push_back(*target);
+    }
+    for (auto [use, target] : llvm::zip(readers, targets)) {
+      Value value = fromThreadTile(result, dst.getType(), target, rewriter, op.getLoc());
+      rewriter.modifyOpInPlace(use->getOwner(), [&] { use->set(value); });
+    }
+    return true;
+  }
   struct LocalPair {
     frisk::ReduceOp writer;
     SmallVector<OpOperand *> readers;
@@ -4097,12 +4224,14 @@ public:
 // 列举本阶段需要处理的 block 级 op，供预扫描和 ConversionTarget 共用。
 // 普通控制流和已生成的线程计算不属于这份待转换列表。
 static bool isBlockTileOperation(Operation *op) {
+  if (auto branch = dyn_cast<scf::IfOp>(op))
+    return branch->hasAttr("frisk.lazy_rebase");
   if (auto read = dyn_cast<frisk::ReadMatrixFromShmOp>(op))
     return read.isBlockForm();
   return isa<frisk::GemmOp, frisk::MaskOp, frisk::AddOp, frisk::SubOp, frisk::MaxOp,
       frisk::MulOp, frisk::DivOp, frisk::Exp2Op, frisk::CastOp, frisk::CopyOp,
       frisk::CopyToRegOp, frisk::FillOp, frisk::ZeroOp, frisk::ReduceOp,
-      frisk::BlockOp, frisk::ConvertLayoutOp, frisk::AllocBufferOp>(op);
+      frisk::BlockOp, frisk::ConvertLayoutOp, frisk::AllocBufferOp, SoftmaxRebaseRequiredOp>(op);
 }
 
 // Fold ToThreadTile(FromThreadTile(threadTile)) without changing block-level
@@ -4410,6 +4539,7 @@ public:
       return !isBlockTileOperation(op) || isTiled(op);
     });
     RewritePatternSet patterns(context);
+    patterns.add<LazyRebaseIfTiling, SoftmaxRebaseRequiredTiling>(context);
     patterns.add<MaskOpTiling>(context, uniformMasks, fuseMaskAdd, causalMask);
     patterns.add<ReadMatrixFromShmOpTiling, GemmOpTiling, Exp2OpTiling, CastOpTiling, FillOpTiling,
         ZeroOpTiling, AllocBufferOpTiling, CopyOpTiling, CopyToRegOpTiling,
@@ -5214,6 +5344,16 @@ public:
     auto load = dyn_cast<LoadFragOp>(op);
     auto to = dyn_cast<ToThreadTileOp>(op);
     if (!load && !to) return failure();
+    if (to) {
+      Attribute attr;
+      if (matchPattern(to.getBlockTile(), m_Constant(&attr)))
+        if (auto dense = dyn_cast<DenseElementsAttr>(attr); dense && dense.isSplat())
+          if (auto type = dyn_cast<VectorType>(to.getType())) {
+            b.replaceOpWithNewOp<arith::ConstantOp>(to, type,
+                DenseElementsAttr::get(type, dense.getSplatValue<Attribute>()));
+            return success();
+          }
+    }
     Value source = load ? load.getSource() : to.getBlockTile();
     auto tile = dyn_cast<VectorType>(load ? load.getTileType() : to.getResult().getType());
     auto block = dyn_cast<ShapedType>(source.getType());
@@ -5282,10 +5422,134 @@ LogicalResult normalizeTypedFragmentIR(func::FuncOp kernel) {
   if (failed(applyPatternsGreedily(kernel, std::move(patterns)))) return failure();
   foldThreadTilePairs(kernel);
   eraseTriviallyDeadOps(kernel);
+  bool safe = true;
+  kernel.walk([&](scf::IfOp branch) {
+    if (!branch->hasAttr("frisk.lazy_rebase")) return;
+    auto uniformity = getControlUniformity(branch.getCondition());
+    if (uniformity == ControlUniformity::Unknown) {
+      branch.emitError("lazy rebase requires proven wave-uniform control"); safe = false;
+    }
+    OpBuilder b(branch);
+    branch->setAttr("frisk.block_uniform", b.getBoolAttr(uniformity == ControlUniformity::Workgroup));
+    branch->setAttr("frisk.wave_uniform", b.getBoolAttr(uniformity != ControlUniformity::Unknown));
+    branch.walk([&](Operation *op) {
+      if (isa<scf::IfOp, scf::YieldOp, affine::AffineForOp, affine::AffineYieldOp>(op)) return;
+      if (!isOrdinaryRegisterComputation(op)) {
+        op->emitError("lazy rebase conditional must contain only register computation: ") << op->getName(); safe = false;
+      }
+    });
+  });
+  if (!safe) return failure();
+  // The small first-iteration choices are pure register computations now.
+  // Flatten only proven workgroup-uniform choices nested in a lazy rebase;
+  // preserve the outer wave vote so the common path still skips rescaling.
+  SmallVector<scf::IfOp> choices;
+  kernel.walk<WalkOrder::PostOrder>([&](scf::IfOp branch) {
+    auto parent = branch->getParentOfType<scf::IfOp>();
+    // Canonicalization may merge the delta/alpha ifs and drop their markers.
+    if (!parent || !parent->hasAttr("frisk.lazy_rebase") || !branch.getNumResults() ||
+        getControlUniformity(branch.getCondition()) != ControlUniformity::Workgroup ||
+        !llvm::all_of(branch.getResultTypes(), [](Type t) { return isa<VectorType>(t); }))
+      return;
+    bool pure = true;
+    branch.walk([&](Operation *op) {
+      if (op == branch || isa<scf::YieldOp, affine::AffineYieldOp>(op)) return;
+      if (auto loop = dyn_cast<affine::AffineForOp>(op)) {
+        if (!loop.hasConstantBounds()) pure = false;
+        return;
+      }
+      if (!isOrdinaryRegisterComputation(op)) pure = false;
+    });
+    if (pure) choices.push_back(branch);
+  });
+  for (auto branch : choices) {
+    auto thenYield = cast<scf::YieldOp>(branch.getThenRegion().front().getTerminator());
+    auto elseYield = cast<scf::YieldOp>(branch.getElseRegion().front().getTerminator());
+    for (Block *arm : {thenYield->getBlock(), elseYield->getBlock()})
+      for (Operation &op : llvm::make_early_inc_range(arm->without_terminator()))
+        op.moveBefore(branch);
+    OpBuilder b(branch);
+    for (auto [result, yes, no] : llvm::zip(branch.getResults(), thenYield.getOperands(), elseYield.getOperands()))
+      result.replaceAllUsesWith(b.create<arith::SelectOp>(branch.getLoc(), branch.getCondition(), yes, no));
+    branch.erase();
+  }
   return success();
 }
 
 namespace {
+// Keep optional score rescaling at the register-fragment granularity. A wide
+// vector PHI otherwise forces LLVM to assemble the unmodified score tile in a
+// separate fast block. AMDGPU structurization then adds a Flow branch even
+// though that arm performs no arithmetic. Only change the SSA representation:
+// all computations, memory operations and the wave predicate stay in place.
+// Keep loop-carried O/L/base aggregates intact: splitting those would instead
+// introduce state-extraction instructions on the fast edge.
+static void splitLazyRebaseScores(func::FuncOp kernel) {
+  SmallVector<scf::IfOp> branches;
+  auto wide = [](Type type) {
+    auto vector = dyn_cast<VectorType>(type);
+    return vector && !vector.isScalable() && vector.getElementType().isF32() &&
+           vector.getNumElements() > 4;
+  };
+  kernel.walk<WalkOrder::PostOrder>([&](scf::IfOp branch) {
+    auto score = branch->getAttrOfType<IntegerAttr>("frisk.lazy_rebase_score");
+    if (branch->hasAttr("frisk.lazy_rebase") && score && score.getInt() >= 0 &&
+        uint64_t(score.getInt()) < branch.getNumResults() &&
+        wide(branch.getResult(score.getInt()).getType())) branches.push_back(branch);
+  });
+  for (auto branch : branches) {
+    OpBuilder b(branch);
+    auto loc = branch.getLoc();
+    unsigned scoreIndex = branch->getAttrOfType<IntegerAttr>("frisk.lazy_rebase_score").getInt();
+    SmallVector<Type> types;
+    for (auto [i, type] : llvm::enumerate(branch.getResultTypes())) {
+      if (i != scoreIndex) { types.push_back(type); continue; }
+      auto vector = cast<VectorType>(type);
+      for (int64_t i = 0; i < vector.getNumElements(); i += 4)
+        types.push_back(VectorType::get({std::min<int64_t>(4, vector.getNumElements() - i)},
+                                       vector.getElementType()));
+    }
+    auto next = b.create<scf::IfOp>(loc, types, branch.getCondition(), true);
+    next->setAttrs(branch->getAttrs());
+    next->removeAttr("frisk.lazy_rebase_score");
+    next.getThenRegion().takeBody(branch.getThenRegion());
+    next.getElseRegion().takeBody(branch.getElseRegion());
+    for (Region *region : {&next.getThenRegion(), &next.getElseRegion()}) {
+      auto yield = cast<scf::YieldOp>(region->front().getTerminator());
+      b.setInsertionPoint(yield);
+      SmallVector<Value> values;
+      for (auto [i, value] : llvm::enumerate(yield.getOperands())) {
+        if (i != scoreIndex) { values.push_back(value); continue; }
+        auto vector = cast<VectorType>(value.getType());
+        int64_t count = vector.getNumElements();
+        Value flat = b.create<vector::ShapeCastOp>(loc,
+            VectorType::get({count}, vector.getElementType()), value);
+        for (int64_t i = 0; i < count; i += 4)
+          values.push_back(b.create<vector::ExtractStridedSliceOp>(loc, flat,
+              ArrayRef<int64_t>{i}, ArrayRef<int64_t>{std::min<int64_t>(4, count - i)},
+              ArrayRef<int64_t>{1}));
+      }
+      b.create<scf::YieldOp>(loc, values);
+      yield.erase();
+    }
+    b.setInsertionPointAfter(next);
+    unsigned index = 0;
+    for (auto [i, result] : llvm::enumerate(branch.getResults())) {
+      if (i != scoreIndex) {
+        result.replaceAllUsesWith(next.getResult(index++)); continue;
+      }
+      auto vector = cast<VectorType>(result.getType());
+      auto flatType = VectorType::get({vector.getNumElements()}, vector.getElementType());
+      Value flat = b.create<arith::ConstantOp>(loc, flatType, b.getZeroAttr(flatType));
+      for (int64_t i = 0; i < vector.getNumElements(); i += 4)
+        flat = b.create<vector::InsertStridedSliceOp>(loc, next.getResult(index++), flat,
+            ArrayRef<int64_t>{i}, ArrayRef<int64_t>{1});
+      result.replaceAllUsesWith(b.create<vector::ShapeCastOp>(loc, vector, flat));
+    }
+    branch.erase();
+  }
+}
+
 // Pass: ConvertFragmentToThreadIR（convert-fragment-to-thread）   优化汇总.py 第 13 项，thread 阶段
 // 作用：把 typed fragment IR 落到线程级 IR。fragment 类型变成寄存器 vector，语义 op 变成实际运算：
 //   load_frag        -> to_thread_tile + 切片
@@ -5528,6 +5792,7 @@ public:
       if (result) op->getResult(0).replaceAllUsesWith(result);
       op->erase();
     }
+    splitLazyRebaseScores(kernel);
     foldThreadTilePairs(kernel);
     eraseTriviallyDeadOps(kernel);
     llvm::errs() << "Fragment -> thread: " << loads << " loads, " << stores

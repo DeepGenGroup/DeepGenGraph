@@ -300,6 +300,20 @@ def online_softmax_kernel(kernel, bm, bn, d):
     yields = "%nextO, %nextL"
     kernel = replace_once(kernel, rf"scf.yield {re.escape(yields)} : ([^\n]+)",
                           f"scf.yield {yields}, %nextM : " + r"\1, " + row)
+    # Semantic hints survive tensor -> block lowering. They identify candidates;
+    # the optimizing pass still verifies the complete recurrence and its uses.
+    roles = {"nextM": "running_max", "shifted": "score_shift",
+             "maxDelta": "rescale_exponent", "alpha": "rescale",
+             "scaledL": "scale_sum", "scaledO": "scale_output",
+             "weights": "weights"}
+    for name, role in roles.items():
+        marker = f'{{frisk.online_softmax = "exp2-v1", frisk.softmax_role = "{role}"}}'
+        if name == "nextM":
+            kernel = replace_once(kernel, r"(%nextM = deepgengraph.reduce[^\n]*op = MAX)",
+                                  lambda m: m[0] + " " + marker)
+        else:
+            kernel = replace_once(kernel, rf"(%{name} = deepgengraph\.\w+[^\n]*?)( : )",
+                                  lambda m: m[1] + " " + marker + m[2])
     return kernel
 
 

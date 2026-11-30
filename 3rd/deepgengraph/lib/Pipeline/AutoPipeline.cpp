@@ -28,10 +28,19 @@ using namespace mlir;
 
 namespace {
 constexpr StringLiteral hintName = "frisk.pipeline_hint";
-
+/*
+| 字段 | 含义 |
+|---|---|
+| `op` | 原始搬运操作，即 `CopyOp` 或 `AsyncCopyGmToShmOp` |
+| `source` | 原始源数据视图，指向 global memory 中待搬运的 tile |
+| `buffer` | 原始目标缓冲区，位于 shared memory |
+| `alloc` | 创建 `buffer` 的 `AllocBufferOp`，后续以它为模板分配多个缓冲区 |
+| `handles` | 用来访问这份目标数据的 SSA 值，包括 `buffer`，以及 `CopyOp` 返回的数据句柄（如果存在） |
+| `slots` | 流水线改造后创建的多个 shared memory 缓冲区，数量为 `stages`，供各轮循环交替使用 |
+*/
 struct Transfer {
   Operation *op;
-  Value source, buffer;
+  Value source, buffer; 
   frisk::AllocBufferOp alloc;
   SmallVector<Value> handles;
   SmallVector<Value> slots;
@@ -72,13 +81,16 @@ private:
   DenseSet<Operation *> producers, allocations, addresses, waits;
   DenseSet<Value> rotated;
 };
-
+// 检查预取源地址能否提前计算，并收集需要复制的地址计算操作到 addresses 集合。
 bool PrefetchLoop::address(Value value) {
+  // loop 循环变量
   if (value == loop.getInductionVar())
     return true;
+  // 属于loop的 blockArg
   if (auto arg = dyn_cast<BlockArgument>(value))
     return arg.getOwner() != loop.getBody();
   Operation *def = value.getDefiningOp();
+  // 定义位置不在 loop里
   if (!loop->isAncestor(def))
     return true;
   if (def->getBlock() != loop.getBody() || def->getNumRegions() ||
@@ -158,7 +170,9 @@ bool PrefetchLoop::safeEffects(Operation *op) {
   return true;
 }
 
+// 对loop 分析，能否按 stages 做pipeline化
 bool PrefetchLoop::analyze() {
+  // 递归向上查找，如果已有 pipeline.order 规划了，则直接拒绝
   for (Operation *parent = loop; parent && !isa<func::FuncOp>(parent);
        parent = parent->getParentOp())
     if (parent->hasAttr("pipeline.stage") || parent->hasAttr("pipeline.order") ||
@@ -172,6 +186,7 @@ bool PrefetchLoop::analyze() {
     return reject("stage distance times loop step overflows");
   if (stages > 64)
     return reject("more than 64 stages exceeds the prefetch code-size budget");
+  // 不支持 memref 作为 loop-carried 
   for (Type type : loop.getResultTypes())
     if (isa<BaseMemRefType>(type))
       return reject("memref loop-carried aliases are not supported");
@@ -201,17 +216,22 @@ bool PrefetchLoop::analyze() {
     } else {
       continue;
     }
+    // 得到 copy asynccopy 的 src dst类型
     auto src = dyn_cast<MemRefType>(source.getType());
     auto dst = dyn_cast<MemRefType>(destination.getType());
+    // 要求：src=global, dst=shm. src dst 形状必须一致，且静态形状。元素类型一致
     if (!src || !dst || src.getMemorySpaceAsInt() != 1 ||
         dst.getMemorySpaceAsInt() != 3 || !src.hasStaticShape() ||
         src.getShape() != dst.getShape() ||
         src.getElementType() != dst.getElementType())
       continue;
+    // 寻找dst的 allocBufferOp，定义位置必须位于 loop内。且在 rotated 里无记录
     auto alloc = destination.getDefiningOp<frisk::AllocBufferOp>();
     if (!alloc || alloc->getBlock() != loop.getBody() ||
         !rotated.insert(destination).second)
       return reject("prefetch destination must have one writer and be allocated in the loop");
+    // source的addr 必须可被计算
+    // iv可以，但是loop-carried value不行。因为不可预测（依赖前一轮结果）
     if (!address(source))
       return reject("prefetch address depends on a loop-carried value or non-speculatable operation");
     Transfer transfer{&op, source, destination, alloc, {destination}, {}};
@@ -229,6 +249,7 @@ bool PrefetchLoop::analyze() {
   for (auto &transfer : transfers) {
     SmallVector<Operation *> consumers;
     SmallVector<Operation *> ready;
+    // 对每个数据的读取句柄（alias），收集 consumers
     for (Value handle : transfer.handles)
       for (OpOperand &use : handle.getUses()) {
         Operation *user = use.getOwner();
@@ -246,6 +267,7 @@ bool PrefetchLoop::analyze() {
       }
     if (consumers.empty())
       return reject("prefetch storage has no direct consumer");
+    // asyncCopy 返回一个异步token。需要 WaitBufferReadyOp 等待这个任务完成
     if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(transfer.op)) {
       for (Operation *user : copy.getToken().getUsers()) {
         if (!isa<frisk::WaitBufferReadyOp>(user) || user->getBlock() != loop.getBody())
@@ -267,7 +289,7 @@ bool PrefetchLoop::analyze() {
       return reject("unknown effects, external writes, or unsupported synchronization in loop");
   return true;
 }
-
+// 创建一个loop lb ub的op
 Value PrefetchLoop::bound(OpBuilder &b, bool lower) {
   auto map = lower ? loop.getLowerBoundMap() : loop.getUpperBoundMap();
   auto operands = lower ? loop.getLowerBoundOperands() : loop.getUpperBoundOperands();
@@ -350,6 +372,7 @@ void PrefetchLoop::build() {
   auto loc = loop.getLoc();
   Value lb = bound(b, true), ub = bound(b, false);
   for (auto &transfer : transfers)
+    // 创建alloc的slots。直接clone
     for (int64_t i = 0; i < stages; ++i) {
       auto *alloc = b.clone(*transfer.alloc);
       alloc->setAttr("pipeline_slot", b.getI64IntegerAttr(i));
@@ -677,6 +700,31 @@ static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
   return success();
 }
 
+// Block lazy rebasing introduces register-tile conditionals before this plan.
+// Leave them at their original position; only prove that advancing a DMA read
+// cannot cross a write, synchronization or another scheduled task. In this IR
+// elementwise ops may still return memrefs denoting fresh computed tiles.
+static bool readOnlyTileConditional(Operation *op) {
+  using namespace frisk;
+  using namespace pipeline;
+  if (!isa<scf::IfOp>(op)) return false;
+  for (Region &region : op->getRegions())
+    for (Block &block : region)
+      for (Operation &nested : block) {
+        if (hasAnyScheduleAttr(&nested) || nested.hasAttr(crossIterationIssueAttr) ||
+            nested.hasAttr(crossIterationAnchorAttr)) return false;
+        if (isa<scf::IfOp>(nested)) {
+          if (!readOnlyTileConditional(&nested)) return false;
+          continue;
+        }
+        if (nested.getNumRegions()) return false;
+        if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp>(nested))
+          continue;
+        if (!isOrdinaryRegisterComputation(&nested)) return false;
+      }
+  return true;
+}
+
 static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
   using namespace frisk;
   using namespace pipeline;
@@ -716,7 +764,12 @@ static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
   WaitBufferReadyOp openingReady, tailReady;
   for (Operation &op : *body) {
     if (hasAnyScheduleAttr(&op) || op.hasAttr(crossIterationIssueAttr) ||
-        op.hasAttr(crossIterationAnchorAttr) || op.getNumRegions()) return;
+        op.hasAttr(crossIterationAnchorAttr)) return;
+    if (readOnlyTileConditional(&op)) continue;
+    if (op.getNumRegions()) return;
+    // This vote only reads the current peak. It stays in the consumer
+    // iteration and does not authorize conditional DMA or barriers.
+    if (isa<SoftmaxRebaseRequiredOp>(op)) continue;
     if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op)) {
       auto alloc = copy.getDst().getDefiningOp<AllocBufferOp>();
       auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
@@ -784,13 +837,14 @@ static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
 
 struct AutoPipelinePass : pipeline::impl::AutoPipelineBase<AutoPipelinePass> {
   void runOnOperation() override {
-    SmallVector<std::pair<Operation *, int64_t>> hints;
+    SmallVector<std::pair<Operation *, int64_t>> hints;  // op:stages 数目
     if ((doubleBuffer || crossIteration) && failed(exposeMarkedInnerLoops(getOperation()))) {
       signalPassFailure();
       return;
     }
     bool invalid = false;
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
+      // frisk.pipeline_hint 属性检查，值代表 stages
       auto hint = op->getAttr(hintName);
       if (!hint)
         return;
@@ -817,6 +871,7 @@ struct AutoPipelinePass : pipeline::impl::AutoPipelineBase<AutoPipelinePass> {
       if (stages == 1)
         continue;
       auto loop = dyn_cast<affine::AffineForOp>(op);
+      // 非 affineFor 直接跳过
       if (!loop) {
         op->emitRemark("automatic pipeline skipped: requires a Frisk Base affine.for");
         continue;

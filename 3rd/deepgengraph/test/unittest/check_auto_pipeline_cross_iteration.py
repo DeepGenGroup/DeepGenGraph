@@ -73,6 +73,28 @@ def main():
     check(base.replace('affine.for %bn = 0 to 4', 'affine.for %bn = 0 to %tid'), 0, v=0)
     check(base.replace('%other[(%bn * 32), %kk]', '%other[0, %kk]'), 0)
     check(base.replace('%src0 =', '"test.unknown"() : () -> ()\n%src0 ='), 0)
+    # Early lazy rebasing must not disable the K0 contract. Its branch stays
+    # in this iteration; only read-only tile arithmetic may be crossed.
+    conditional = '''
+%first = arith.cmpi eq, %bn, %zero : index
+%peak = arith.constant dense<0.0> : vector<32x1xf32>
+%take = frisk.softmax_rebase_required %peak, %first {threshold = 8.0 : f32} : vector<32x1xf32>
+%rescaled = scf.if %take -> (memref<32x32xf32>) {
+  %factor = scf.if %first -> (memref<32x32xf32>) {
+    scf.yield %acc : memref<32x32xf32>
+  } else {
+    %sum = frisk.add %acc, %acc : memref<32x32xf32>, memref<32x32xf32> -> memref<32x32xf32>
+    scf.yield %sum : memref<32x32xf32>
+  }
+  scf.yield %factor : memref<32x32xf32>
+} else { scf.yield %acc : memref<32x32xf32> }
+'''
+    def with_conditional(body):
+        return base.replace('%src0 =', body + '\n%src0 =')
+    check(with_conditional(conditional), 1)
+    for effect in ('gpu.barrier', '"test.unknown"() : () -> ()',
+                   'frisk.copy %acc to %acc [affine_map<() -> (2)>] : memref<32x32xf32>, memref<32x32xf32>'):
+        check(with_conditional(conditional.replace('%sum =', effect + '\n%sum =')), 0)
     check(base.replace('%src0 =', '%z = arith.constant 0.0 : f16\nmemref.store %z, %other[%zero, %zero] : memref<128x128xf16, 1>\n%src0 ='), 0)
     check(base.replace('%pv3 = frisk.gemm(%a, %buf3, %acc)', '%pv3 = frisk.gemm(%buf3, %a, %acc)'), 0, v=3)
     legacy = base.replace('%qk = affine.for', '%init = frisk.cast %acc : memref<32x32xf32> -> vector<32x32xf32>\n%qk = affine.for')

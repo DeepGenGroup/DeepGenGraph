@@ -58,12 +58,12 @@ module {
         %kTile = deepgengraph_triton.block_load %kPtr : (!deepgengraph_triton<block_ptr{tensor<128x128xf16>}>) -> tensor<128x128xf16>
         %qScaled = deepgengraph.mul %qTile, %scale : (tensor<128x128xf16>, tensor<1xf16>) -> tensor<128x128xf16>
         %qk = deepgengraph.precise_dot_op %qScaled, %kTile, acc = f32 : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
-        %nextM = deepgengraph.reduce(%qk, init = %accM), dim = 1, op = MAX, keep_dim = true : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
-        %shifted = deepgengraph.sub %qk, %nextM : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
-        %maxDelta = deepgengraph.sub %accM, %nextM : (tensor<128x1xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
-        %alpha = deepgengraph.exp2 %maxDelta : (tensor<128x1xf32>) -> tensor<128x1xf32>
-        %scaledL = deepgengraph.mul %accL, %alpha : (tensor<128x1xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
-        %weights = deepgengraph.exp2 %shifted : (tensor<128x128xf32>) -> tensor<128x128xf32>
+        %nextM = deepgengraph.reduce(%qk, init = %accM), dim = 1, op = MAX {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "running_max"}, keep_dim = true : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
+        %shifted = deepgengraph.sub %qk, %nextM {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "score_shift"} : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
+        %maxDelta = deepgengraph.sub %accM, %nextM {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "rescale_exponent"} : (tensor<128x1xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
+        %alpha = deepgengraph.exp2 %maxDelta {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "rescale"} : (tensor<128x1xf32>) -> tensor<128x1xf32>
+        %scaledL = deepgengraph.mul %accL, %alpha {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "scale_sum"} : (tensor<128x1xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
+        %weights = deepgengraph.exp2 %shifted {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "weights"} : (tensor<128x128xf32>) -> tensor<128x128xf32>
         %nextL = deepgengraph.reduce(%weights, init = %scaledL), dim = 1, op = ADD, keep_dim = true : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
         %p = deepgengraph.convert %weights, type = f16 : (tensor<128x128xf32>) -> tensor<128x128xf16>
         %vRowOffset = arith.muli %n, %cD : index
@@ -71,7 +71,7 @@ module {
         %vPtr = deepgengraph_triton.block_ptr_of base = %argV, base_offset = %vTileOffset, shape = [4096, 128], stride = [4096, 1], offset = [0, 0], block_shape = [128, 128], order = [1, 0] : (!deepgengraph_triton.ptr<tensor<1x4096x32x128xf16>>, index) -> !deepgengraph_triton<block_ptr{tensor<128x128xf16>}>
         %vTile = deepgengraph_triton.block_load %vPtr : (!deepgengraph_triton<block_ptr{tensor<128x128xf16>}>) -> tensor<128x128xf16>
         %partialO = deepgengraph.precise_dot_op %p, %vTile, acc = f32 : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
-        %scaledO = deepgengraph.mul %accO, %alpha : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
+        %scaledO = deepgengraph.mul %accO, %alpha {frisk.online_softmax = "exp2-v1", frisk.softmax_role = "scale_output"} : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
         %nextO = deepgengraph.add %scaledO, %partialO : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
         scf.yield %nextO, %nextL, %nextM : tensor<128x128xf32>, tensor<128x1xf32>, tensor<128x1xf32>
       }

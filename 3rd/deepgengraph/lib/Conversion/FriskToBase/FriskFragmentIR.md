@@ -135,24 +135,64 @@ fragment 访存和循环累加。non-causal 完整导出与调优命令位于
 
 ## Fragment 层提前优化（2026-11-03）
 
-`frisk-fragment-lazy-softmax-base` 在旧启发式路径的 fragment 调度前改写
-online-softmax 递推。MyTest 的 `--lazy-softmax-base=T` 使用此入口，
-不再在调度之后调用 ThreadLazySoftmaxBase；独立 ThreadIR pass 保留作兼容。
-该变换在 lane-sum deferral 后运行，CP-SAT 路径保持禁用。
+`MyTest --lazy-softmax-base=T` 现在在 `frisk-tile-attention` 和第二次
+`frisk-op-fuse` 之后、异步搬运/流水调度之前运行 `frisk-block-lazy-softmax-base`。
+CP-SAT 路径不启用此入口，strict 模式不执行变换。独立的 fragment/thread
+lazy-softmax pass 保留作兼容和对照，MyTest 不再调用它们。
 
-状态保存 `-B`，首个 QK 累加器以行基准播种；首轮或 wave 内任意行的
-`peak(S-B)>T` 时才平移 scores、缩放旧 O/L 并更新基准。`frisk.wave_any`
-显式表示 wave64 collective 和调度边界，在 fragment-to-thread 时降低成
-ballot；条件区域只含寄存器计算。归约、GEMM、访存和同步留在区域外。
-实际 QK/load 循环保留；有界展开只发生在一次性分析副本中，用于检查逐元素
-递推、完整行覆盖和状态逃逸。证明失败时连规范化都不会提交。
+输入生成器 `generate_attention_ir.py` 为 online-softmax 的 MAX、score shift、
+alpha 和 L/O 缩放等节点添加 `frisk.online_softmax = "exp2-v1"` 与
+`frisk.softmax_role`。tensor 到 block lowering 显式传递这些候选标记；带 init
+的 MAX 归约将 running-max 角色传给合并 init 的 `frisk.max`。标记不是合法性
+证明，也不会自行启用近似优化。未标记、未知版本或验证失败的输入不改写。
 
-当前支持 f32、wave64、16x16x16 f16 MMAC 的行布局、零 O/L 初值和
-不逃逸的 `-inf` running-max 初值；不支持 mask/bias、部分缩放或未知使用。
-这是显式启用的浮点变换，不保证逐位一致。阈值范围为 `(0,15]`。
-回归：`python3 3rd/deepgengraph/test/unittest/check_fragment_lazy_softmax_base.py`，
-覆盖旧 pipeline、调度前命中、保留 GEMM 循环、拒绝条件、LLVM/O3 验证以及
-数学模型下的数值执行；GPU 性能与异步时序仍需在目标设备实测。
+Block pass 验证外层 key 递推、零 L/O 初值、不逃逸的 -inf max 初值、完整
+列块缩放、exp2 权重、sum/PV 更新与出口 O/L 归一化。支持裸 QK 和加法 mask；
+未知 bias、额外可观察状态及不受支持的 QK 累加链保守跳过。状态改存 `-B`，
+只把 QK K 循环初值改成广播的 `-B`，每个后续 K 块继续使用前一累加结果。
+所有 O 列块和 L 共用重缩放决策。事务式改写在副本中验证后提交。
+
+变换立即生成 `scf.if`。条件由 block op `frisk.softmax_rebase_required`
+表示：首轮必取慢路径，否则按照布局确定的 wave 行组检查 `peak(S-B)>T`。
+每个行组可独立改变表示基准，因此该条件不是 workgroup-wide any。
+首轮 delta 取实际 peak（包括负数），旧状态缩放因子取 1；后续 delta 取
+`max(peak,0)`、alpha 取 `exp2(-delta)`。未触发时直接返回原 scores/L/O/B。
+归约、GEMM、访存与同步均在条件区域外。
+
+`frisk.block_uniform` / `frisk.wave_uniform` 是输出的分析提示：首轮条件为
+true/true，重缩放条件为 false/true。`getControlUniformity` 从实际 SSA、
+循环边界和 collective 语义推导范围，不接受任意属性作为证明。后续不得
+根据 wave-uniform 条件移动 workgroup barrier 或 LDS 通信进分支。
+
+block-to-fragment lowering 将条件结果及两臂 yield 按各自逻辑布局转换为
+线程 vector，并在此阶段把谓词变成局部行比较、`frisk.wave_any` 和 first 的
+逻辑或。当前要求 wave64、完整行由单个 wave 所有；wave_any 到 thread 阶段
+才生成 ballot。fragment 规范化验证条件区域只包含普通寄存器计算。
+首轮 delta/alpha 的 workgroup-uniform 内层分支在布局明确后折叠成
+寄存器 `arith.select`，保留外层 wave-uniform 快慢路径。alpha 指数始终使用
+`-max(peak,0)`，即使首轮 peak 极负、计算被提前执行，也不会产生正指数溢出；
+首轮最终 alpha 仍选择 1，delta 仍选择实际 peak。
+在 fragment-to-thread 阶段，将 `frisk.lazy_rebase_score` 指定的宽 f32 score
+返回值拆成最多 4 元素的寄存器片段，汇合后恢复原 vector 形状。
+这样 LLVM 不必在快路径专门拼装
+宽 score vector，避免复制专用的 else 基本块在 AMDGPU 上形成额外 Flow 分支。
+O/L/base 的循环状态保持整体传递，避免快路径出现额外的状态切片。
+拆分只改变 SSA 表示，不移动算术、访存或同步；lane-sum 和布局分析此前已完成。
+AutoPipeline 对重基准分支递归验证只读 tile 计算，允许 K0 跨 BN 预取；
+物理 shared-memory planner 再验证纯寄存器分支和完整缓冲区生命周期。
+分支不会随 DMA 移动，条件访存、同步、未知副作用及已有调度仍会拒绝。
+`frisk-fragment-defer-lane-sum` 同时支持条件缩放和原值直通的线性递推，
+验证波前一致条件、组内一致缩放及状态无其它用途。
+PV 布局转换的循环外移也识别这两条分支；逐元素验证 alpha 的行映射后，
+O 递推保持 MMA 原生布局，仅在循环出口恢复公共布局。
+
+这是显式启用的浮点变换，不保证逐位一致，阈值范围为 `(0,15]`。
+回归入口：`test/unittest/check_block_lazy_softmax_base.py`（含 causal、拆分 O、
+拒绝条件、LLVM/O3 验证和数学 wave 模型数值执行），以及
+`test/unittest/check_block_lazy_softmax_noncausal.py`（noncausal 开关/调度组合及 wave_any 降低）。
+`test/unittest/check_block_lazy_softmax_pipeline.py` 覆盖完整 D=128、拆分 O、
+K0 跨迭代预取、backedge barrier 消除、首轮 select 及延迟 DMA 数值检查。
+GPU 性能、寄存器压力与独立 wave 的异步时序需在目标设备实测。
 
 typed fragment 优化结束前运行 `frisk-schedule-async-copies`，根据逻辑 SHM
 生命周期保守提前 issue、下沉同 block 的直接 token wait。`load_frag` 和

@@ -26,7 +26,6 @@ struct FragmentSchedulingPipelineOptions
   Option<bool> deferLaneSum{*this, "defer-lane-sum", llvm::cl::init(false),
       llvm::cl::desc("Permit approximate f32 lane-sum deferral before scheduling")};
   Option<unsigned> waveSize{*this, "wave-size", llvm::cl::init(0)};
-  Option<float> lazySoftmaxBaseThreshold{*this, "lazy-softmax-base-threshold", llvm::cl::init(0)};
 };
 } // namespace
 
@@ -40,8 +39,6 @@ void buildFragmentSchedulingPipeline(
     pm.addNestedPass<func::FuncOp>(createFragmentMaskAddBypassPass());
   if (options.deferLaneSum)
     pm.addNestedPass<func::FuncOp>(createFragmentDeferLaneSumPass(true, options.waveSize));
-  if (options.heuristicScheduling && options.lazySoftmaxBaseThreshold != 0)
-    pm.addNestedPass<func::FuncOp>(createFragmentLazySoftmaxBasePass(options.lazySoftmaxBaseThreshold));
   if (options.heuristicScheduling)
     pm.addNestedPass<func::FuncOp>(createFriskFragIRReorderPass());
   pm.addPass(createVectorSafeCanonicalizerPass());
@@ -74,8 +71,7 @@ void registerFragmentSchedulingPipeline() {
                                              options.ldsReductionPrefetchDistance,
                                              options.bypassMaskAdds,
                                              options.deferLaneSum,
-                                             options.waveSize,
-                                             options.lazySoftmaxBaseThreshold});
+                                             options.waveSize});
       });
   (void)registration;
 }

@@ -1344,6 +1344,12 @@ struct MatmulOpConversionPattern : public OpConversionPattern<dg::PreciseDotOp> 
   }
 };
 
+// These are candidate hints, never substitutes for recurrence verification.
+static void copyOnlineSoftmaxAttrs(Operation *from, Operation *to) {
+  for (StringRef name : {"frisk.online_softmax", "frisk.softmax_role"})
+    if (auto attr = from->getAttr(name)) to->setAttr(name, attr);
+}
+
 struct BinaryOpConversionPattern : public OpInterfaceConversionPattern<dg::BroadcastableBinaryOpInterface> {
   using OpInterfaceConversionPattern::OpInterfaceConversionPattern;
   
@@ -1382,6 +1388,7 @@ struct BinaryOpConversionPattern : public OpInterfaceConversionPattern<dg::Broad
       auto memTy = MemRefType::get(resultShape, resultTensorType.getElementType(), AffineMap{}, outMs[0]);
       newop = rewriter.create<frisk::DivOp>(op->getLoc(), memTy , memLhs, memRhs);
     }
+    copyOnlineSoftmaxAttrs(op, newop);
     rewriter.replaceOp(op, newop);
     return success();
   }
@@ -1398,6 +1405,7 @@ struct Exp2OpConversionPattern : public OpConversionPattern<dg::Exp2Op> {
     auto operandType = mlir::dyn_cast<MemRefType>(adaptor.getOperand().getType());
     auto retType = getTypeConverter()->convertType(op.getType());
     auto newop = rewriter.create<frisk::Exp2Op>(op->getLoc(), retType, adaptor.getOperand());
+    copyOnlineSoftmaxAttrs(op, newop);
     rewriter.replaceOp(op, newop);
     return success();
   }
@@ -1456,6 +1464,7 @@ struct ReduceOpConversionPattern : public OpConversionPattern<dg::ReduceOp> {
         return op.emitOpError("unsupported reduction init combination");
       }
     }
+    if (result != buffer.getResult()) copyOnlineSoftmaxAttrs(op, result.getDefiningOp());
     rewriter.replaceOp(op, result);
     return success();
   }

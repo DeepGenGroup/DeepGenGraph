@@ -27,6 +27,10 @@ struct ExecutionSemantics {
   // still prove memory, task and participation dependencies before crossing it.
   bool schedulingBoundary = true;
 };
+// Uniformity is derived from SSA/control semantics. Informational
+// frisk.block_uniform / frisk.wave_uniform attributes never establish proof.
+enum class ControlUniformity { Unknown, Wave, Workgroup };
+ControlUniformity getControlUniformity(Value value, unsigned depth = 0);
 ExecutionSemantics inferExecutionSemantics(Operation *op);
 ExecutionSemantics getExecutionSemantics(Operation *op);
 // Legality for ordinary local computation motion, not a scheduling decision.

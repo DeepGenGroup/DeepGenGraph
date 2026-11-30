@@ -185,6 +185,20 @@ LogicalResult LaneReduceFragOp::verify() {
   return success();
 }
 
+LogicalResult SoftmaxRebaseRequiredOp::verify() {
+  auto type = dyn_cast<ShapedType>(getPeak().getType());
+  auto limit = getThreshold().convertToFloat();
+  if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
+      type.getDimSize(1) != 1 || !type.getElementType().isF32() ||
+      !(limit > 0 && limit <= 15))
+    return emitOpError("requires an f32 row tile and threshold in (0,15]");
+  return success();
+}
+void SoftmaxRebaseRequiredOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  getComputedTileReadEffects(getOperation(), effects);
+}
+
 LogicalResult WaveAnyOp::verify() {
   if (getWaveSize() != 64)
     return emitOpError("wave_any currently requires wave-size=64");

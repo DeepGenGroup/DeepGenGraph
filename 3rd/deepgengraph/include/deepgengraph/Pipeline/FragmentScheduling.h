@@ -19,8 +19,6 @@ struct FragmentSchedulingOptions {
   // Graph rewrite, also enabled before CP-SAT export. f32 requires approx.
   bool deferLaneSum = false;
   unsigned waveSize = 0;
-  // Legacy heuristic path only. Zero disables lazy online-softmax rebasing.
-  float lazySoftmaxBaseThreshold = 0;
 };
 
 // Module pipeline, after accumulator fusion and before fragment lowering (or

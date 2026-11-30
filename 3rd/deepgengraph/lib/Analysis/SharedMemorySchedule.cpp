@@ -48,6 +48,10 @@ static bool registerConditional(Operation *op) {
   bool safe = true;
   op->walk([&](Operation *nested) {
     if (nested == op || isa<scf::YieldOp, affine::AffineYieldOp>(nested)) return;
+    if (isa<scf::IfOp>(nested)) {
+      if (!llvm::all_of(nested->getResultTypes(), registers)) safe = false;
+      return; // The walk checks both arms, including all nested effects.
+    }
     if (auto loop = dyn_cast<Loop>(nested)) {
       if (!loop.hasConstantBounds()) safe = false;
       return;

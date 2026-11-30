@@ -1136,6 +1136,12 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   llvm::outs() << "\n---------- after frisk-op-fuse ---------\n";
   llvm::outs().flush(); src->dump();
 
+  if (lazySoftmaxBase && !cpsat.enabled() && mathMode != "strict") {
+    AddFuncPass(frisk::createBlockLazySoftmaxBasePass(lazyBaseThreshold));
+    llvm::outs() << "\n---------- after frisk-block-lazy-softmax-base ---------\n";
+    llvm::outs().flush(); src->dump();
+  }
+
   if (!workgroupOptions.empty()) {
     auto reorder = frisk::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {
@@ -1238,7 +1244,6 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   fragmentScheduling.bypassMaskAdds = maskAddBypass == "approx";
   fragmentScheduling.deferLaneSum = deferLaneSum == "approx";
   fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
-  fragmentScheduling.lazySoftmaxBaseThreshold = lazySoftmaxBase ? lazyBaseThreshold : 0;
   PassManager fragmentPM(ctx.get());
   frisk::buildFragmentSchedulingPipeline(fragmentPM, fragmentScheduling);
   if (failed(fragmentPM.run(src->getOperation()))) return 1;

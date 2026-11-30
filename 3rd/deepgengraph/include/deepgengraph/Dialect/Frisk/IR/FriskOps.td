@@ -1398,6 +1398,18 @@ def Frisk_ReduceFragOp : Frisk_Op<"reduce_frag", [MemoryEffects<[]>]> {
   let assemblyFormat = "$kind $source attr-dict `:` type($source) `->` type($result)";
   let hasVerifier = 1;
 }
+// Block-level predicate for lazy rebasing. The layout partitions logical rows
+// into wave-owned groups; each group may rebase independently. This is NOT a
+// workgroup-uniform predicate. The collective is materialized in FragmentIR.
+def Frisk_SoftmaxRebaseRequiredOp : Frisk_Op<"softmax_rebase_required", [
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins Frisk_ScalarOrMemRefOrVector:$peak, I1:$first,
+                        F32Attr:$threshold);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$peak `,` $first attr-dict `:` type($peak)";
+  let hasVerifier = 1;
+}
+
 // A wave-uniform vote stays explicit before scheduling. Materialize the target
 // ballot only when lowering fragments; this collective is not speculatable.
 def Frisk_WaveAnyOp : Frisk_Op<"wave_any", [MemoryEffects<[]>]> {

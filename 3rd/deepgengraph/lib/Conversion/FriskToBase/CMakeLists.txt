@@ -3,6 +3,7 @@ add_deepgengraph_library(FriskToBase
   ReorderWorkgroups.cpp
   NormalizeAttentionKLayout.cpp
   TileAttention.cpp
+  BlockLazySoftmaxBase.cpp
   CheckedGlobalIO.cpp
   WmmaLayoutConversion.cpp
   # FriskBaseToTheadlevelIR.cpp
@@ -13,7 +14,6 @@ add_deepgengraph_library(FriskToBase
   RetainInvariantFragments.cpp
   FragmentMaskAddBypass.cpp
   FragmentDeferLaneSum.cpp
-  FragmentLazySoftmaxBase.cpp
   PackSharedMemory.cpp
   PromoteGlobalToSharedAsync.cpp
   SinkWaitBufferReady.cpp

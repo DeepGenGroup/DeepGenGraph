@@ -648,7 +648,7 @@ static bool isLayoutControlOp(Operation *op) {
   if (isa<scf::IfOp, scf::ForOp, affine::AffineForOp, affine::AffineYieldOp>(op))
     return true;
   if (auto yield = dyn_cast<scf::YieldOp>(op))
-    return isa<scf::ForOp>(yield->getParentOp());
+    return isa<scf::ForOp, scf::IfOp>(yield->getParentOp());
   auto select = dyn_cast<arith::SelectOp>(op);
   return select && isa<MemRefType>(select.getType());
 }
@@ -1454,12 +1454,37 @@ bool LowerInfoAnalysis::inferOtherSimpleOp(
   if (auto select = dyn_cast<arith::SelectOp>(op))
     return propagate(select.getResult(),
         ValueRange{select.getResult(), select.getTrueValue(), select.getFalseValue()}, op);
-  if (auto branch = dyn_cast<scf::IfOp>(op)) {
+  auto branch = dyn_cast<scf::IfOp>(op);
+  if (isa<scf::YieldOp>(op))
+    branch = dyn_cast<scf::IfOp>(op->getParentOp());
+  if (branch) {
     bool complete = true;
-    for (auto [i, result] : llvm::enumerate(branch.getResults()))
-      complete &= propagate(result,
-          ValueRange{result, branch.thenYield().getOperand(i),
-                     branch.elseYield().getOperand(i)}, op);
+    for (auto [i, result] : llvm::enumerate(branch.getResults())) {
+      if (!isa<ShapedType>(result.getType())) continue;
+      Value lhs = branch.thenYield().getOperand(i);
+      Value rhs = branch.elseYield().getOperand(i);
+      // A conditional's values cross the yields, not the selector operands.
+      // Preserve the producer layout through lazy elementwise branches; a
+      // consumer (e.g. PV) must not impose its A layout on the QK registers.
+      LowerInfo *source = nullptr;
+      for (Value value : {lhs, rhs}) {
+        source = getNearestInferedInfoEither(buf_info_maps, value, op, preferBefore);
+        if (source) break;
+      }
+      if (!source && !branch->hasAttr("frisk.lazy_rebase"))
+        source = getNearestInferedInfoEither(buf_info_maps, result, op, preferBefore);
+      if (!source) { complete = false; continue; }
+      LowerInfo layout = *source;
+      layout.buffer = result;
+      layout.pos = LowerInfo::BufPos::Out;
+      buf_info_maps.addLowerInfo(branch, layout);
+      for (auto yield : {branch.thenYield(), branch.elseYield()}) {
+        layout.buffer = yield.getOperand(i);
+        layout.pos = LowerInfo::BufPos::In;
+        buf_info_maps.addLowerInfo(yield, layout);
+        buf_info_maps.addCalculateAttrPropagation(result, layout.buffer);
+      }
+    }
     return complete;
   }
   auto loopLayouts = [&](auto loop) {

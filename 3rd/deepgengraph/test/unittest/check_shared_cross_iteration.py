@@ -207,6 +207,16 @@ def main():
             '%vote = rocdl.ballot %choose : i64\n%selected =')
         _, diagnostic = run(path, with_vote)
         assert 'Cross BN K0 plan: buffer=' in diagnostic, diagnostic
+        nested = with_registers.replace('%yes = arith.constant 1 : i32', '''
+%yes = scf.if %choose -> i32 {
+  %inner = arith.constant 1 : i32
+  scf.yield %inner : i32
+} else {
+  %other = arith.constant 0 : i32
+  scf.yield %other : i32
+}''')
+        _, diagnostic = run(path, nested)
+        assert 'Cross BN K0 plan: buffer=' in diagnostic, diagnostic
         count += 1
         for loop in ('affine', 'scf'):
             for trips, step, dynamic, lower in ((0,1,False,0), (1,1,False,0), (4,1,False,0),
@@ -249,6 +259,8 @@ def main():
         else:
             raise AssertionError('ownership oracle missed a next-K/final-V slot collision')
         rejected = [
+            nested.replace('%inner =', 'gpu.barrier\n%inner ='),
+            nested.replace('%inner =', '%hidden = memref.load %kbuf[%idx] : memref<512xf16, 3>\n%inner ='),
             with_registers.replace('%yes =', '%vote = rocdl.ballot %choose : i64\n%yes ='),
             with_registers.replace('%yes =', 'gpu.barrier\n%yes ='),
             with_registers.replace('%yes =',

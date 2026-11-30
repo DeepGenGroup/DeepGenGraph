@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::frisk::createFriskOpFusePass(); });
   mlir::registerPass([] { return mlir::frisk::createReorderWorkgroupsPass(); });
   mlir::registerPass([] { return mlir::frisk::createTileAttentionPass(); });
+  mlir::registerPass([] { return mlir::frisk::createBlockLazySoftmaxBasePass(); });
   mlir::PassRegistration<TestShmReusePass>();
   mlir::PassRegistration<TestAsyncToLLVMPass>();
   mlir::PassRegistration<TestExp2ToROCDLPass>();
@@ -123,7 +124,6 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::frisk::createThreadMaskAddBypassPass(); });
   mlir::registerPass([] { return mlir::frisk::createFragmentMaskAddBypassPass(); });
   mlir::registerPass([] { return mlir::frisk::createFragmentDeferLaneSumPass(); });
-  mlir::registerPass([] { return mlir::frisk::createFragmentLazySoftmaxBasePass(); });
   mlir::registerPass([] {
     return mlir::frisk::createThreadReductionsPass(std::nullopt, std::nullopt);
   });

@@ -276,7 +276,7 @@ online-baseline 只设置编译参数，不会将已有输入转换为 online so
                                允许 nohint 循环独立展开；0 关闭，keep 保留。
   simplify-loop-control=0|1    是否运行循环简化 Pass（默认 1）。
   coalesce-waits=0|1           是否合并重复 wait/barrier（此处默认 0）。
-  mask-add-bypass=off|legal|approx  零 mask 分支直通；默认 off，approx 需 math=approx。
+  mask-add-bypass=off|approx  零 mask 分支直通；默认 off，approx 需 math=approx。
   defer-lane-sum=off|legal|approx  通用循环跨 lane 求和延迟；默认 off，浮点需 approx。
     MyTest 当前固定 wave64 ABI，启用时自动设置；不扫描 defer-lane-sum-wave-size。
   local-reduce=off|legal|approx  通用线程内归约；默认 off，approx 需 math=approx。
@@ -293,7 +293,7 @@ strict 模式保留 QK=D；显式请求更小 QK 会报错，失败会记录到�
 MyTest 位置参数顺序（命名参数不改变位置；完整命名参数见下文）：
   input pipeline output reorder pack layout math threads waves \
   lifetimes masks prefetch fuse reuse dma-pack dma-export qk-tile vo-tile \
-  --frag-prefetch=N --frag-prefetch-words=N --retain-fragment-words=N \
+  --retain-fragment-words=N \
   --simplify-loop-control=N --coalesce-waits=N
 另传 mask-add-bypass、defer-lane-sum、local-reduce*、swizzle-*、workgroup-* 命名参数。
 copy/alignment 通过环境变量传递；pipeline-stages/loop-mark 修改输入 IR，
@@ -327,8 +327,6 @@ lds-bytes 修改导出 IR，不属于 MyTest argv。
   cross-bn-k0：0|1，默认0；最后一片PV预取下一轮K0，固定分母归约位置以避免spill。
   k-tail-prefetch：0..8，默认0；补齐与局部max/sum归约交错的K/B读取预取。
     独立于k-lds-prefetch，保留已有配对；推荐先测4，实际收益以GPU为准。
-  frag-prefetch：0/1，MMAC fragment 预取，与 prefetch 参数不同。
-  frag-prefetch-words：正整数，fragment 预取 words/thread 预算，基线为 4。
   retain-fragment-words：非负 32 位整数，跨循环保留不变 operand 的
     32-bit words/thread 总预算；0=关闭，按完整 fragment 选择，并非实际 VGPR 上限。
     retained32-baseline 使用 32；历史预设保持 0。实际保留数量记录到 retention_reports。
@@ -350,7 +348,7 @@ lds-bytes 修改导出 IR，不属于 MyTest argv。
 环境变量由脚本显式设置，不继承 shell 的同名值。
 
 预设（--case 接受 glob，可以重复）：
-  online-baseline：retained32-baseline 改为 group=4、frag-prefetch=0；
+  online-baseline：retained32-baseline 改为 group=4；
     适配 online 输入的编译起点，性能需重新测量；不会更改输入算法。
   retained32-baseline：新性能基线，group8 reverse + K 8:6 + retain=32；
     在已测 BM=BN=128、BK=32 输入上保留完整 Q，LDS 16 KiB。
@@ -425,7 +423,7 @@ LEGACY_BASE = dict(
     math="strict", threads="256", waves="4,1", lifetimes="1", masks="0",
     prefetch="0", fuse="1", reuse="0", copy="legacy", alignment="0",
     **{"dma-pack": "legacy", "dma-export": "auto", "qk-tile": "0", "vo-tile": "0",
-       "frag-prefetch": "0", "frag-prefetch-words": "8", "retain-fragment-words": "0",
+       "retain-fragment-words": "0",
        "pv-interleave": "0", "v-double-buffer": "0", "k-dma": "128", "k-dma-arg": "1", "k-lds-prefetch": "0", "k-tail-prefetch": "0", "cross-bn-k0": "0",
        "pipeline-stages": "keep", "loop-mark": "keep",
        "simplify-loop-control": "1", "coalesce-waits": "1", "lds-bytes": "0",
@@ -442,15 +440,15 @@ LEGACY_BASE = dict(
 BASE = dict(LEGACY_BASE, math="approx", masks="1", prefetch="1", fuse="0",
             copy="async", alignment="16",
             **{"dma-pack": "useKPack", "dma-export": "asm128", "qk-tile": "32",
-               "vo-tile": "32", "frag-prefetch": "1", "frag-prefetch-words": "4",
+               "vo-tile": "32",
                "pipeline-stages": "none", "loop-mark": "1", "coalesce-waits": "0"})
-# Measured full-Q retention configuration. Keep historical presets stable.
+# Measured full-Q retention configuration; obsolete tuning options are omitted.
 RETAINED32_BASE = dict(BASE, **{"workgroup-group-size": "8", "workgroup-reverse": "1",
                               "swizzle-k": "8:6", "retain-fragment-words": "32"})
 # Matches the latest online-softmax native-PV-accumulator export. The softmax
 # algorithm is selected by the input generator, not by this compiler preset.
 # GPU performance of this new IR must be remeasured.
-ONLINE_BASE = dict(RETAINED32_BASE, **{"workgroup-group-size": "4", "frag-prefetch": "0"})
+ONLINE_BASE = dict(RETAINED32_BASE, **{"workgroup-group-size": "4"})
 # Match the public parameters of the non-causal V-buffer/DMA64 experiment.
 # Historical K paired-LDS prefetch scheduling is not included in this preset.
 # The preset never changes input attention semantics.
@@ -472,7 +470,7 @@ POSITIONAL_KEYS = (
 SWIZZLE_KEYS = ("swizzle-q", "swizzle-k", "swizzle-v")
 SWIZZLE_ARG_KEYS = tuple(key + "-arg" for key in SWIZZLE_KEYS)
 WORKGROUP_AXIS_KEYS = ("workgroup-query-axis", "workgroup-head-axis")
-NAMED_KEYS = ("frag-prefetch", "frag-prefetch-words", "retain-fragment-words",
+NAMED_KEYS = ("retain-fragment-words",
               "pv-interleave", "v-double-buffer", "k-dma", "k-dma-arg", "k-lds-prefetch", "k-tail-prefetch", "cross-bn-k0",
               "simplify-loop-control", "coalesce-waits", "mask-add-bypass",
               "defer-lane-sum", "local-reduce", "local-reduce-chains", "local-reduce-min-inputs", "local-reduce-ops",
@@ -481,7 +479,7 @@ NAMED_KEYS = ("frag-prefetch", "frag-prefetch-words", "retain-fragment-words",
               *SWIZZLE_KEYS, *SWIZZLE_ARG_KEYS, "workgroup-group-size", "workgroup-reverse",
               *WORKGROUP_AXIS_KEYS)
 BOOLS = ("pipeline", "reorder", "pack", "lifetimes", "masks", "prefetch", "fuse",
-         "frag-prefetch", "v-double-buffer", "cross-bn-k0", "simplify-loop-control", "coalesce-waits", "workgroup-reverse",
+         "v-double-buffer", "cross-bn-k0", "simplify-loop-control", "coalesce-waits", "workgroup-reverse",
          "hoist-lds-bases", "hoist-lane-shuffles", "dump-llvm-passes")
 ENUMS = {"layout": ("3.1", "3.2", "3.3"),
          "k-dma": ("128", "64", "64-swizzle"),
@@ -489,7 +487,7 @@ ENUMS = {"layout": ("3.1", "3.2", "3.3"),
          "softmax-fragments": ("off", "fragment", "pv"),
          "softmax-cvt-pack": ("off", "rtz"),
          "llvm-opt": ("0", "3"),
-         "mask-add-bypass": ("off", "legal", "approx"),
+         "mask-add-bypass": ("off", "approx"),
          "defer-lane-sum": ("off", "legal", "approx"),
          "local-reduce": ("off", "legal", "approx"),
          "math": ("strict", "mmac", "mmac-exp2", "mmac-recip", "approx"),
@@ -731,9 +729,9 @@ def ir_facts(text, diagnostics):
                 for fn, groups, inputs, chains, mode in re.findall(
                     r"LocalReduction: ([^\n:]+): (\d+) groups, (\d+) inputs, (\d+) chains \((legal|approx)\)", diagnostics)],
             "mask_add_bypass_reports": [dict(function=fn, groups=int(groups),
-                                             additions=int(adds), mode=mode)
-                for fn, groups, adds, mode in re.findall(
-                    r"MaskAddBypass: ([^\n:]+): (\d+) groups, (\d+) additions bypassed \((legal|approx)\)", diagnostics)],
+                                             additions=int(adds), mode=mode, stage=stage.lower())
+                for stage, fn, groups, adds, mode in re.findall(
+                    r"MaskAddBypass(Fragment|Thread): ([^\n:]+): (\d+) groups, (\d+) additions bypassed \((approx)\)", diagnostics)],
             "buffer_dma128_sites": text.count("buffer_load_dwordx4 "),
             "buffer_dma32_sites": len(re.findall(r"buffer_load_dword\s", text)),
             "lds_b64_half_load_sites": len(re.findall(r"= load <4 x half>, ptr addrspace\(3\)", text)),
@@ -858,7 +856,7 @@ def main(argv=None):
                 value = str(int(value))
         limits = {"reuse": 2**32, "threads": 2**32,
                   "alignment": 2**63, "qk-tile": 2**63, "vo-tile": 2**63,
-                  "frag-prefetch-words": 2**32, "retain-fragment-words": 2**32,
+                  "retain-fragment-words": 2**32,
                   "lds-bytes": 2**32, "workgroup-group-size": 2**63, "k-dma-arg": 2**32, "k-lds-prefetch": 9, "k-tail-prefetch": 9}
         if key in limits:
             if not re.fullmatch(r"[0-9]+", value):
@@ -866,8 +864,6 @@ def main(argv=None):
             n = int(value)
             if n >= limits[key]:
                 p.error(f"{key} 超过 MyTest 整数范围")
-            if key == "frag-prefetch-words" and n == 0:
-                p.error("frag-prefetch-words 必须为正数")
             if key == "threads" and (not 64 <= n <= 1024 or n % 64):
                 p.error("threads 必须是 [64,1024] 内 64 的倍数")
             if key == "alignment" and n and n & (n - 1):
@@ -950,7 +946,6 @@ def main(argv=None):
         dimensions.update(reuse=("0", "4", "8", "16"))
         dimensions.update({"pipeline-stages": ("none", "1", "2", "3", "4"),
                            "qk-tile": ("16", "32", "64"), "vo-tile": ("16", "32", "64"),
-                           "frag-prefetch-words": ("4", "8", "16"),
                            "retain-fragment-words": ("0", "8", "16", "24", "32")})
         for key, values in dimensions.items():
             for value in values:
