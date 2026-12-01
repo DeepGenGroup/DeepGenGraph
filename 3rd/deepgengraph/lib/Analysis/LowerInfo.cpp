@@ -1471,7 +1471,7 @@ bool LowerInfoAnalysis::inferOtherSimpleOp(
         source = getNearestInferedInfoEither(buf_info_maps, value, op, preferBefore);
         if (source) break;
       }
-      if (!source && !branch->hasAttr("frisk.lazy_rebase"))
+      if (!source && !hasBlockTileControlResults(branch))
         source = getNearestInferedInfoEither(buf_info_maps, result, op, preferBefore);
       if (!source) { complete = false; continue; }
       LowerInfo layout = *source;

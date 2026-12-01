@@ -50,14 +50,20 @@ def main():
              '--s', 512, '--d', 64, '--bm', 128, '--bn', 128, '--bk', 32,
              '--causal', '--output', source])
         assert 'frisk.online_softmax = "exp2-v1"' in source.read_text()
+        hinted = work / 'hinted.mlir'
+        hinted.write_text(source.read_text().replace('frisk.attention_tiles =',
+            'frisk.qk_pipeline_hint = 2 : i64, frisk.attention_tiles =', 1))
         exported = {}
-        for mode in ('off', '8'):
+        for mode in ('off', '8', 'off+bypass', '8+bypass'):
+            lazy_mode = mode.split('+')[0]
+            bypass = mode.endswith('+bypass')
             out = work / (mode + '.ll')
-            args = [BUILD / 'MyTest', '--input=' + str(source), '--output=' + str(out),
+            args = [BUILD / 'MyTest', '--input=' + str(hinted if bypass else source), '--output=' + str(out),
                     '--pipeline=0', '--reorder=1', '--pack-shared=1', '--wmma-layout=3.3',
                     '--math=approx', '--threads=256', '--block-warps=4,1',
                     '--dma-pack=useKPack', '--dma-export=asm128', '--qk-tile=32', '--vo-tile=32',
-                    '--llvm-opt=0', '--lazy-softmax-base=' + mode, '--causal-mask=finite',
+                    '--llvm-opt=0', '--lazy-softmax-base=' + lazy_mode, '--causal-mask=finite',
+                    '--mask-add-bypass=' + ('approx' if bypass else 'off'),
                     '--workgroup-query-axis=x', '--workgroup-head-axis=y',
                     '--workgroup-group-size=1', '--workgroup-reverse=0',
                     '--defer-lane-sum=approx', '--uniform-masks=1', '--fuse-mask-add=1']
@@ -70,7 +76,7 @@ def main():
             assert p.returncode == 0, text[-16000:]
             if mode == 'off':
                 block = module_after(text, '---------- after frisk-op-fuse ---------')
-            else:
+            if lazy_mode != 'off':
                 assert 'Block lazy softmax base: scaled-state=3' in text, text[-16000:]
                 early = module_after(text, '---------- after frisk-block-lazy-softmax-base ---------')
                 assert 'frisk.softmax_rebase_required' in early
@@ -84,6 +90,15 @@ def main():
                 assert len(layouts) == 2 and all(line.startswith('    %') for line in layouts), \
                     'PV layout conversions must stay outside the key loop'
                 assert 'Fragment lazy softmax base:' not in text
+            if bypass:
+                scheduled = module_after(text, '---------- after frisk-auto-pipeline ---------')
+                assert 'pipeline.scheduled' in scheduled, 'bypass disabled QK prefetch'
+                assert 'MaskAddBypassBlock: Attn_p2: 1 groups' in text
+                if lazy_mode != 'off':
+                    assert text.index('after frisk-block-lazy-softmax-base') < text.index('after frisk-block-mask-add-bypass')
+                assert 'MaskAddBypassFragment:' not in text
+                fragment = module_after(text, '---- after frisk-fragment-scheduling -----')
+                assert fragment.count('frisk.mask_add_bypass') == 1
             exported[mode] = out.read_text()
             run([OPT, '-passes=default<O3>,verify', '-disable-output', out])
             print('PASS causal pipeline, split output and LLVM/O3:', mode, flush=True)

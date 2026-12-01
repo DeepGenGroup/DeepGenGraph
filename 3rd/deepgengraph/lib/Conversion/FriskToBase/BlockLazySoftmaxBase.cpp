@@ -254,6 +254,7 @@ void uniformAttrs(scf::IfOp op, bool block, OpBuilder &b) {
   op->setAttr("frisk.block_uniform", b.getBoolAttr(block));
   op->setAttr("frisk.wave_uniform", b.getBoolAttr(true));
   op->setAttr("frisk.lazy_rebase", b.getUnitAttr());
+  op->setAttr("frisk.block_tile_if", b.getUnitAttr());
 }
 void apply(Plan &p, float threshold) {
   auto loc = p.maximum.getLoc();

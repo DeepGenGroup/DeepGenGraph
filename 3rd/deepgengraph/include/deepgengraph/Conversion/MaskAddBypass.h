@@ -1,4 +1,4 @@
-// Shared FP-environment guards for fragment and thread mask-add bypass.
+// Shared FP-environment guards for block and thread mask-add bypass.
 #ifndef DEEPGENGRAPH_CONVERSION_MASKADDBYPASS_H
 #define DEEPGENGRAPH_CONVERSION_MASKADDBYPASS_H
 #include "mlir/Dialect/Func/IR/FuncOps.h"

@@ -464,6 +464,12 @@ allocation；其用户只能是唯一 copy、唯一 wait 和 load_frag（或旧 
 
 ## FragmentScheduling 调度 pipeline
 
+MyTest 的主 mask-add bypass 已前移到 BlockIR：`TileAttention` → 第二次
+`FriskOpFuse` → 可选 `BlockLazySoftmaxBase` → 可选 `BlockMaskAddBypass`。
+它在布局推导前生成 `frisk.block_tile_if` 分支，两臂通过公共 tile 布局桥接
+转换为线程寄存器结果；else 内的 mask 禁止重复生成 clear-tile 分支。
+未匹配模式和独立 FragmentIR 输入在 lowering 后由 ThreadIR fallback 处理。
+
 统一入口：`mlir::frisk::buildFragmentSchedulingPipeline(pm, options)`，
 定义在 `Pipeline/FragmentScheduling.h`，传入 module 级别的 `OpPassManager`。
 `MyTest` 在 accumulator fusion 后通过此入口调度，`ThreadTilingTest` 注册了
@@ -477,8 +483,7 @@ ThreadTilingTest input.mlir --verify-each \
 内部顺序保持为：
 
 ```text
-FragmentMaskAddBypass（可选）
-→ FragmentDeferLaneSum（可选，计算图改写，包含 CP-SAT）
+FragmentDeferLaneSum（可选，计算图改写，包含 CP-SAT）
 → FriskFragIRReorder（fuseFragmentLoops → prefetchFragments）
 → VectorSafeCanonicalizer / CSE
 → SimplifyLoopControl / CSE（可选）

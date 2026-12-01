@@ -1,0 +1,102 @@
+// Specialize whole logical score tiles after lazy softmax rebasing, before
+// layout planning. The QK computation remains outside the conditional.
+#include "CausalMaskLowering.h"
+#include "deepgengraph/Conversion/FriskToBase/Passes.h"
+#include "deepgengraph/Conversion/MaskAddBypass.h"
+#include "deepgengraph/Dialect/Frisk/IR/FriskDialect.h"
+
+namespace mlir::frisk {
+namespace {
+class BlockMaskAddBypassPass
+    : public PassWrapper<BlockMaskAddBypassPass, OperationPass<func::FuncOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BlockMaskAddBypassPass)
+  BlockMaskAddBypassPass() = default;
+  BlockMaskAddBypassPass(const BlockMaskAddBypassPass &other) : PassWrapper(other) {}
+  Option<std::string> mode{*this, "mode", llvm::cl::init("approx"),
+      llvm::cl::desc("off or approx; permits signed-zero differences in mask additions")};
+  StringRef getArgument() const final { return "frisk-block-mask-add-bypass"; }
+  StringRef getDescription() const final {
+    return "Bypass whole-tile zero-mask additions before block layout planning";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<FriskDialect, arith::ArithDialect, scf::SCFDialect>();
+  }
+  void runOnOperation() override {
+    auto function = getOperation();
+    if (mode != "off" && mode != "approx") {
+      function.emitError("mask-add-bypass must be off or approx");
+      return signalPassFailure();
+    }
+    if (mode == "off" || mask_add_bypass::isProtected(function)) return;
+    SmallVector<MaskOp> masks;
+    function.walk([&](MaskOp mask) { masks.push_back(mask); });
+    unsigned groups = 0;
+    int64_t additions = 0;
+    for (auto mask : masks) {
+      if (mask->hasAttr("frisk.mask_clear_tile_excluded") || !mask->hasOneUse()) continue;
+      auto add = dyn_cast<AddOp>(*mask->getUsers().begin());
+      if (!add || mask->getNextNode() != add.getOperation()) continue;
+      auto tile = dyn_cast<MemRefType>(mask.getType());
+      auto result = dyn_cast<MemRefType>(add.getType());
+      if (!tile || !tile.hasStaticShape() || tile.getRank() != 2 ||
+          !isa<FloatType>(tile.getElementType()) || !result ||
+          result.getShape() != tile.getShape() ||
+          result.getElementType() != tile.getElementType() ||
+          result.getLayout() != tile.getLayout()) continue;
+      Value score = add.getLhs() == mask.getResult() ? add.getRhs() : add.getLhs();
+      auto shape = dyn_cast<ShapedType>(score.getType());
+      if (!shape || !shape.hasStaticShape() || shape.getShape() != tile.getShape() ||
+          shape.getElementType() != tile.getElementType() ||
+          !(isa<MemRefType>(shape) ||
+            (isa<VectorType>(shape) && !cast<VectorType>(shape).isScalable()))) continue;
+      // Returning a physical memref would expose its alias instead of the
+      // add's fresh value. Leave mutable storage reads to the SSA fallback.
+      if (isa<MemRefType>(shape)) {
+        Operation *producer = score.getDefiningOp();
+        if (!producer || !producer->hasTrait<ComputedTile>()) continue;
+      }
+      auto triangle = causal_mask::match(&mask.getRegion().front());
+      if (!triangle) continue;
+      auto constant = triangle->clear.getDefiningOp<arith::ConstantOp>();
+      auto clear = constant ? dyn_cast<FloatAttr>(constant.getValue()) : FloatAttr{};
+      if (!clear || !clear.getValue().isZero() || clear.getValue().isNegative()) continue;
+      if (!llvm::all_of(mask.getStarts(), [](Value v) {
+            return getControlUniformity(v) == ControlUniformity::Workgroup;
+          })) continue;
+      OpBuilder b(mask);
+      auto loc = mask.getLoc();
+      Value complete = causal_mask::buildClearTileCondition(
+          b, loc, tile, mask.getStarts(), triangle->diagonal);
+      if (!complete) continue;
+      auto branch = b.create<scf::IfOp>(loc, TypeRange{result}, complete, true);
+      branch->setAttr("frisk.block_tile_if", b.getUnitAttr());
+      branch->setAttr("frisk.uniform_mask", b.getUnitAttr());
+      branch->setAttr("frisk.mask_add_bypass", b.getUnitAttr());
+      branch->setAttr("frisk.block_uniform", b.getBoolAttr(true));
+      add.getResult().replaceAllUsesWith(branch.getResult(0));
+      b.setInsertionPointToStart(&branch.getThenRegion().front());
+      // A shared annotation on the consumer is not a physical allocation.
+      // The normal tile bridges preserve score ownership on both arms.
+      Value bypass = score;
+      if (score.getType() != result) bypass = b.create<CastOp>(loc, result, score);
+      b.create<scf::YieldOp>(loc, bypass);
+      auto &masked = branch.getElseRegion().front();
+      mask->moveBefore(&masked, masked.end());
+      add->moveBefore(&masked, masked.end());
+      mask->setAttr("frisk.mask_clear_tile_excluded", b.getUnitAttr());
+      b.setInsertionPointAfter(add);
+      b.create<scf::YieldOp>(loc, add.getResult());
+      ++groups;
+      additions += tile.getNumElements();
+    }
+    llvm::errs() << "MaskAddBypassBlock: " << function.getSymName() << ": "
+                 << groups << " groups, " << additions
+                 << " additions bypassed (approx)\n";
+  }
+};
+} // namespace
+std::unique_ptr<Pass> createBlockMaskAddBypassPass() {
+  return std::make_unique<BlockMaskAddBypassPass>();
+}
+} // namespace mlir::frisk

@@ -133,7 +133,7 @@ inline Bounds indexRange(Value v, unsigned depth) {
   return {};
 }
 
-struct Triangle { int64_t diagonal; Value masked, clear; };
+struct Triangle { int64_t diagonal; Value masked, clear, predicate; };
 // Prove the entire logical tile takes the clear arm. This needs only block
 // coordinates, not thread ownership or unrolled register indices. Unsigned
 // wraparound must fall back to the original elementwise predicate.
@@ -162,18 +162,35 @@ inline Value buildClearTileCondition(OpBuilder &b, Location loc,
 
 inline std::optional<Triangle> match(Block *body) {
   if (body->getNumArguments()!=2 || body->getTerminator()->getNumOperands()!=1) return {};
+  Value yielded = body->getTerminator()->getOperand(0);
+  Value condition, masked, clear;
+  auto select = yielded.getDefiningOp<arith::SelectOp>();
+  auto branch = yielded.getDefiningOp<scf::IfOp>();
+  if (select) {
+    condition = select.getCondition();
+    masked = select.getTrueValue(); clear = select.getFalseValue();
+  } else if (branch && branch.getNumResults() == 1 && !branch.getElseRegion().empty()) {
+    // Frontend masks also spell this scalar choice as scf.if. Recognize it
+    // locally; do not run global CSE/canonicalization before layout planning.
+    for (Region *region : {&branch.getThenRegion(), &branch.getElseRegion()})
+      if (!llvm::all_of(region->front().without_terminator(), [](Operation &op) {
+            return isa<arith::ConstantOp>(op);
+          })) return {};
+    condition = branch.getCondition();
+    masked = branch.thenYield().getOperand(0); clear = branch.elseYield().getOperand(0);
+  } else return {};
   // No side effects or nontrivial control flow may be dropped by specialization.
-  if (!llvm::all_of(body->without_terminator(),[](Operation &op) {
-        return isa<arith::ConstantOp,arith::AddIOp,arith::CmpIOp,arith::SelectOp>(op);
+  if (!llvm::all_of(body->without_terminator(),[&](Operation &op) {
+        return isa<arith::ConstantOp,arith::AddIOp,arith::CmpIOp,arith::SelectOp>(op) ||
+               (branch && &op == branch.getOperation());
       })) return {};
-  auto select=body->getTerminator()->getOperand(0).getDefiningOp<arith::SelectOp>();
-  auto cmp=select ? select.getCondition().getDefiningOp<arith::CmpIOp>() : arith::CmpIOp{};
+  auto cmp=condition.getDefiningOp<arith::CmpIOp>();
   auto add=cmp ? cmp.getLhs().getDefiningOp<arith::AddIOp>() : arith::AddIOp{};
   APInt diagonal;
   if (!cmp || cmp.getPredicate()!=arith::CmpIPredicate::ule || !add ||
       add.getLhs()!=body->getArgument(0) || cmp.getRhs()!=body->getArgument(1) ||
       !matchPattern(add.getRhs(),m_ConstantInt(&diagonal)) || diagonal.isNegative()) return {};
-  return Triangle{diagonal.getSExtValue(),select.getTrueValue(),select.getFalseValue()};
+  return Triangle{diagonal.getSExtValue(),masked,clear,condition};
 }
 
 inline bool isNegativeInfinityAndZero(const Triangle &t) {

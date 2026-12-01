@@ -1,29 +1,30 @@
-FragmentIR mask-add bypass with ThreadIR fallback
-================================================
+BlockIR mask-add bypass with ThreadIR fallback
+========================================================
 
-Primary implementation: lib/Conversion/FriskToBase/FragmentMaskAddBypass.cpp
-Pass: --frisk-bypass-fragment-mask-adds=mode=off|approx
+Primary implementation: lib/Conversion/FriskToBase/BlockMaskAddBypass.cpp
+Pass: --frisk-block-mask-add-bypass=mode=off|approx
 Fallback implementation: lib/Conversion/ConvertToLLVM/ThreadMaskAddBypass.cpp
 Pass: --frisk-bypass-mask-adds=mode=off|approx
 MyTest/TuneAttention: --mask-add-bypass=off|approx (default off)
 
-MyTest enables bypass at the entry of the unified Fragment scheduling pipeline,
-before fragment loop fusion, retention and prefetch. The standalone pipeline
-option is frisk-fragment-scheduling{bypass-mask-adds=true}; it permits the same
-approximate FP behavior. Cleanup stays after fragment loop scheduling, regardless
-of bypass: inserting extra canonicalize/CSE beforehand can share broadcast
-carriers and change retention costs and the shared-memory schedule.
-For a fused mask_frag with uniform=true and a
-recognized causal predicate whose clear value is +0, it uses the logical tile
-starts and shape to generate a guarded scf.if returning the existing score on
-the clear arm. The masked arm retains mask_frag with uniform=false, preserving
-its original predicate, addition order and independent causal-mask policy.
-Fusion also accepts the downstream reduction's shared-memory annotation on
-the score-add result; shape, element type and layout must still agree, and
-the replacement preserves the consumer type and layout. This does not require
-finite scores and does not by itself remove the addition.
+MyTest runs BlockMaskAddBypass after TileAttention, the second FriskOpFuse and
+optional BlockLazySoftmaxBase, before workgroup remapping and layout planning.
+It requires uniform-masks and either fuse-mask-add or causal-mask=finite,
+preserving the existing fusion switches. The block pass matches adjacent,
+single-use MaskOp + AddOp, recognizes scalar select and scalar if masks,
+and proves that tile starts are workgroup-uniform. Only computed tiles and
+vector scores are eligible; physical memref aliases use the fallback.
+The clear branch yields the existing score (with a representation cast if needed); the masked branch
+retains the original mask and addition. The frisk.block_tile_if marker opts
+into result/yield layout bridges, shared with block lazy rebasing. The mask's
+frisk.mask_clear_tile_excluded marker suppresses a duplicate clear-tile branch
+in both typed-fragment and direct-thread lowering. Reapplication is a no-op.
+
+Mask specialization runs only in BlockIR before fragment scheduling. Cleanup
+stays after fragment loop scheduling: inserting extra canonicalize/CSE beforehand
+can share broadcast carriers and change retention and shared-memory scheduling.
 Unsigned range-wrap guards are shared with the existing mask lowering. No
-score computation, loads or synchronization are moved. Reapplication is a no-op.
+score computation, loads or synchronization are moved.
 
 The fallback pass runs after thread loop unrolling, scalar replacement and
 register SSA cleanup, before firstLowering and LLVM dialect conversion. The LLVM FunctionPass,
@@ -67,18 +68,21 @@ compare NaNs by classification and permit signed-zero differences; they are
 not evidence of bitwise equivalence for those cases.
 The stronger causal-mask=finite contract remains independent.
 
-MaskAddBypassFragment and MaskAddBypassThread diagnostics report
-function/groups/additions. Fragment counts are scalar elements per thread;
+MaskAddBypassBlock and MaskAddBypassThread report
+function/groups/additions. Block counts are scalar elements per logical tile;
 Thread counts are arith.addf operations (which may be vector operations).
-Neither counter measures dynamic executions. TuneAttention's mask_add_bypass_reports includes stage="fragment"
-or "thread". Standalone users run the FragmentIR pass before
-convert-fragment-to-thread, and the fallback pass after thread SSA cleanup.
-Both passes honor off/approx and share the same FP-environment protection.
+None of these counters measures dynamic executions. TuneAttention's
+mask_add_bypass_reports includes stage="block" or "thread".
+Standalone users run the BlockIR pass after lazy rebasing and before layout
+planning, and the fallback pass after thread SSA cleanup.
+All passes honor off/approx and share the same FP-environment protection.
 Unfused, multi-use and nonuniform patterns remain handled by the fallback.
 
 Build:
   cmake --build 3rd/deepgengraph/build --target ThreadTilingTest MyTest LegacyLLVMExportTest -j 4
 Tests:
+  python3 3rd/deepgengraph/test/unittest/check_block_mask_add_bypass.py 3rd/deepgengraph/build/test/ThreadTilingTest
+  python3 3rd/deepgengraph/test/unittest/check_block_lazy_softmax_base.py
   python3 3rd/deepgengraph/test/unittest/check_mask_add_bypass.py 3rd/deepgengraph/build/test/ThreadTilingTest
   python3 3rd/deepgengraph/test/unittest/check_early_mask_add_bypass.py 3rd/deepgengraph/build/test/ThreadTilingTest
   python3 3rd/deepgengraph/test/unittest/check_fragment_scheduling_pipeline.py 3rd/deepgengraph/build/test/ThreadTilingTest

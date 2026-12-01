@@ -2080,12 +2080,15 @@ static FailureOr<Value> materializeElementwiseOperand(
 
 // Lower block control results with explicit layout bridges on BOTH arms.
 // A vector at block level still denotes all logical rows, not lane registers.
-class LazyRebaseIfTiling : public OpConversionPattern<scf::IfOp> {
+class BlockTileIfTiling : public OpConversionPattern<scf::IfOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
       ConversionPatternRewriter &b) const override {
-    if (!op->hasAttr("frisk.lazy_rebase") || isTiled(op)) return failure();
+    if (!hasBlockTileControlResults(op) || isTiled(op)) return failure();
+    if (op->hasAttr("frisk.mask_add_bypass") &&
+        getControlUniformity(op.getCondition()) != ControlUniformity::Workgroup)
+      return b.notifyMatchFailure(op, "block mask bypass requires workgroup-uniform control");
     SmallVector<LowerInfo, 0> layouts;
     SmallVector<Type> types;
     for (Value result : op.getResults()) {
@@ -2523,8 +2526,7 @@ struct MaskTileElement {
         mapper.map(oldArg, newArg);
       }
       for (auto &childOp : body->without_terminator()) {
-        if (compactPredicate && &childOp ==
-            yieldOp->getOperand(0).getDefiningOp<arith::SelectOp>().getCondition().getDefiningOp()) {
+        if (compactPredicate && &childOp == triangle->predicate.getDefiningOp()) {
           mapper.map(childOp.getResult(0),compactPredicate);
           continue;
         }
@@ -2720,7 +2722,7 @@ public:
           adaptor.getStarts(), input, TypeAttr::get(resultTy), tileLayoutAttrs(*resultInfo, rewriter),
           rewriter.getDenseI64ArrayAttr(getFragmentShape(vectorShape, *resultInfo)),
           rewriter.getBoolAttr(add && add.getLhs() == op.getResult()),
-          rewriter.getBoolAttr(uniformMasks));
+          rewriter.getBoolAttr(uniformMasks && !op->hasAttr("frisk.mask_clear_tile_excluded")));
       if (causalMask != "off")
         mask->setAttr("frisk.causal_mask_mode",rewriter.getStringAttr(causalMask));
       IRMapping mapping;
@@ -2729,7 +2731,8 @@ public:
     } else {
       resultVector = lowerFragmentMask(rewriter, loc, resultTy, vecTy, *resultInfo,
           adaptor.getStarts(), body, addend, add && add.getLhs() == op.getResult(),
-          uniformMasks, getFragmentShape(vectorShape, *resultInfo), causalMask);
+          uniformMasks && !op->hasAttr("frisk.mask_clear_tile_excluded"),
+          getFragmentShape(vectorShape, *resultInfo), causalMask);
     }
     Value block = fromThreadTile(resultVector, add ? add.getResult().getType() : op.getResult().getType(),
                                 *resultInfo, rewriter, loc);
@@ -4225,7 +4228,7 @@ public:
 // 普通控制流和已生成的线程计算不属于这份待转换列表。
 static bool isBlockTileOperation(Operation *op) {
   if (auto branch = dyn_cast<scf::IfOp>(op))
-    return branch->hasAttr("frisk.lazy_rebase");
+    return hasBlockTileControlResults(branch);
   if (auto read = dyn_cast<frisk::ReadMatrixFromShmOp>(op))
     return read.isBlockForm();
   return isa<frisk::GemmOp, frisk::MaskOp, frisk::AddOp, frisk::SubOp, frisk::MaxOp,
@@ -4539,7 +4542,7 @@ public:
       return !isBlockTileOperation(op) || isTiled(op);
     });
     RewritePatternSet patterns(context);
-    patterns.add<LazyRebaseIfTiling, SoftmaxRebaseRequiredTiling>(context);
+    patterns.add<BlockTileIfTiling, SoftmaxRebaseRequiredTiling>(context);
     patterns.add<MaskOpTiling>(context, uniformMasks, fuseMaskAdd, causalMask);
     patterns.add<ReadMatrixFromShmOpTiling, GemmOpTiling, Exp2OpTiling, CastOpTiling, FillOpTiling,
         ZeroOpTiling, AllocBufferOpTiling, CopyOpTiling, CopyToRegOpTiling,
@@ -5424,6 +5427,11 @@ LogicalResult normalizeTypedFragmentIR(func::FuncOp kernel) {
   eraseTriviallyDeadOps(kernel);
   bool safe = true;
   kernel.walk([&](scf::IfOp branch) {
+    if (branch->hasAttr("frisk.block_tile_if") && branch->hasAttr("frisk.mask_add_bypass") &&
+        getControlUniformity(branch.getCondition()) != ControlUniformity::Workgroup) {
+      branch.emitError("block mask bypass requires proven workgroup-uniform control");
+      safe = false;
+    }
     if (!branch->hasAttr("frisk.lazy_rebase")) return;
     auto uniformity = getControlUniformity(branch.getCondition());
     if (uniformity == ControlUniformity::Unknown) {

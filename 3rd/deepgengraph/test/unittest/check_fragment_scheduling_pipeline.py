@@ -17,7 +17,7 @@ CLEANUP = 'canonicalize{disable-patterns=FromElementsToShapeCast},cse'
 DMA = FRAGMENTS.replace(' -> !f\n    attributes', ' -> (!f, f32)\n    attributes').replace(
     'return %r : !f', 'return %r, %e : !f, f32')
 
-# The mask consumes a loop-carried score; its branch must stay inside the
+# The mask consumes a loop-carried score; it must stay inside the
 # loop while the immutable operand's DMA/wait/load can still be retained.
 MASK = r'''
 !f = !frisk.fragment<vector<1x2xf32>, {}>
@@ -113,24 +113,22 @@ def main():
         options = (f'heuristic-scheduling={str(scheduling).lower()} '
                    'retain-fragment-words=2')
         base = f'frisk-fragment-scheduling{{{options}}}'
-        early = f'frisk-fragment-scheduling{{{options} bypass-mask-adds=true}}'
-        result = run(MASK, early)
-        assert result == run(MASK, 'func.func(frisk-bypass-fragment-mask-adds),' + base)
-        assert 'frisk.mask_add_bypass' in result
-        assert 'frisk.mask_add_bypass' not in run(MASK, base)
+        result = run(MASK, base)
+        assert 'frisk.mask_add_bypass' not in result
         before, loop = result.split('affine.for', 1)
         assert 'async_copy_gm_to_shm' in before and 'wait_buffer_ready' in before
         assert 'load_frag' in before and 'load_frag' not in loop
-        assert 'scf.if' in loop and 'frisk.retained_words = 2 : i32' in loop
-        assert loop.index('elementwise_frag "add"') < loop.index('scf.if')
-        assert 'frisk.mask_add_bypass' not in run(
-            MASK.replace('attributes {thread_num', 'attributes {strictfp, thread_num'), early)
-        # Enabling bypass must add no cleanup when there is no eligible mask.
-        # In particular, do not CSE shared operand/broadcast carriers before
-        # the scheduler has selected its fusion and retention boundaries.
-        for source in (FUSION, PREFETCH, RETAIN, MEMORY_DEPENDENCY, DMA):
-            assert run(source, early) == run(source, base)
-    print('PASS: early mask bypass, score dependencies, DMA retention and FP guards')
+        assert 'frisk.mask_frag' in loop and 'frisk.retained_words = 2 : i32' in loop
+        assert loop.index('elementwise_frag "add"') < loop.index('frisk.mask_frag')
+    print('PASS: mask score dependencies and DMA retention')
+
+    for option in ('--frisk-bypass-fragment-mask-adds',
+                   '--frisk-fragment-scheduling=bypass-mask-adds=true'):
+        result = subprocess.run([str(TOOL), '-', option], input='module {}',
+                                text=True, capture_output=True, timeout=120)
+        assert result.returncode != 0, option
+        assert 'Unknown' in result.stderr or 'unknown' in result.stderr, result.stderr
+    print('PASS: removed fragment bypass pass and pipeline option are rejected')
 
 
 if __name__ == '__main__':

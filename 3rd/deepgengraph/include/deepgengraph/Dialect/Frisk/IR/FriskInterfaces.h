@@ -31,6 +31,12 @@ struct ExecutionSemantics {
 // frisk.block_uniform / frisk.wave_uniform attributes never establish proof.
 enum class ControlUniformity { Unknown, Wave, Workgroup };
 ControlUniformity getControlUniformity(Value value, unsigned depth = 0);
+// Structured choices of logical block tiles need result/yield layout bridges
+// before their types can become per-thread registers. Keep the legacy marker
+// readable for serialized lazy-rebase IR.
+inline bool hasBlockTileControlResults(Operation *op) {
+  return op->hasAttr("frisk.block_tile_if") || op->hasAttr("frisk.lazy_rebase");
+}
 ExecutionSemantics inferExecutionSemantics(Operation *op);
 ExecutionSemantics getExecutionSemantics(Operation *op);
 // Legality for ordinary local computation motion, not a scheduling decision.

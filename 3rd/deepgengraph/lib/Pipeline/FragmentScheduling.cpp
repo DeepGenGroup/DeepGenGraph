@@ -21,8 +21,6 @@ struct FragmentSchedulingPipelineOptions
       llvm::cl::desc("Retained 32-bit words per thread; 0 disables retention")};
   Option<unsigned> ldsPrefetchDistance{*this, "lds-prefetch-distance", llvm::cl::init(0)};
   Option<unsigned> ldsReductionPrefetchDistance{*this, "lds-reduction-prefetch-distance", llvm::cl::init(0)};
-  Option<bool> bypassMaskAdds{*this, "bypass-mask-adds", llvm::cl::init(false),
-      llvm::cl::desc("Permit approximate +0 mask-add bypass before fragment scheduling")};
   Option<bool> deferLaneSum{*this, "defer-lane-sum", llvm::cl::init(false),
       llvm::cl::desc("Permit approximate f32 lane-sum deferral before scheduling")};
   Option<unsigned> waveSize{*this, "wave-size", llvm::cl::init(0)};
@@ -31,12 +29,8 @@ struct FragmentSchedulingPipelineOptions
 
 void buildFragmentSchedulingPipeline(
     OpPassManager &pm, const FragmentSchedulingOptions &options) {
-  // Specialize while tile coordinates and fragment SSA are available. Keep
-  // normalization/CSE at their existing scheduling boundary, independently of
-  // this option: early CSE can share broadcast carriers between operand tiles,
-  // changing the retention cut and the subsequent shared-memory schedule.
-  if (options.bypassMaskAdds)
-    pm.addNestedPass<func::FuncOp>(createFragmentMaskAddBypassPass());
+  // Keep normalization/CSE at the scheduling boundary: early CSE can share
+  // broadcast carriers and change retention and shared-memory scheduling.
   if (options.deferLaneSum)
     pm.addNestedPass<func::FuncOp>(createFragmentDeferLaneSumPass(true, options.waveSize));
   if (options.heuristicScheduling)
@@ -69,7 +63,6 @@ void registerFragmentSchedulingPipeline() {
                                              options.retainFragmentWords,
                                              options.ldsPrefetchDistance,
                                              options.ldsReductionPrefetchDistance,
-                                             options.bypassMaskAdds,
                                              options.deferLaneSum,
                                              options.waveSize});
       });

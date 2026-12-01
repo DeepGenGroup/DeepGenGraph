@@ -1142,6 +1142,15 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::outs().flush(); src->dump();
   }
 
+  // Lazy rebasing must see the original QK + mask epilogue first. Keep the
+  // existing uniform/fusion switches; later stages cover unmatched patterns.
+  if (maskAddBypass == "approx" && uniformMasks &&
+      (fuseMaskAdd || causalMask == "finite")) {
+    AddFuncPass(frisk::createBlockMaskAddBypassPass());
+    llvm::outs() << "\n---------- after frisk-block-mask-add-bypass ---------\n";
+    llvm::outs().flush(); src->dump();
+  }
+
   if (!workgroupOptions.empty()) {
     auto reorder = frisk::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {
@@ -1241,7 +1250,6 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   fragmentScheduling.retainFragmentWords = retainFragmentWords;
   fragmentScheduling.ldsPrefetchDistance = kLDSPrefetch;
   fragmentScheduling.ldsReductionPrefetchDistance = kTailPrefetch;
-  fragmentScheduling.bypassMaskAdds = maskAddBypass == "approx";
   fragmentScheduling.deferLaneSum = deferLaneSum == "approx";
   fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
   PassManager fragmentPM(ctx.get());
