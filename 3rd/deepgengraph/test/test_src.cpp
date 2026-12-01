@@ -526,6 +526,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   unsigned pvInterleave = 0;
   frisk::MMAChainScheduleOptions mmaSchedule;
   bool vDoubleBuffer = false;
+  int64_t autoPipelineSlots = 0, autoPipelineDistance = -1;
   // Compatibility spelling only. Translate into generic early constraints;
   // there is no LLVM-level K DMA transformation.
   StringRef legacyDMAMode = "128";
@@ -621,6 +622,20 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     }
     if (option.starts_with("--cpsat-")) { llvm::errs() << "unknown CP-SAT option: " << option << '\n'; return 1; }
     bool consumed = false;
+    if (option.consume_front("--auto-pipeline-slots=")) {
+      if (option.getAsInteger(10, autoPipelineSlots) || autoPipelineSlots < 0) {
+        llvm::errs() << "use --auto-pipeline-slots=N (0 uses loop annotations)\n";
+        return 1;
+      }
+      continue;
+    }
+    if (option.consume_front("--auto-pipeline-distance=")) {
+      if (option.getAsInteger(10, autoPipelineDistance) || autoPipelineDistance < -1) {
+        llvm::errs() << "use --auto-pipeline-distance=N (-1 uses hints, 0 only versions buffers)\n";
+        return 1;
+      }
+      continue;
+    }
     if (option.consume_front("--causal-mask=")) {
       if (option != "off" && option != "i32" && option != "finite") {
         llvm::errs() << "use --causal-mask=off|i32|finite (finite assumes finite scores and ignores signed zero)\n";
@@ -1185,7 +1200,9 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     auto autoPipeline = mlir::pipeline::createAutoPipelinePass();
     if (failed(autoPipeline->initializeOptions(
             std::string("double-buffer=") + (vDoubleBuffer ? "true" : "false") +
-                " cross-iteration=" + (crossBNK0 ? "true" : "false"),
+                " cross-iteration=" + (crossBNK0 ? "true" : "false") +
+                " buffer-slots=" + std::to_string(autoPipelineSlots) +
+                " prefetch-distance=" + std::to_string(autoPipelineDistance),
             [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
       return 1;
     pipelinePM.addNestedPass<func::FuncOp>(std::move(autoPipeline));
@@ -1832,7 +1849,7 @@ int main(int argc, char** argv) {
                  << "--pv-guard-group=-1|0..32 (default -1), "
                  << "--qk-guard-group=-1|0..32 (default 2), "
                  << "--qk-prefetch-words=N (default 32 words/thread)\n";
-    llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [uniform-masks:0] [prefetch-packets:0] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pv-interleave=0|1|2|4] [--v-double-buffer=0|1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--k-lds-prefetch=0..8] [--k-tail-prefetch=0..8] [--cross-bn-k0=0|1] [--causal-mask=off|i32|finite] [--simplify-bounded-affine=1] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--elide-backedge-barrier=1] [--retain-fragment-words=0] [--simplify-loop-control=1] [--coalesce-waits=1] [--swizzle-q/k/v=off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false] [--workgroup-query-axis=y] [--workgroup-head-axis=x]\n";
+    llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [uniform-masks:0] [prefetch-packets:0] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pv-interleave=0|1|2|4] [--v-double-buffer=0|1] [--auto-pipeline-slots=0] [--auto-pipeline-distance=-1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--k-lds-prefetch=0..8] [--k-tail-prefetch=0..8] [--cross-bn-k0=0|1] [--causal-mask=off|i32|finite] [--simplify-bounded-affine=1] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--elide-backedge-barrier=1] [--retain-fragment-words=0] [--simplify-loop-control=1] [--coalesce-waits=1] [--swizzle-q/k/v=off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false] [--workgroup-query-axis=y] [--workgroup-head-axis=x]\n";
     llvm::errs() << "Named aliases (use --name=value; legacy positional arguments remain supported):\n  --input=VALUE\n  --pipeline=VALUE\n  --output=VALUE\n  --reorder=VALUE\n  --pack-shared=VALUE\n  --wmma-layout=VALUE\n  --math=VALUE\n  --threads=VALUE\n  --block-warps=VALUE\n  --register-lifetimes=VALUE\n  --uniform-masks=VALUE\n  --prefetch-packets=VALUE\n  --fuse-mask-add=VALUE\n  --lds-reuse-words=VALUE\n  --dma-pack=VALUE\n  --dma-export=VALUE\n  --qk-tile=VALUE\n  --vo-tile=VALUE\nNamed and positional values for the same argument cannot be combined.\n";
     return help ? 0 : 1;
   }

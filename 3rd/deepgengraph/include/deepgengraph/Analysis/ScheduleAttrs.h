@@ -8,7 +8,8 @@ namespace mlir::frisk {
 
 // 手动指定或软流水生成的调度。
 inline bool hasPipelineScheduleAttr(Operation *op) {
-  for (StringRef name : {"pipeline.stage", "pipeline.order", "pipeline.scheduled", "pipeline_slot"})
+  for (StringRef name : {"pipeline.stage", "pipeline.order", "pipeline.scheduled",
+                        "pipeline.buffer_versioned", "pipeline_slot"})
     if (op->hasAttr(name)) return true;
   return false;
 }

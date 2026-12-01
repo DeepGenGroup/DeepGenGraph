@@ -151,12 +151,11 @@ scf.for %outer = %a to %b step %s {
         _, preview, _ = self.invoke("--case", "baseline", "--dry-run")
         command = shlex.split(next(line for line in preview.splitlines() if line.startswith("env ")))
         self.assertEqual(command[3], str(tune.default_paths()[1]))
-        self.assertEqual(command[7:23],
-                         ["1", "1", "3.3", "34816", "approx", "256", "4,1",
+        self.assertEqual(command[7:22],
+                         ["1", "1", "3.3", "approx", "256", "4,1",
                           "1", "1", "1", "0", "0", "useKPack", "asm128", "32", "32"])
-        self.assertEqual(command[23:],
-                         ["--frag-prefetch=1", "--frag-prefetch-words=4",
-                          "--retain-fragment-words=0",
+        self.assertEqual(command[22:],
+                         ["--retain-fragment-words=0",
                           "--pv-interleave=0", "--v-double-buffer=0",
                           "--k-dma=128", "--k-dma-arg=1", "--k-lds-prefetch=0",
                           "--k-tail-prefetch=0",
@@ -166,6 +165,9 @@ scf.for %outer = %a to %b step %s {
                           "--defer-lane-sum=off",
                           "--local-reduce=off", "--local-reduce-chains=4",
                           "--local-reduce-min-inputs=16", "--local-reduce-ops=all",
+                          "--softmax-fragments=off", "--lazy-softmax-base=off",
+                          "--softmax-cvt-pack=off", "--hoist-lds-bases=1",
+                          "--hoist-lane-shuffles=1", "--dump-llvm-passes=0", "--llvm-opt=3",
                           "--swizzle-q=off", "--swizzle-k=off", "--swizzle-v=off",
                           "--swizzle-q-arg=-1", "--swizzle-k-arg=-1", "--swizzle-v-arg=-1",
                           "--workgroup-group-size=0", "--workgroup-reverse=0"])
@@ -184,7 +186,7 @@ scf.for %outer = %a to %b step %s {
 
     def test_invalid_flags(self):
         for assignment in ("pipeline-stages=0", "pipeline-stages=65", "coalesce-waits=2",
-                           "frag-prefetch-words=0", "qk-tile=-1", "alignment=3",
+                           "qk-tile=-1", "alignment=3",
                            "retain-fragment-words=-1", "retain-fragment-words=1.5",
                            "retain-fragment-words=4294967296", "retain-fragment-words=true"):
             with self.subTest(assignment=assignment), self.assertRaises(SystemExit) as error:
@@ -198,7 +200,7 @@ scf.for %outer = %a to %b step %s {
         self.assertEqual((cfg["workgroup-group-size"],cfg["workgroup-reverse"],cfg["swizzle-k"]),
                          ("8","1","8:6"))
         self.assertEqual([cfg[k] for k in tune.POSITIONAL_KEYS],
-                         ["1","1","3.3","34816","approx","256","4,1",
+                         ["1","1","3.3","approx","256","4,1",
                           "1","1","1","0","0","useKPack","asm128","32","32"])
         self.assertEqual((cfg["pipeline-stages"],cfg["loop-mark"],cfg["coalesce-waits"]),
                          ("none","1","0"))
@@ -220,9 +222,8 @@ scf.for %outer = %a to %b step %s {
         _, text, _ = self.invoke("--case", "online-baseline", "--list")
         cfg = json.loads(text)[0]["parameters"]
         self.assertEqual(cfg, dict(tune.RETAINED32_BASE,
-                                  **{"workgroup-group-size": "4", "frag-prefetch": "0"}))
+                                  **{"workgroup-group-size": "4"}))
         _, preview, _ = self.invoke("--case", "online-baseline", "--dry-run")
-        self.assertIn("--frag-prefetch=0", preview)
         self.assertIn("--workgroup-group-size=4", preview)
         self.assertIn("--retain-fragment-words=32", preview)
 
@@ -243,6 +244,14 @@ scf.for %outer = %a to %b step %s {
         facts = tune.ir_facts("", "MaskAddBypassThread: Attn_p2: 1 groups, 16 additions bypassed (approx)\n")
         self.assertEqual(facts["mask_add_bypass_reports"],
             [dict(function="Attn_p2", groups=1, additions=16, mode="approx", stage="thread")])
+        facts = tune.ir_facts("", "MaskAddBypassBlock: Attn_p2: 1 groups, 16 additions bypassed (approx)\n"
+                              "MaskAddBypassThread: Attn_p2: 0 groups, 0 additions bypassed (approx)\n")
+        self.assertEqual(facts["mask_add_bypass_reports"],
+            [dict(function="Attn_p2", groups=1, additions=16, mode="approx", stage="block"),
+             dict(function="Attn_p2", groups=0, additions=0, mode="approx", stage="thread")])
+        facts = tune.ir_facts("", "MaskAddBypassBlock: Attn_p2: 1 groups, 16384 additions bypassed (approx)\n")
+        self.assertEqual(facts["mask_add_bypass_reports"],
+            [dict(function="Attn_p2", groups=1, additions=16384, mode="approx", stage="block")])
 
     def test_defer_lane_sum_options(self):
         _, preview, _ = self.invoke("--case", "online-baseline", "--set", "defer-lane-sum=approx", "--dry-run")

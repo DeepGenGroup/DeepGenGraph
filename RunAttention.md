@@ -17,6 +17,17 @@ BHSD 分别是 batch、head 数、序列长度、head 维度。默认 BHSD 为
 `1,32,4096,128`，BM/BN/BK 为 `128/128/32`，使用 online softmax。
 `--causal` 接受 `true/false/1/0/both`，省略值等同于 `true`；兼容 `--casual` 拼写。
 
+生成的 kernel 通过 `frisk.arg_layouts` 声明各个 launch buffer 的 memref
+布局，顺序为输入参数加输出 buffer，轴顺序为 `arg_permutes` 之后的逻辑轴。
+Q/V/O 为逻辑 BHSD；K 为逻辑 BHDS，但 strides 为 `[H*S*D, S*D, 1, D]`，
+因此四个 buffer 在调用方仍全部按 BHSD 连续存储。布局直接落到输入 memref
+类型，不生成 `memref.transpose`，也不运行 `NormalizeAttentionKLayout`。
+`frisk.arg_roles` 显式提供 q/k/v 角色，供共享内存规划使用。
+
+`block_ptr_of` 的 `base_offset` 仍编码连续逻辑形状内的坐标：例如 K 的
+key 起点为 `headBase + n`。前端先解出逻辑坐标，实际地址由 memref strides
+决定，不应再手工把此 offset 乘 D。未声明布局的旧输入仍使用原兼容流程。
+
 ## 批量配置
 
 ```bash

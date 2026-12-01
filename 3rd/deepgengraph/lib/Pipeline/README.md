@@ -1,5 +1,46 @@
 # Pipeline 模块（FA3 风格软件流水）
 
+## Buffer 版本化与循环预取独立配置
+
+`LoopBufferPlan` 共用完整 tile 识别、存储所有权/别名、读者生命周期、
+精确 task readiness 和 block-uniform 检查，然后分别物化 buffer 版本与
+可选的跨迭代预取。物理 LDS 分配仍在最终调度之后由共享内存规划处理。
+
+* `frisk-multiversion-buffer` 只轮转 buffer，保持原循环 bounds、step、
+  iter_args、copy 与 wait 的位置，不生成序言、未来地址和 task FIFO。
+  循环使用 `frisk.buffer_slots = N : i64`，也兼容已有的 pipeline hint；
+  pass 的 `slots=N` 可覆盖槽数。同步 copy 仍为同步 copy。
+* `frisk-auto-pipeline` 使用同一份分析与版本化实现，另有
+  `buffer-slots=N` 和 `prefetch-distance=D`。`D=0` 调用纯版本化路径；
+  `D>0` 才生成预取序言、任务队列和退出 drain。当前发射顺序要求 `N>D`，
+  不足时原样回退。槽数最多 64，默认 `N=hint`、`D=hint-1` 保持兼容。
+  只有 `frisk.buffer_slots`、没有 pipeline hint 时，默认 `D=0`。
+
+```bash
+build/test/ThreadTilingTest input.mlir --frisk-multiversion-buffer='slots=2'
+build/test/ThreadTilingTest input.mlir \
+  --frisk-auto-pipeline='buffer-slots=4 prefetch-distance=1'
+# 与独立版本化入口等价：
+build/test/ThreadTilingTest input.mlir \
+  --frisk-auto-pipeline='buffer-slots=2 prefetch-distance=0'
+```
+
+MyTest 对应 `--auto-pipeline-slots=N --auto-pipeline-distance=D`，只影响
+标记循环；`--v-double-buffer` 的直线流计划与 `--cross-bn-k0` 的跨 BN
+计划仍各自独立。未标记循环不会因为全局选项而自动成为候选。
+`frisk.buffer_slots` 会随 SCF→affine 和 tensor→Frisk 转换保留。
+
+先选择槽数与调度，再一次性物化；这两个 pass 是同一规划的不同入口，
+不是先把 IR 版本化、再对已物化结果做第二次预取。版本化后的循环标记为
+`pipeline.buffer_versioned`，现有调度器尊重其所有权。两条路径都保留显式
+旧读者交接，纯版本化不会自动删除 barrier，也不代表已有性能提升。
+只有提前 copy 的路径要求源地址独立于 loop-carried 计算。
+
+回归：`test/unittest/check_multiversion_buffer.py`（传入 ThreadTilingTest
+路径），以及原有 `check_auto_pipeline.py`、`check_auto_pipeline_shm_reuse.py`。
+覆盖独立槽数/距离、延迟 DMA、负/非零/极值 bounds、短循环与多轮复用、
+原 copy/wait 顺序、零距离递推地址、非法别名/缺失等待和幂等性。
+
 ## AutoPipeline 的早期展开与跨轮计划
 
 `double-buffer=true` 或 `cross-iteration=true` 开启时，先展开标有

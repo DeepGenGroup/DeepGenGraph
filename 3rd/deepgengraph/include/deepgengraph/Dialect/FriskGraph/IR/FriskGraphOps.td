@@ -1,5 +1,5 @@
-#ifndef FRISK_OPS
-#define FRISK_OPS
+#ifndef FRISK_GRAPH_OPS
+#define FRISK_GRAPH_OPS
 
 include "deepgengraph/Dialect/Frisk/IR/FriskDialect.td"
 include "deepgengraph/Dialect/Frisk/IR/FriskEnums.td"
@@ -25,15 +25,20 @@ include "mlir/Interfaces/InferTypeOpInterface.td" // SameOperandsAndResultRank
 class FriskGraph_Op<string mnemonic, list<Trait> traits = []> :
   Op<Frisk_Dialect, mnemonic, !listconcat(traits, [Frisk_ExecutionOpInterface])>;
 
-def FriskGraph_MatmulOp : Frisk_Op<"matmul", [Pure]> {
-  let summary = "matmul";
+def FriskGraph_MatmulOp : FriskGraph_Op<"matmul", [Pure]> {
+  let summary = "Matrix multiplication with result-typed accumulation";
 
   let description = [{
+    Computes lhs [M, K] @ rhs [K, N] -> result [M, N], starting
+    from a zero accumulator. The operands have the same floating-point
+    element type; accumulation uses the result element type. In particular,
+    f16 inputs and an f32 result describe the mixed-precision QK and PV
+    products in FlashAttention. Transpose is explicit in the input graph.
   }];
 
   let arguments = (ins
     AnyRankedTensor:$lhs,
-    AnyRankedTensor:$rhs,
+    AnyRankedTensor:$rhs
   );
 
   let results = (outs
@@ -48,7 +53,7 @@ def FriskGraph_MatmulOp : Frisk_Op<"matmul", [Pure]> {
 }
 
 def FriskGraph_OnlineSoftmaxOp
-    : Frisk_Op<"online_softmax", [Pure]> {
+    : FriskGraph_Op<"online_softmax", [Pure]> {
 
   let summary =
       "Incrementally update row-wise online softmax state";
@@ -70,6 +75,22 @@ def FriskGraph_OnlineSoftmaxOp
     The weights are unnormalized exponential weights.
     The rescale factor updates a separate attention
     accumulator.
+
+    All inputs and outputs have the same floating-point element type.
+    exp_base is "e" for exp or "2" for exp2. Scores must already include
+    scaling and masking; exp2 scores include the log2(e) scale factor.
+    For each row, with E(x) = exp(x) or exp2(x):
+
+      next_max = max(prev_max, reduce_max(scores))
+      rescale  = E(prev_max - next_max)
+      weights  = E(scores - next_max)
+      next_sum = prev_sum * rescale + reduce_sum(weights)
+
+    Initialize prev_max to -inf and prev_sum to zero. Each row must have
+    a finite next_max (at least one finite current or preceding score).
+    The separate output accumulator is updated as
+      next_acc = prev_acc * rescale[:, None] + weights @ value_tile
+    and normalized by next_sum[:, None] after the final key tile.
   }];
 
   let arguments = (ins
@@ -93,4 +114,4 @@ def FriskGraph_OnlineSoftmaxOp
       "functional-type(operands, results)";
 }
 
-#endif // FRISK_OPS
+#endif // FRISK_GRAPH_OPS

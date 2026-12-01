@@ -44,6 +44,7 @@ EXPLANATIONS = [
     ('llvm optimizeLocalReductions', '线程内 max/sum 拆成四条链后树形合并，运算次数不变，依赖深度变浅。'),
     ('llvm deferLaneSums', '分母的跨 lane 求和从每轮一次改到循环结束一次；max 仍每轮通信。'),
     ('llvm prefetchGlobalPackets', '普通 global load 的寄存器预取。direct DMA 路径可能无匹配。'),
+    ('thread prefetchGlobalPackets', '晚期 ThreadIR 将普通 global load 提到 exp2 前；受同块、同步边界和 8-word 预算限制，direct DMA 不匹配。'),
     ('llvm optimizeRegisterLifetimes', '缩短地址和 exp2 中间值的寿命，尽早打包。'),
     ('llvm canonicalizeLDSGEPs', 'LDS 地址规范化为公共基址 + 常量偏移，保留合并成 ds_read2_b64 的机会。'),
     ('llvm lowerAsyncDMA', '异步 DMA 降为 buffer_load ... lds 内联汇编；复用已外提的 readfirstlane。'),

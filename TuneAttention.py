@@ -731,7 +731,7 @@ def ir_facts(text, diagnostics):
             "mask_add_bypass_reports": [dict(function=fn, groups=int(groups),
                                              additions=int(adds), mode=mode, stage=stage.lower())
                 for stage, fn, groups, adds, mode in re.findall(
-                    r"MaskAddBypass(Fragment|Thread): ([^\n:]+): (\d+) groups, (\d+) additions bypassed \((approx)\)", diagnostics)],
+                    r"MaskAddBypass(Block|Thread): ([^\n:]+): (\d+) groups, (\d+) additions bypassed \((approx)\)", diagnostics)],
             "buffer_dma128_sites": text.count("buffer_load_dwordx4 "),
             "buffer_dma32_sites": len(re.findall(r"buffer_load_dword\s", text)),
             "lds_b64_half_load_sites": len(re.findall(r"= load <4 x half>, ptr addrspace\(3\)", text)),

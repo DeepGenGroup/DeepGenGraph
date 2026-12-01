@@ -1027,8 +1027,8 @@ struct ForTypeConversionPattern : public OpConversionPattern<affine::AffineForOp
         adaptor.getUpperBoundOperands(), op.getUpperBoundMap(),
         op.getStepAsInt(),
         newIterArgs);  // ✅ 关键：传入转换后的 args
-    if (Attribute hint = op->getAttr("frisk.pipeline_hint"))
-      newForOp->setAttr("frisk.pipeline_hint", hint);
+    for (StringRef name : {"frisk.pipeline_hint", "frisk.buffer_slots"})
+      if (Attribute hint = op->getAttr(name)) newForOp->setAttr(name, hint);
     if (Attribute hint = op->getAttr("frisk.simplify_loop"))
       newForOp->setAttr("frisk.simplify_loop", hint);
 
@@ -1170,8 +1170,8 @@ struct AffineForEmptyInitsAndYieldPattern : public OpConversionPattern<affine::A
       }
     );
 
-    if (Attribute hint = op->getAttr("frisk.pipeline_hint"))
-      newForOp->setAttr("frisk.pipeline_hint", hint);
+    for (StringRef name : {"frisk.pipeline_hint", "frisk.buffer_slots"})
+      if (Attribute hint = op->getAttr(name)) newForOp->setAttr(name, hint);
     if (Attribute hint = op->getAttr("frisk.simplify_loop"))
       newForOp->setAttr("frisk.simplify_loop", hint);
     // Move the body instead of cloning it. Cloning an outer loop also clones
@@ -1270,8 +1270,8 @@ struct SCFForToAffineFor : public OpConversionPattern<scf::ForOp> {
     }
     
     auto affineFor = rewriter.create<affine::AffineForOp>(op->getLoc(), lbvr, lbMap, ubvr, ubMap, stepNum, op.getInitArgs());
-    if (Attribute hint = op->getAttr("frisk.pipeline_hint"))
-      affineFor->setAttr("frisk.pipeline_hint", hint);
+    for (StringRef name : {"frisk.pipeline_hint", "frisk.buffer_slots"})
+      if (Attribute hint = op->getAttr(name)) affineFor->setAttr(name, hint);
     if (Attribute hint = op->getAttr("frisk.simplify_loop"))
       affineFor->setAttr("frisk.simplify_loop", hint);
         

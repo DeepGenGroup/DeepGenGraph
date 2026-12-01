@@ -25,8 +25,10 @@
 # Fragment CP-SAT 调度、线程合法化和 LLVM 导出，并在第 4 部分补充白话说明。
 # 补充 V 双缓冲逻辑规划前移至 AutoPipeline、V0 首次 DMA 提前发射的回退修复；
 # 后续更新：提前展开有标记的内层 QK，跨 bn K0 逻辑规划也前移至 AutoPipeline；
-# Fragment 调度统一收拢为 buildFragmentSchedulingPipeline；mask-add bypass 进入
-# Fragment 管线入口，随后再执行 reorder / 循环特化 / retention / LDS 预取 / DMA 调度。
+# Fragment 调度统一收拢为 buildFragmentSchedulingPipeline，执行 lane-sum deferral、
+# reorder / 循环特化 / retention / LDS 预取 / DMA 调度。
+# 当前主路径进一步前移为第 83 项 BlockMaskAddBypass，位于 BlockLazySoftmaxBase
+# 之后；Fragment 层的 bypass 已删除，第 20 项保留为 ThreadIR fallback。
 # 本次按 cc8e2a12 核对第 4 部分：调度相关 Pass 用 frisk.sched_barrier 固定相对顺序，
 # 各 Pass 按“保护什么”算出 allow-mask（见 4H），secondLowering 把两段同步清理
 # 合成一次 SynchronizationCleanup 调用，再按 CP-SAT / 启发式决定是否做依赖裁剪；
@@ -35,8 +37,8 @@
 # 以下保留已有优化记录：第 25 项为独立的通用 LLVM 清理，支持 --llvm-cleanup 四种模式；
 # MMA / convert_pack 锚点的契约在 LLVM translation 时补齐，不再由主路径后置扫描。
 # 补充 ExecutionOpInterface、最新 BK32 实测与清理/调度消融记录，修正测试迁移路径。
-# 当前工作区：第 22/34 项计算图改写均已前移至 FragmentScheduling 调度前；
-# 第 34 项为 FragmentLazySoftmaxBase，旧 ThreadIR 入口仅供兼容，不在 MyTest 主线重跑。
+# 当前工作区：第 22 项在 FragmentScheduling 调度前；第 34 项已前移至 BlockIR。
+# 第 34 项为 BlockLazySoftmaxBase，旧 ThreadIR 入口仅供兼容，不在 MyTest 主线重跑。
 # 第 35 项仍在 ThreadIR；转换两端的生命周期锚点由 ROCm lowering 生成，
 # FriskLLVMTranslation 校验并补齐属性，保留锚点的 sideeffect。
 # 第 71 项补列 ThreadPrefetchGlobalPackets；旧 LLVM prefetchMMACFragments 及
@@ -203,7 +205,7 @@ def final_program_one_block(bx, by):
 # 第 27 项分两段：第 51 项内部做逻辑规划，第 15 项内部做物理校验与落实。
 # 第 32 项也按相同边界拆分，逻辑跨轮关系已前移至第 51 项。
 # 第 52 项在第 5、6 项中分别调用；第 57 项分别观察 fragment 和 thread。
-# 第 82 项是 FragmentScheduling 入口的 mask bypass，第 20 项仍保留在线程级补处理；
+# 第 83 项是 BlockIR 的 mask bypass，第 20 项仍保留在线程级补处理；
 # 两者共用 --mask-add-bypass=approx，MyTest 要求同时使用 --math=approx。
 # 白话主线：整理输入 → 分块 → 分配线程任务和数据布局 → 安排流水 → 展开线程代码 → 导出。
 # 注意：block 级流水可先安排“整块数据”的搬运；精确的线程布局随后才确定。
@@ -229,6 +231,10 @@ PIPELINE = [
      "真实切加载/分配；新 QK 归约循环默认带 frisk.simplify_loop + frisk.loopUnrollFull，供第 9/51/15 项展开；无 GPU 单项计时"),
     # --pipeline=1 在此标注手动 stage/order，第 5 项后才运行 PipelineSchedule。
     (36, "FriskOpFuse（分块后）",            "block",    "同上",                          "补充分块暴露的融合机会"),
+    (34, "BlockLazySoftmaxBase",             "block，tile/fuse 之后、布局转换之前", "--lazy-softmax-base=8；非 CP-SAT；默认 off",
+     "改写 QK 初值与 softmax 基准递推，生成重缩放谓词和寄存器慢路径，fragment lowering 再生成 wave_any；历史实验版 1.0582x，非本次迁移计时"),
+    (83, "BlockMaskAddBypass",                "block，第 34 项之后、布局转换之前", "--mask-add-bypass=approx；要求 math=approx 和 uniform-masks，且 fuse-mask-add 或 causal-mask=finite",
+     "匹配相邻单用户 mask+add；完整可见 tile 返回 score，公共分支桥接保持布局，masked 分支禁止重复特化；20 保留补处理；无 GPU 单项计时"),
     (2,  "ReorderWorkgroups",                "block",    "--workgroup-group-size=32",     "重排 query/head 的 workgroup 访问次序；历史 1.0645x"),
     (3,  "NormalizeAttentionKLayout",        "block",    "Attn_p2 缺失或无 frisk.arg_layouts", "显式布局保留输入 ABI"),
     (4,  "PromoteGlobalToSharedAsync",       "block",    "FRISK_GM_TO_SHM_MODE 非 legacy", "将合适的 GM→LDS copy 改为异步搬运及显式 readiness"),
@@ -255,15 +261,11 @@ PIPELINE = [
     # 转换后先做 VectorSafeCanonicalizer，再融合剩余的 fragment 累加。
     (7,  "FuseFragmentAccumulator",          "fragment", "默认",                          "把可融合的 fragment 加法并入 gemm_frag 累加器"),
     (80, "FragmentScheduling（frisk-fragment-scheduling）", "fragment，组合流水", "默认；CP-SAT 关闭 heuristic-scheduling",
-     "统一入口 buildFragmentSchedulingPipeline；顺序：82 → 22 → 34 → 8 → canonicalize/CSE → 9(+CSE) → 10 → 29/31 → 11；各项按开关执行，CP-SAT 仍可运行 82/22/9/10"),
-    # 子流水内先做 mask 特化再 reorder；canonicalize/CSE 保持在 reorder 后的既有边界。
-    # 不能在 bypass 后额外提前 CSE：共享广播载体可能改变 retention 切分及后续存储调度。
-    (82, "FragmentMaskAddBypass",            "fragment，第 80 项入口", "--mask-add-bypass=approx；要求 math=approx",
-     "匹配 uniform 且已融合 addend 的 causal mask，完整可见 tile 直接返回 score；CP-SAT 也按开关执行，ThreadIR 的第 20 项仍保留"),
+     "统一入口 buildFragmentSchedulingPipeline；顺序：22 → 8 → canonicalize/CSE → 9(+CSE) → 10 → 29/31 → 11；各项按开关执行，CP-SAT 仍可运行 22/9/10"),
+    # 子流水内先做 lane-sum deferral 再 reorder；canonicalize/CSE 保持在 reorder 后的既有边界。
+    # 不能额外提前 CSE：共享广播载体可能改变 retention 切分及后续存储调度。
     (22, "FragmentDeferLaneSum",             "fragment，第 80 项内部，调度前", "--defer-lane-sum=approx；要求 math=approx；含 CP-SAT",
      "将循环内 reduce_frag 改为本地归约，循环出口插入 lane_reduce_frag；历史 causal 组合 1.0347x（含 20/21），无本次迁移单项计时"),
-    (34, "FragmentLazySoftmaxBase",          "fragment，第 80 项内部，22 之后、8 之前", "--lazy-softmax-base=8；非 CP-SAT；默认 off",
-     "改写 QK 初值与 softmax 基准递推，生成 wave_any 和纯寄存器慢路径，保留 GEMM/load 循环；历史实验版 1.0582x，非本次迁移计时"),
     # 统一入口已收拢为 FragmentScheduling；FriskFragIRReorder 仍是内部 Pass 的源码名。
     (8,  "FriskFragIRReorder",               "fragment，第 80 项内部", "非 CP-SAT 路径",       "循环融合 + fragment 一级 lookahead"),
     (9,  "SimplifyLoopControl",              "fragment，第 80 项内部", "--simplify-loop-control=1；only-marked 默认 true，trip<=8，每函数 2048 op 预算",
@@ -305,7 +307,7 @@ PIPELINE = [
     (19, "ApproximateThreadMath",            "thread",   "math=approx 或 mmac-recip",    "倒数复用；native exp2 属于 lowering"),
     # 计算图变化。暂时视为数学算法优化
     (20, "ThreadMaskAddBypass",              "thread",   "--mask-add-bypass=approx（本 case 无 mask）",
-     "静态线程向量暴露后再做一次结构化 bypass；fragment 级 bypass 已由第 82 项提前执行，避免清理合并广播载体后改变 retention 工作图"),
+     "静态线程向量暴露后补处理第 83 项 BlockIR 未匹配的 mask/add 模式"),
     # 计算图变化。暂时视为数学算法优化
     (21, "ThreadReductions（local reduction）", "thread", "--local-reduce=legal|approx；非 CP-SAT", "缩短线程内归约依赖链；与 22 的 legal 兼容路径合用一次 Pass；历史 causal: 1.0347x（含 20、22）"),
     (22, "ThreadReductions（lane sum 兼容路径）", "thread，可选；与 21 合用一次 Pass", "--defer-lane-sum=legal；非 CP-SAT", "仅保留 i32 精确递推的延迟跨 lane 求和；f32 approx 已在 fragment 完成"),
@@ -370,7 +372,7 @@ PIPELINE = [
 # 23 后仅有可选的 LDS 复用 73；DMA 导出及 late 之后，k-lds-prefetch!=0 时
 # canonicalizeLLVMExport 做通用 CSE/InstCombine 清理；anchorNextKSums 再调用一次
 # （幂等），最后默认 O3。LLVM 不再运行 33，none 也不关闭这些其他步骤。
-# 第 34 项在 FragmentScheduling 内、22 之后和 8 之前执行 FragmentLazySoftmaxBasePass；
+# 第 34 项在 BlockIR tile/fuse 之后执行 BlockLazySoftmaxBasePass；
 # 第 35 项在 18 之后、first/secondLowering 之前执行 ThreadSoftmaxCvtPackPass，各自可独立开启。
 # 第 35 项在 ThreadIR 选择转换边，ROCm lowering 落实指令和两端锚点；LLVM 不再匹配转换。
 # --llvm-opt=0 可关闭最终 O3，--llvm-opt=3 为默认；CP-SAT 跳过最终 O3。
@@ -695,8 +697,8 @@ PIPELINE = [
 #     swizzle 是有规则地重排地址，目的是减少多个 lane 同时挤向同一 LDS bank。
 # 37：把“等数据准备好”尽量放到第一次真正使用附近，让等待前还能做别的工作。
 # 7~11：融合累加器、调整片段顺序、简化小循环、保留不变片段、提前搬运。
-#     统一入口 80 在 reorder 之前先按开关执行 82 的 mask bypass、22 的延迟 lane sum、
-#     34 的滞后基准改写；调度因此能看到真实计算依赖，34 仅用于非 CP-SAT。
+#     统一入口 80 在 reorder 之前先按开关执行 22 的延迟 lane sum。
+#     34 的滞后基准改写和 83 的 mask bypass 已在 BlockIR 执行，34 仅用于非 CP-SAT。
 # 12：分析共享数据“从何时开始到何时结束仍可能被使用”，不是这里就直接分配物理槽。
 # 57：在 fragment/thread 两处报告同时活跃的数据量；用于找寄存器压力峰值。
 #     这是估算和诊断，不会自动减少寄存器，也不等于机器码最终的 VGPR 数或 spill 结果。
@@ -752,7 +754,7 @@ PIPELINE = [
 # ExecutionOpInterface：操作共同提供的执行语义查询，辅助判断能否移动/融合，
 #     是基础设施而非单独 Pass；更详细说明见本部分末尾。
 # ThreadLazySoftmaxBase：旧 ThreadIR 输入的兼容入口；MyTest 已改用第 34 项的
-#     FragmentLazySoftmaxBase，不在后段重复改写。ThreadDeferLaneSum 的 f32 入口也仅兼容旧输入。
+#     BlockLazySoftmaxBase，不在后段重复改写。ThreadDeferLaneSum 的 f32 入口也仅兼容旧输入。
 # prefetchMMACFragments：实现、调用和 --frag-prefetch / --frag-prefetch-words 已删除；
 #     当前 LDS 预取使用 29/31，普通 GM packet 预取使用 71，LLVM LDS 复用仍为 73。
 #
@@ -796,7 +798,7 @@ PIPELINE = [
 #   手动 --pipeline=1：第 40 项后标注 stage/order，第 5 项及 CSE 后由 PipelineSchedule
 #     展开序言、稳态、收尾。AutoPipeline 尊重已有调度标记。
 #   CP-SAT（--pipeline=0）：--cpsat-export / --cpsat-baseline / --cpsat-import 任一启用，
-#     关闭 AutoPipeline。第 7 项后仍跑 fragment 子流水的规范化、可选 82/22/9/10；
+#     关闭 AutoPipeline。第 7 项后仍跑 fragment 子流水的规范化、可选 22/9/10；
 #     跳过 34、8、29/31、11（由 heuristic-scheduling=false 控制）。
 #     在第 12 项前设置 cpsat.preserve_schedule，调用 processScheduleJSON，
 #     展开所选外循环内的静态循环，在 FragmentIR 导出问题/基线或校验并应用外部解。
@@ -819,7 +821,7 @@ PIPELINE = [
 #     或 --cpsat-baseline=baseline.json，在第 10 项后处理 typed Fragment 调度图。
 #     求解器在外部生成 JSON，编译器校验后导入；启用时跳过 AutoPipeline、第 8/11 项，
 #     以及会改变既定顺序的多项 Thread/LLVM 调度、两轮 25 和最终 O3。
-#     第 82 项的 mask bypass、第 22 项的 f32 延迟 lane sum 和第 9/10 项会改变工作图，
+#     第 83 项的 BlockIR mask bypass、第 22 项的 f32 延迟 lane sum 和第 9/10 项会改变工作图，
 #     因此按各自开关在导出之前执行；第 34 项仍跳过。
 #     LowerFriskFragments 仍落实存储，但关闭其双缓冲/跨轮预取选项；不再次另排一套流水。
 #     secondLowering 的同一次 SynchronizationCleanup 仍做局部重复同步合并（38），
@@ -892,7 +894,7 @@ PIPELINE = [
 
 # 已前移 / 合并关系（旧名字仅用于查历史，不是当前 MyTest 的执行入口）：
 #   optimizeApproximateRegisterMath → 19 + native exp2 lowering。
-#   bypassMaskAdds → Fragment 入口 82 + ThreadIR 补处理 20；
+#   mask-add bypass → BlockIR 主路径 83 + ThreadIR 补处理 20；
 #   optimizeLocalReductions → 21；deferLaneSums → 22。
 #   canonicalizeLDSGEPs → 24；interleavePVAccumulators → 26。
 #   doubleBufferV → 51 内的 27 逻辑计划 + 15 内的 27 物理落实；独立 Thread V Pass 已删除。
@@ -1284,12 +1286,11 @@ def mask_bypass_after(S):
 # 限制：--mask-add-bypass 仅 off|approx；允许 signed-zero 差异，不保证 NaN 位模式。
 # 动态索引、逃逸消费者、内存/同步边界、不能证明 clear lane 为 +0 时不改写。
 # 代码：ConvertToLLVM/ThreadMaskAddBypass.cpp；记录：generated_ir/thread_mask_add_bypass/README.md。
-# 第 82 项 FragmentMaskAddBypass 在 fragment 层做同样的改写，IR 形态与上面相同，
-# 只是操作数还是 fragment 而不是线程向量。它位于第 80 项子流水的最前面：放在
-# reorder 和任何 early CSE 之前，否则清理会把广播载体合并掉，改变第 10 项 retention
-# 的切分和随后的共享存储调度。本项在 CP-SAT 路径同样执行。
-# 代码：FriskToBase/FragmentMaskAddBypass.cpp；共用 include/deepgengraph/Conversion/MaskAddBypass.h。
-# 检查：test/unittest/check_early_mask_add_bypass.py、check_fragment_scheduling_pipeline.py。
+# 第 83 项 BlockMaskAddBypass 是 MyTest 的主实现，在第 34 项之后运行，以免破坏
+# lazy-softmax 的 QK+mask 匹配。支持 select/scf.if 标量 mask 与 shared 结果标注，
+# 证明 workgroup-uniform 后生成 frisk.block_tile_if，公共结果/yield 布局桥接负责降级。
+# 诊断 stage=block 的 additions 按逻辑 tile 元素计数，ThreadIR 按 arith.addf 操作计数。
+# 检查：test/unittest/check_block_mask_add_bypass.py、check_block_lazy_softmax_base.py。
 
 # ---- 21. ThreadLocalReduction：局部四链归约 ----------------------------------
 
@@ -1342,7 +1343,7 @@ def defer_sum_after():
 # 分析副本有界展开纯 fragment 组装循环，穿透 pack/unpack/extract/insert；原图保留循环结构。
 # 改写：循环内 reduce_frag 的 lane_extent=1；出口 lane_reduce_frag 对每个寄存器执行 XOR 求和，
 # 不再次执行本地归约或添加单位元。原来的 local reduction 顺序保持，21 可在后段独立优化它。
-# 位于第 80 项内部、82 之后和可选 34 / 8 之前；启发式和 CP-SAT 都消费改写后的 SSA 图。
+# 位于第 80 项内部、8 之前；34/83 已在 BlockIR 执行，启发式和 CP-SAT 都消费改写后的 SSA 图。
 # ScheduleJSON 将 butterfly 的 shuffle/add 纳入归约 issue_units，出口通信也有显式节点。
 # MyTest 使用 wave64；独立 --frisk-fragment-defer-lane-sum='approximate=true wave-size=32|64'。
 # 默认关闭，f32 必须 approx；严格 FP、未知调用、非零初值、不一致缩放及逃逸状态保守跳过。
@@ -1711,9 +1712,9 @@ def elide_barrier_after():
 # 当前回归：3rd/deepgengraph/test/unittest/check_thread_backedge_barrier.py。
 
 
-# ---- 34. FragmentLazySoftmaxBase：调度前改写滞后 softmax 基准 ----------------
+# ---- 34. BlockLazySoftmaxBase：BlockIR 改写滞后 softmax 基准 ----------------
 # 开关：--lazy-softmax-base=off|<T>，默认 off；开启时要求 0 < T <= 15，实验取 T=8。
-# 位置：FragmentScheduling 内，22 之后、8 的 reorder 之前；非 CP-SAT 路径。
+# 位置：BlockIR tile/fuse 之后，布局转换之前；非 CP-SAT、非 strict 路径。
 # 作用：每轮不必都把基准推进到最新最大值。把 -B 放进 QK 的累加器初值，
 #   直接算 S-B；仅在首轮或峰值超过阈值时重缩放，减少常走路径上的减法和乘法。
 
@@ -1757,44 +1758,23 @@ def lazy_base_after(T=8, use_cvt_pack=False):
 # 省了什么：常走路径省逐元素减法、旧 O/L 的乘法，以及 alpha 的 exp2 等 ALU 工作。
 #   历史配置的快路径移走 64 条 score 减法和 32 条 packed O 乘法；慢路径仍保留它们。
 # 代价：新增 ballot、分支和 PHI，触发慢路径过于频繁时可能得不偿失。
-# 匹配与改写：在 typed FragmentIR 上追踪 QK 的 gemm_frag 累加链、行最大值、alpha、
-#   分母和输出递推，确认 QK 初值为 0、running max 初值为 -inf、旧 L/O 初值为 0。
-#   仅改首个 QK 累加器的 seed extraction，后续 K 分片仍接前一片的结果。
-#   分析副本有界展开 frisk.fragment_loop（每循环≤256 轮，总计 131072 op 预算），
-#   证明寄存器切片覆盖和用途后再提交；实际图保留 GEMM/load 循环，失败不修改原图。
-#   新增 frisk.wave_any 与带结果的 scf.if，快路径返回原 score/L/O/base，
-#   慢路径用 elementwise_frag 缩放；第 13 项才把 wave_any 降为 ROCDL ballot。
-# 限制：当前只支持可匹配的 non-causal wave64 online-softmax；mask/bias score 不支持。
-#   函数 thread_num 必须为 1..1024 内的 64 倍数；每线程最多 8 行，使用受支持的
-#   1x4 f32 MMAC 累加器布局和 lane_extent=4、lane_stride=16 的行最大值归约。
-#   匹配函数入口块中的 affine/scf 循环，要求零下界、正步长和可证明的 workgroup 一致边界；
-#   拒绝 strictfp/optnone、wave32、部分状态缩放以及 max/alpha/score 外逃等形态。
-#   慢路径仅含寄存器计算，不增加 GEMM、load、DMA、wait、barrier 或跨 lane 通信；
-#   原有行归约和 wave_any 位于分支外。分支仅 wave-uniform，后续同步仍须保守证明。
-#   不依赖 --defer-lane-sum=approx；开启它时先延迟求和，再改写基准递推。
-#   独立入口 --frisk-fragment-lazy-softmax-base='threshold=8 wave-size=64' 默认阈值 8；
-#   组合流水的 lazy-softmax-base-threshold 默认 0（关闭），heuristic-scheduling=false 时跳过。
-# 历史实验：control 1.6633 -> lazy_t8 1.571839 ms（约 1.0582x）；
-#   T=4 为 1.572239 ms，每轮强制慢路径 lazy_always 为 1.691279 ms。
-#   这些是文本改写实验版的计时，不冒充当前 MyTest 完整流水线的单项复测。
-# 验证记录：noncausal_lazy_base/pass_validation.json 比较 Pass 版与实验版的结构、
-#   数值、访存和调度；CPU 模型不模拟目标寄存器分配、MMAC 内部舍入和 GPU 时序。
-# 当前回归入口：check_fragment_lazy_softmax_base.py 覆盖真实前端输入、GEMM 循环保留、
-#   拒绝路径不改 IR、幂等、wave_any lowering、LLVM/O3，以及带/不带后续调度的 CPU 数值模型。
-#   本次说明更新未运行这些编译/GPU 检查，不把脚本覆盖范围写成本次通过记录。
-#   check_thread_lazy_softmax_base.py 仍检查旧 ThreadIR 兼容入口；
-#   上述 pass_validation.json 为旧 LLVM 版记录，不能代替当前 FragmentIR 版验证。
-#   generated_ir/thread_lazy_softmax_base_20261118/noncausal/README.txt 记录迁移时的
-#   9 类输入、21 次 CPU 模型执行及访存/同步对比；地址生命周期修复另见第 23 项。
-# 代码：3rd/deepgengraph/lib/Conversion/FriskToBase/FragmentLazySoftmaxBase.cpp；
-#   lib/Pipeline/FragmentScheduling.cpp 接入；FriskBaseToTheadlevelIR_plan2.cpp 降低 wave_any。
-#   旧兼容入口：lib/Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.cpp。
+# 匹配与改写：在 BlockIR 验证 online-softmax 递推，生成重缩放谓词和 scf.if。
+#   支持 causal/noncausal、拆分 O；布局明确后才生成 wave_any 并验证 wave64 行归属。
+#   fragment-to-thread 将 score 返回值拆成 4 元素片段，避免快路径仅为向量拼装而分支。
+#   O/L/base 保持整体传递；分支不包含访存或同步。首轮 alpha 指数有界，最终选择 1。
+#   原 FragmentIR pass 的实现、注册和流水线配置已删除；此项不再在 FragmentScheduling 中执行。
+# 当前回归：check_block_lazy_softmax_base.py、check_block_lazy_softmax_noncausal.py、
+#   check_block_lazy_softmax_pipeline.py；覆盖 causal/noncausal、数值、LLVM/O3 CFG 和延迟 DMA。
+#   CPU 模型不模拟目标寄存器分配或 GPU 时序；性能仍需目标设备验证。
+# 代码：3rd/deepgengraph/lib/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp；
+#   test/test_src.cpp 接入；FriskBaseToTheadlevelIR_plan2.cpp 降低谓词及 score 返回值。
+#   旧 ThreadIR 兼容入口仍在 lib/Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.cpp。
 
 
 # ---- 35. ThreadSoftmaxCvtPack：每两个 FP32 的转换与打包合成一条指令 -----------
 # 开关：--softmax-cvt-pack=off|rtz，默认 off；rtz 显式允许改变 P 的舍入方式。
 # 位置：ThreadIR 第 18 项之后、firstLowering 之前；匹配线程向量类型和 SSA 使用关系。
-# 第 34 项已在 fragment 阶段完成；本项不重新匹配或改写基准递推。
+# 第 34 项已在 block 阶段完成；本项不重新匹配或改写基准递推。
 
 def softmax_cvt_pack_before(w):                      # 一个 fragment，4 个 FP32 exp2 结果
     h = [to_fp16_rne(w[i]) for i in range(4)]         # 最近偶数舍入，各自转换
@@ -2188,7 +2168,7 @@ def global_packets_after(x, ptr):
 #   3rd/deepgengraph/test/unittest/check_thread_lds_addresses.py（24 当前地址证明回归）
 #   3rd/deepgengraph/test/unittest/check_thread_backedge_barrier.py（33 ThreadIR 回归）
 #   3rd/deepgengraph/test/unittest/check_fragment_defer_lane_sum.py（22 FragmentIR 递推与出口通信）
-#   3rd/deepgengraph/test/unittest/check_fragment_lazy_softmax_base.py（34 FragmentIR 基准改写）
+#   3rd/deepgengraph/test/unittest/check_block_lazy_softmax_noncausal.py（34 BlockIR 非因果基准改写）
 #   3rd/deepgengraph/test/unittest/check_thread_packet_prefetch.py（71 ThreadIR GM 预取）
 #   3rd/deepgengraph/test/unittest/check_mma_interleave.py（26/41 调度、预算和 guard 回归）
 #   3rd/deepgengraph/test/unittest/check_auto_pipeline_shm_reuse.py（自动流水的出口等待和复用）

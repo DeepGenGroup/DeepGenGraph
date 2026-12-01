@@ -2,6 +2,7 @@ add_deepgengraph_library(FriskPipeline
     PipelineSchedule.cpp
     ScheduleJSON.cpp
     AutoPipeline.cpp
+    LoopBufferPlan.cpp
     SimplifyLoopControl.cpp
     FragmentScheduling.cpp
 
