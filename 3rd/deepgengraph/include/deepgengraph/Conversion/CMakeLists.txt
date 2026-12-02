@@ -1,4 +1,2 @@
 add_subdirectory(DeepgengraphToDeepgengraphTriton)
 add_subdirectory(DeepgengraphToLinalgOnTensor)
-add_subdirectory(FriskToBase)
-add_subdirectory(ConvertToLLVM)
