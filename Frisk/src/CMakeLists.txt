@@ -7,7 +7,7 @@ add_subdirectory(test)
 
 get_property(frisk_libs GLOBAL PROPERTY FRISK_LIBS)
 
-add_executable(FriskExe test_src.cpp)
+add_executable(FriskExe main.cpp)
 llvm_update_compile_flags(FriskExe)
 target_link_libraries(FriskExe PRIVATE
     ${dialect_libs}
