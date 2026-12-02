@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""直接调用 MyTest，导出 non-causal attention LLVM IR。
+"""直接调用 FriskExe，导出 non-causal attention LLVM IR。
 
 运行：python3 getIR.py
 只打印命令：python3 getIR.py --dry-run
@@ -8,7 +8,7 @@
 仅将 workgroup-group-size: 4 -> 1、workgroup-reverse: 1 -> 0。
 完整参数来源：
 generated_ir/spidD_noncasual/run-20261027-162059-vbwzllhc/online-baseline/config.json
-参数含义核对：3rd/deepgengraph/test/test_src.cpp、调优参数说明.md。
+参数含义核对：Frisk/src/test_src.cpp、调优参数说明.md。
 这里对齐的是编译配置；新配置的性能需要另行在 GPU 上测量。
 """
 
@@ -20,18 +20,18 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parent
-# MyTest 可执行文件路径；使用与基线相同的本地构建，不自动重新编译。
-MYTEST = ROOT / "3rd/deepgengraph/build/test/MyTest"
-# 输入路径：必须是 MyTest 支持的 MLIR。non-causal / online softmax 由输入算法决定，
+# FriskExe 可执行文件路径；使用迁移后的本地构建，不自动重新编译。
+MYTEST = ROOT / "Frisk/build/src/FriskExe"
+# 输入路径：必须是 FriskExe 支持的 MLIR。non-causal / online softmax 由输入算法决定，
 # 不是 masks=0/1 决定。本例 BHSD=(1,32,4096,128)，BM=BN=128、BK=32。
 # 输入已带 frisk.simplify_loop 标记且无 frisk.pipeline_hint，与归档输入一致。
-INPUT = ROOT / "3rd/deepgengraph/test/test_input_spidD_noncasual.mlir"
+INPUT = ROOT / "Frisk/src/test/test_input_spidD_noncasual.mlir"
 # 输出目录/文件路径：可改为任意可写路径；重复运行覆盖该目录中的同名结果。
-OUTPUT_DIR = ROOT / "generated_ir/noncausal_group1_forward"
+OUTPUT_DIR = ROOT / "Frisk/generated_ir/noncausal_group1_forward"
 OUTPUT = OUTPUT_DIR / "kernel.ll"
 LOG = OUTPUT_DIR / "lowering.log"
 
-# 以下两项是环境变量，不是 MyTest 位置参数；显式设置以覆盖 shell 同名值。
+# 以下两项是环境变量，不是 FriskExe 位置参数；显式设置以覆盖 shell 同名值。
 COPY_ENV = {
     # global -> LDS 搬运模式；legacy / async / sync / hybrid。
     # useKPack、noKPack 要求 async。
@@ -41,7 +41,7 @@ COPY_ENV = {
     "FRISK_GM_TO_SHM_ALIGNMENT": "16",
 }
 
-# 位置参数顺序必须与 MyTest 一致；注释中的 argv 编号包含 argv[0]=MyTest。
+# 位置参数顺序必须与 FriskExe 一致；注释中的 argv 编号包含 argv[0]=FriskExe。
 COMMAND = [
     str(MYTEST),
     str(INPUT),             # argv[1]：输入 MLIR 路径。
@@ -50,30 +50,28 @@ COMMAND = [
     "1",                    # argv[4] reorder：0/1，展开后的 fragment 指令重排。
     "1",                    # argv[5] pack：0/1，packed shared operands。
     "3.3",                  # argv[6] layout：3.1=shared、3.2=shuffle、3.3=b-permute。
-    "34816",                # argv[7] carrier：uint64，循环 tensor carrier 预算；
-                            # 单位 32-bit words/block，0=不限；不是 VGPR 上限。
-    "approx",               # argv[8] math：strict / mmac / mmac-exp2 /
+    "approx",               # argv[7] math：strict / mmac / mmac-exp2 /
                             # mmac-recip / approx。strict 不启用这些近似变换；
                             # mmac=累加融合，mmac-exp2=再加 native exp2，
                             # mmac-recip=融合+倒数归一化，approx=近似数学组合。
-    "256",                  # argv[9] threads：64..1024，须为 64 的倍数。
-    "4,1",                  # argv[10] waves：M,N，各 1..16；M*N=threads/64。
+    "256",                  # argv[8] threads：64..1024，须为 64 的倍数。
+    "4,1",                  # argv[9] waves：M,N，各 1..16；M*N=threads/64。
                             # 当前 wave64，4,1 表示四个 wave 沿 M 方向分布。
-    "1",                    # argv[11] lifetimes：0/1，寄存器/地址存活期优化。
-    "1",                    # argv[12] masks：0/1，完整有效 tile 的 mask 快速路径；
+    "1",                    # argv[10] lifetimes：0/1，寄存器/地址存活期优化。
+    "1",                    # argv[11] masks：0/1，完整有效 tile 的 mask 快速路径；
                             # 不改变输入的 causal/non-causal 语义。
-    "1",                    # argv[13] prefetch：0/1，普通 global packet 寄存器预取；
+    "1",                    # argv[12] prefetch：0/1，普通 global packet 寄存器预取；
                             # 不等于 LDS fragment 预取，direct DMA 下可能无匹配。
-    "0",                    # argv[14] fuse：0/1，mask/add 融合。
-    "0",                    # argv[15] reuse：uint32，LDS fragment 寄存器复用预算，
+    "0",                    # argv[13] fuse：0/1，mask/add 融合。
+    "0",                    # argv[14] reuse：uint32，LDS fragment 寄存器复用预算，
                             # words/thread；0=关闭，不是 LDS 空间复用开关。
-    "useKPack",             # argv[16] dma-pack：legacy / useKPack / noKPack。
-    "asm128",               # argv[17] dma-export：split32 / hcu128 / asm128。
-                            # asm128=128-bit buffer inline asm；MyTest 不接受 auto。
+    "useKPack",             # argv[15] dma-pack：legacy / useKPack / noKPack。
+    "asm128",               # argv[16] dma-export：split32 / hcu128 / asm128。
+                            # asm128=128-bit buffer inline asm；FriskExe 不接受 auto。
                             # 当前 gfx936 DTK 不支持 hcu128 对应的宽 HCU intrinsic。
-    "32",                   # argv[18] qk-tile：非负 int64，QK 的 D 规约分块；
+    "32",                   # argv[17] qk-tile：非负 int64，QK 的 D 规约分块；
                             # 0=自动；有效分块为 16 的倍数且整除 D（本例 128）。
-    "32",                   # argv[19] vo-tile：同样的范围/约束，控制 V/O 输出列分块；
+    "32",                   # argv[18] vo-tile：同样的范围/约束，控制 V/O 输出列分块；
                             # 不沿输出 D 做规约。本次两个 tile 参数均保持 32。
 
     # 0/1：提前 MMAC fragment 的 LDS 读取和地址计算。本次保持基线关闭。
@@ -118,13 +116,13 @@ COMMAND = [
     "--workgroup-group-size=4",
     # 0/1/false/true：是否反转逻辑 query 顺序。本次 1 -> 0。
     "--workgroup-reverse=0",
-    # 两项均为 x/y/z，必须不同；MyTest 不接受 tuner 的 auto。
+    # 两项均为 x/y/z，必须不同；FriskExe 不接受 tuner 的 auto。
     "--workgroup-query-axis=x",  # 输入原始 query tile 的 block 轴。
     "--workgroup-head-axis=y",   # 输入原始 head 的 block 轴。
 ]
 
 # pipeline-stages、loop-mark、lds-bytes 是 TuneAttention.py 的输入/输出改写项，
-# 不是 MyTest argv。本脚本沿用已对齐输入：无 pipeline hint、有 simplify_loop，
+# 不是 FriskExe argv。本脚本沿用已对齐输入：无 pipeline hint、有 simplify_loop，
 # 不做 LDS 容量后处理；不加入 K0 预取等额外实验变换。
 
 
@@ -137,7 +135,7 @@ def main():
     if args.dry_run:
         return
     if not MYTEST.is_file() or not os.access(MYTEST, os.X_OK):
-        parser.error(f"MyTest 不存在或不可执行：{MYTEST}")
+        parser.error(f"FriskExe 不存在或不可执行：{MYTEST}")
     if not INPUT.is_file():
         parser.error(f"输入不存在：{INPUT}")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -150,9 +148,9 @@ def main():
         result = subprocess.run(COMMAND, cwd=OUTPUT_DIR, env={**os.environ, **COPY_ENV},
                                 stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
-        raise SystemExit(f"MyTest 失败（退出码 {result.returncode}），详见：{LOG}")
+        raise SystemExit(f"FriskExe 失败（退出码 {result.returncode}），详见：{LOG}")
     if not OUTPUT.is_file() or not OUTPUT.stat().st_size:
-        raise SystemExit(f"MyTest 未产生有效输出，详见：{LOG}")
+        raise SystemExit(f"FriskExe 未产生有效输出，详见：{LOG}")
     print(f"LLVM IR: {OUTPUT}\n日志: {LOG}")
 
 

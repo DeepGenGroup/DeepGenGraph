@@ -83,7 +83,7 @@ test_input.mlir
 平铺目录内已有 MyTest 时直接运行，不加 `--build`。
 
 只生成 MLIR 或 LLVM IR 不需要 GPU。默认 MyTest 路径是
-`3rd/deepgengraph/build/test/MyTest`，可以用 `--tool` 指定或用 `--build` 先构建。
+`Frisk/build/src/FriskExe`，可以用 `--tool` 指定或用 `--build` 先构建。
 
 生成 HSACO 需要目标 DTK 的 LLVM 工具及 device bitcode。`GenHsaco.sh` 继承
 `LLVM_DIR`、`ROCM_BC`、`GPU_ARCH`、`GPU_FEATURES` 和 `DWARF_VERSION`。

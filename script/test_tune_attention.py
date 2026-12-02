@@ -18,7 +18,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import TuneAttention as tune
-import generate_attention_ir as generator
+if (ROOT / "Frisk").is_dir():
+    from Frisk import generate_attention_ir as generator
+else:
+    import generate_attention_ir as generator
 
 
 def completed_results(run):

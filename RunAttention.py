@@ -24,7 +24,10 @@ import sys
 import tempfile
 
 import TuneAttention
-from generate_attention_ir import ROOT, TEMPLATE, generate_ir
+if (Path(__file__).resolve().parent / "Frisk").is_dir():
+    from Frisk.generate_attention_ir import ROOT, TEMPLATE, generate_ir
+else:
+    from generate_attention_ir import ROOT, TEMPLATE, generate_ir
 
 
 def parse_shape(value):
@@ -57,14 +60,14 @@ def main(argv=None):
                         help="TuneAttention 编译预设，默认 early-wave-baseline")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="覆盖编译参数，如 --set qk-tile=64；支持键见 TuneAttention.py --help")
-    parser.add_argument("--tool", type=Path, default=TuneAttention.default_paths()[1], help="MyTest 路径")
-    parser.add_argument("--build", action="store_true", help="先通过现有 CMake build 构建 MyTest")
+    parser.add_argument("--tool", type=Path, default=TuneAttention.default_paths()[1], help="FriskExe 路径")
+    parser.add_argument("--build", action="store_true", help="先通过现有 CMake build 构建 FriskExe")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=300, help="每个编译/启动阶段超时秒数")
     gen_hsaco = next((ROOT / name for name in ("GenHsaco.sh", "genHsaco.sh")
                       if (ROOT / name).is_file()), ROOT / "GenHsaco.sh")
     parser.add_argument("--gen-hsaco", type=Path, default=gen_hsaco)
-    parser.add_argument("--launcher", type=Path, default=ROOT / "launchKernel.py")
+    parser.add_argument("--launcher", type=Path, default=TuneAttention.companion_script("launchKernel.py"))
     parser.add_argument("--launch-python", default=sys.executable)
     parser.add_argument("--opt-level", choices=("0", "1", "2", "3"), default="3")
     parser.add_argument("--llvm-as", type=Path, help="可选 LLVM IR 验证工具")

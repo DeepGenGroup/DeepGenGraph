@@ -27,7 +27,7 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "3rd/deepgengraph/test"))
+sys.path.insert(0, str(ROOT / "Frisk/src/test/unittest"))
 from check_direct_shared_copy import Trace
 from check_gemm_pv_addresses import split_args
 
@@ -345,7 +345,7 @@ V: g=n//8; cg=c//8
    addr=2*((g*32+cp)*8 + ((n//4)%2)*4 + n%4)
 
 复现：python3 script/plot_attention_lds.py
-依赖：numpy、matplotlib，以及仓库 3rd/deepgengraph/test 中的符号地址解析器。
+依赖：numpy、matplotlib，以及仓库 Frisk/src/test/unittest 中的符号地址解析器。
 可选参数：--ir、--reference、--output-dir。脚本专用于当前 128/128/32、256 线程布局；不匹配时验证报错。
 PDF 为四页矢量输出；PNG 用于直接查看；CSV 可用于搜索具体逻辑坐标/线程。
 """
@@ -353,9 +353,9 @@ PDF 为四页矢量输出；PNG 用于直接查看；CSV 可用于搜索具体�
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--ir', type=Path, default=ROOT/'generated_ir/test_input_spidD_best_k5_hybrid_dma_guard.ll')
-    parser.add_argument('--reference', type=Path, default=ROOT/'generated_ir/test_input_spidD_best_k5.ll')
-    parser.add_argument('--output-dir', type=Path, default=ROOT/'generated_ir/layout_visualization')
+    parser.add_argument('--ir', type=Path, default=ROOT/'Frisk/generated_ir/test_input_spidD_best_k5_hybrid_dma_guard.ll')
+    parser.add_argument('--reference', type=Path, default=ROOT/'Frisk/generated_ir/test_input_spidD_best_k5.ll')
+    parser.add_argument('--output-dir', type=Path, default=ROOT/'Frisk/generated_ir/layout_visualization')
     args=parser.parse_args()
     text=args.ir.read_text(); reftext=args.reference.read_text()
     defs, peers=traces(text); _, refpeers=traces(reftext)

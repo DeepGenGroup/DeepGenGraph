@@ -76,7 +76,7 @@ Python 需要 3.9 或以上；运行 CPU 导出流程只需要标准库。
 
 若出现 GLIBC / GLIBCXX 版本错误，或目标主机不是 x86-64：
   使用同版项目源码在目标环境编译 MyTest；
-  将产物 3rd/deepgengraph/build/test/MyTest 放到本包根目录 ./MyTest；
+  将产物 Frisk/build/src/FriskExe 放到本包根目录 ./MyTest；
   或在 env.sh 中设置 MYTEST=/目标路径/MyTest。
   不要只替换系统 glibc。此包没有完整 C++ 源码，不能在包内运行 --build。
 
@@ -117,11 +117,11 @@ LLVM_AS 可选；设置后还会单独检查 LLVM IR 结构合法性，不能替
 当前 safe-softmax 由生成器的 online 模式实现：维护跨 key tile 的行最大值，
 并重缩放分母和 O；QK 使用 FP32 累加。MyTest 不需要新增 softmax 开关。
 online-baseline 对齐最新 native PV accumulator 导出配置：
-  group=4、reverse=1、frag-prefetch=0、retain-fragment-words=32；
+  group=4、reverse=1、retain-fragment-words=32；
   K swizzle=8:6、threads=256、waves=4,1、QK/VO tile=32；
   async/alignment=16、DMA=asm128、math=approx、pipeline=0；
   simplify-loop-control=1、coalesce-waits=0、fuse=0。
-baseline 和 retained32-baseline 保留原参数；后者仍为 group=8、frag-prefetch=1。
+retained32-baseline 使用 group=8；已移除的 fragment 预取参数不再参与调优。
 预设只控制编译参数，不会把任意已有输入自动转换为 online softmax。
 直接运行 TuneAttention.py 的默认 test_input_shared_d.mlir 使用 legacy softmax；
 复现 safe-softmax 时应使用本入口或先运行生成器，不能只切换 --case。
@@ -132,7 +132,7 @@ baseline 和 retained32-baseline 保留原参数；后者仍为 group=8、frag-p
   ./run_tuning.sh --config tuning.online.json
 
 此配置为 BM=128、BN=64/128、BK=32，以 online-baseline 为基准，
-扫描 group=4/8/16、frag-prefetch=0/1、retain-fragment-words=0/32，共 24 项。
+扫描 group=4/8/16、retain-fragment-words=0/32，共 12 项。
 新内核的最佳性能参数需重新测量；旧内核的耗时不能直接沿用。
 Q 保留预算是每线程 word 数，不是 softmax 行状态的预算；无需因新增 m/l
 就机械地把 32 加大。必要时再扫描 qk-tile/vo-tile 和线程布局。
@@ -142,7 +142,7 @@ pipeline 固定为 0：MyTest 的旧手工 seqLen 调度按两个累加器和固
 设计，不能将 pipeline=1 当作已适配 online 的流水开关。
 pipeline-stages 控制 lowering 生成的 QK 循环自动流水提示，两者不同。
 simple 配置固定 BK=32，避免 BK=16 在 QK/VO=32 重分块下重复扫描；
-保留 warmup=100/repeat=500，frag-prefetch 改为 0/1 对照。
+保留 warmup=100/repeat=500。
 
 新增 swizzle / workgroup 调优（需要同步更新 MyTest 和 TuneAttention.py）：
 

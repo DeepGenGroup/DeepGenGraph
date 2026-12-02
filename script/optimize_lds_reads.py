@@ -34,7 +34,7 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--config', type=Path, help='Optional launch JSON copied for both variants')
     parser.add_argument('--export-tool', type=Path,
-                        default=ROOT/'3rd/deepgengraph/build/test/LegacyLLVMExportTest')
+                        default=ROOT/'Frisk/build/src/test/LegacyLLVMExportTest')
     parser.add_argument('--llvm-bin', type=Path, default=Path('/data2/xsl/install/bin'))
     args = parser.parse_args()
     source = args.input.read_bytes()
@@ -63,7 +63,7 @@ def main():
         optimized_sha256=digest(candidate_path.read_bytes()),
         pass_name='CanonicalizeLDSGEPsPass',
         export_tool_sha256=digest(args.export_tool.read_bytes()),
-        pass_source_sha256=digest((ROOT/'3rd/deepgengraph/lib/Conversion/ConvertToLLVM/CanonicalizeLDSGEPs.cpp').read_bytes()),
+        pass_source_sha256=digest((ROOT/'Frisk/src/Conversion/ConvertToLLVM/CanonicalizeLDSGEPs.cpp').read_bytes()),
         diagnostics=transformed.stderr.strip(),
         baseline=metrics(source.decode()), optimized=metrics(candidate),
         llvm_assemble_and_O3_verify=True, gpu_tested=False,

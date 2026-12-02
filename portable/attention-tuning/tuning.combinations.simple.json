@@ -28,8 +28,7 @@
     "loop-mark=0;1",
     "pipeline-stages=none;2",
     "swizzle-q=off;on",
-    "swizzle-k=off;on",
-    "frag-prefetch=0;1"
+    "swizzle-k=off;on"
   ],
   "opt_level": 3,
   "device": 0,

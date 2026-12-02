@@ -28,13 +28,12 @@ ROOT = Path(__file__).resolve().parent
 
 def default_paths():
     repo = next((path for path in (ROOT, *ROOT.parents)
-                 if (path / "3rd/deepgengraph/test/test_input_shared_d.mlir").is_file()), ROOT)
-    tool = ROOT / "MyTest"
-    if not tool.is_file():
-        tool = repo / "3rd/deepgengraph/build/test/MyTest"
+                 if (path / "Frisk/src/test/test_input_shared_d.mlir").is_file()), ROOT)
+    tool = next((ROOT / name for name in ("FriskExe", "MyTest")
+                 if (ROOT / name).is_file()), repo / "Frisk/build/src/FriskExe")
     source = ROOT / "test_input_shared_d.mlir"
     if not source.is_file():
-        source = repo / "3rd/deepgengraph/test/test_input_shared_d.mlir"
+        source = repo / "Frisk/src/test/test_input_shared_d.mlir"
     return source, tool
 
 
@@ -57,7 +56,9 @@ def input_paths(args, default_input):
 
 
 def companion_script(name):
-    return next((path / name for path in (ROOT, *ROOT.parents)
+    directories = [directory for path in (ROOT, *ROOT.parents)
+                   for directory in (path, path / "Frisk")]
+    return next((path / name for path in directories
                  if (path / name).is_file()), ROOT / name)
 
 
@@ -777,7 +778,7 @@ def main(argv=None):
     mode.add_argument("--pad-lds", type=Path, metavar="IR", help="仅对指定 IR 应用 --set lds-bytes=N")
     mode.add_argument("--write-launch-config", type=Path, metavar="IR",
                       help="从 --input 与 LLVM IR 写入 IR 同目录的 launch.json")
-    p.add_argument("--build", action="store_true", help="从 MyTest 所在 build/test 的上级构建 MyTest")
+    p.add_argument("--build", action="store_true", help="构建 Frisk/build/src/FriskExe（兼容旧 MyTest 构建）")
     p.add_argument("--jobs", type=int, default=2, help="构建并发数，默认 2；候选串行生成")
     p.add_argument("--timeout", type=float, default=300, help="每个候选编译超时秒数，默认 300")
     p.add_argument("--llvm-as", type=Path, help="可选的 LLVM IR 语法/验证工具")
@@ -1105,16 +1106,19 @@ def main(argv=None):
         summary_dir.mkdir(parents=True, exist_ok=True)
     if a.build:
         build_dir = tool.parent.parent
-        if tool.name != "MyTest" or tool.parent.name != "test" or not (build_dir / "CMakeCache.txt").is_file():
-            p.error("--build 要求 --tool 位于含 CMakeCache.txt 的 build/test/MyTest")
-        subprocess.run(["cmake", "--build", str(build_dir), "--target", "MyTest",
+        supported = ((tool.name == "FriskExe" and tool.parent.name == "src") or
+                     (tool.name == "MyTest" and tool.parent.name == "test"))
+        if not supported or not (build_dir / "CMakeCache.txt").is_file():
+            p.error("--build 要求 --tool 位于 build/src/FriskExe 或旧 build/test/MyTest，且 build 中有 CMakeCache.txt")
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", tool.name,
                         "-j", str(a.jobs)], check=True)
     if not tool.is_file() or not os.access(tool, os.X_OK):
         p.error(f"MyTest 不可执行：{tool}；可尝试 --build")
     assembler = a.llvm_as.resolve() if a.llvm_as else None
     if assembler and (not assembler.is_file() or not os.access(assembler, os.X_OK)):
         p.error(f"llvm-as 不可执行：{assembler}")
-    out = (a.output_dir or ROOT / "generated_ir/tune_attention").resolve()
+    artifact_root = ROOT / "Frisk" if (ROOT / "Frisk").is_dir() else ROOT
+    out = (a.output_dir or artifact_root / "generated_ir/tune_attention").resolve()
     out.mkdir(parents=True, exist_ok=True)
     # 独立目录避免覆盖用户手动修改过的 LLVM IR；每候选 cwd 也独立。
     run = Path(tempfile.mkdtemp(prefix=time.strftime("run-%Y%m%d-%H%M%S-"), dir=out))

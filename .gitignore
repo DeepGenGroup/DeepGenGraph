@@ -1,4 +1,5 @@
 *.pyc
 3rd/deepgengraph/.cache/
 generated_ir/
-
+Frisk/build/
+Frisk/generated_ir/

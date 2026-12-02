@@ -1,9 +1,9 @@
 #!/bin/bash
+set -euo pipefail
 
-frisk=/data2/xsl/DeepGenGraph/3rd/deepgengraph/build/test/MyTest
-input_ir=/data2/xsl/DeepGenGraph/3rd/deepgengraph/test/test_input.mlir
-final_ll=/data2/xsl/DeepGenGraph/3rd/deepgengraph/build/final.ll
-# /data2/xsl/install/bin/mlir-translate --mlir-to-llvmir /data2/xsl/DeepGenGraph/3rd/deepgengraph/build/log.log
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+frisk="$repo_dir/Frisk/build/src/FriskExe"
+input_ir="$repo_dir/Frisk/src/test/test_input.mlir"
+final_ll="$repo_dir/Frisk/build/final.ll"
 
-$frisk $input_ir > $final_ll 2>&1 
-# python /data2/xsl/DeepGenGraph/3rd/deepgengraph/legalizeLLVMText.py $final_ll
+"$frisk" --input="$input_ir" --output="$final_ll" "$@" > "$repo_dir/Frisk/build/lowering.log" 2>&1

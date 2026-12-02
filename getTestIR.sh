@@ -1,6 +1,6 @@
 env FRISK_GM_TO_SHM_MODE=async FRISK_GM_TO_SHM_ALIGNMENT=16 \
-  /data2/xsl/DeepGenGraph/3rd/deepgengraph/build/test/MyTest \
-  --input="/data2/xsl/DeepGenGraph/generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir" --pipeline=0 --output="/data2/xsl/DeepGenGraph/kernel_retest.ll" \
+  /data2/xsl/DeepGenGraph/Frisk/build/src/FriskExe \
+  --input="/data2/xsl/DeepGenGraph/Frisk/generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir" --pipeline=0 --output="/data2/xsl/DeepGenGraph/kernel_retest.ll" \
   --reorder=1 --pack-shared=1 --wmma-layout=3.3 --math=approx \
   --threads=256 --block-warps=4,1 --register-lifetimes=1 --uniform-masks=1 \
   --prefetch-packets=1 --fuse-mask-add=0 --lds-reuse-words=0 \

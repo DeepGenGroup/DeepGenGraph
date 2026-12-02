@@ -21,7 +21,6 @@
     "masks=0;1",
     "prefetch=0;1",
     "fuse=0;1",
-    "frag-prefetch=0;1",
     "simplify-loop-control=0;1",
     "coalesce-waits=0;1",
     "loop-mark=0;1",

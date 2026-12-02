@@ -18,6 +18,26 @@ ROOT = Path(__file__).resolve().parent
 BACKEND_TOOLS = ("llvm-link", "opt", "llc", "ld.lld")
 
 
+def companion(name):
+    for parent in (ROOT, *ROOT.parents):
+        for directory in (parent, parent / "Frisk"):
+            path = directory / name
+            if path.is_file():
+                return path
+    return ROOT / name
+
+
+def default_tool():
+    for name in ("FriskExe", "MyTest"):
+        if (ROOT / name).is_file():
+            return ROOT / name
+    for parent in (ROOT, *ROOT.parents):
+        path = parent / "Frisk/build/src/FriskExe"
+        if path.is_file():
+            return path
+    return ROOT / "MyTest"
+
+
 def executable(value):
     """Preserve venv interpreter symlinks."""
     if os.sep not in value:
@@ -113,7 +133,7 @@ def backend_environment():
 
 
 def check_environment(mode, config):
-    tool = executable(os.environ.get("MYTEST", str(ROOT / "MyTest")))
+    tool = executable(os.environ.get("MYTEST", str(default_tool())))
     # The known MyTest returns 1 and prints usage with no input; never invokes GPU.
     probe = subprocess.run([tool], capture_output=True, text=True, timeout=20)
     usage = probe.stdout + probe.stderr
@@ -161,7 +181,7 @@ print("GPU_CHECK_JSON=" + json.dumps({
 
 
 def commands(config, mode, session, tool, gpu_python):
-    generate = [sys.executable, str(ROOT / "generate_attention_ir.py"),
+    generate = [sys.executable, str(companion("generate_attention_ir.py")),
                 "--output-dir", str(session / "inputs"),
                 "--softmax", config.get("softmax", "online")]
     for key in ("bm", "bn"):
@@ -169,11 +189,11 @@ def commands(config, mode, session, tool, gpu_python):
     # Separate invocations let BK=0 use the generator's existing no-BK mode.
     # Keep every invocation's paths in one manifest, including mixed scans.
     generations = [generate + (["--bk", str(bk)] if bk else []) for bk in config["bk"]]
-    tune = [sys.executable, str(ROOT / "TuneAttention.py"),
+    tune = [sys.executable, str(companion("TuneAttention.py")),
             "--input-list", str(session / "inputs.txt"), "--tool", tool,
             "--output-dir", str(session / "tuning"), "--summary-dir", str(session),
             "--launch-python", gpu_python,
-            "--gen-hsaco", str(ROOT / "GenHsaco.sh"), "--launcher", str(ROOT / "launchKernel.py")]
+            "--gen-hsaco", str(companion("GenHsaco.sh")), "--launcher", str(companion("launchKernel.py"))]
     for key in ("cases", "set", "sweep"):
         for value in config[key]:
             tune += ["--case" if key == "cases" else "--" + key, value]
@@ -223,7 +243,7 @@ def main(argv=None):
         if args.dry_run:
             session = output / "PREVIEW"
             generations, tune = commands(config, args.mode, session,
-                                      os.environ.get("MYTEST", str(ROOT / "MyTest")),
+                                      os.environ.get("MYTEST", str(default_tool())),
                                       os.environ.get("GPU_PYTHON", sys.executable))
             print("mkdir -p -- " + shlex.quote(str(session)))
             for index, generate in enumerate(generations):

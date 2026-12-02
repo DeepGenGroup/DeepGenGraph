@@ -13,7 +13,6 @@
   "set": [],
   "sweep": [
     "workgroup-group-size=4;8;16",
-    "frag-prefetch=0;1",
     "retain-fragment-words=0;32"
   ],
   "opt_level": 3,
