@@ -72,7 +72,9 @@ def run(command, env, work, log):
 def capture(name, case, output, mytest, verify_lowering):
     dest = output / name
     dest.mkdir(parents=True, exist_ok=True)
-    cfg = {key: value for key, value in case["parameters"].items() if key != "carrier"}
+    # Historical configs can contain options removed from the compiler.
+    cfg = {key: value for key, value in case["parameters"].items()
+           if key not in ("carrier", "frag-prefetch", "frag-prefetch-words")}
     source = ROOT / case["input"]
     artifact = ROOT / case["artifact"]
     historical = masked(source.read_text()).split("deepgengraph.kernel", 1)[1]

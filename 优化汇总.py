@@ -1,5 +1,5 @@
 # =============================================================================
-# Attention 优化手段说明（2026-11-27 更新，主线为 non-causal，另列 causal 扩展）
+# Attention 优化手段说明（2026-12-02 更新，主线为 non-causal，另列 causal 扩展）
 # =============================================================================
 #
 # 这是用 Python 语法写的“说明书”，不是可执行的 kernel。
@@ -21,10 +21,10 @@
 # 历史实测数字来自 测试数据分析/1104.md、pmc_test.log 和对应实验目录。
 # “单步”= 上一版耗时 / 这一版耗时。组合实测不能拆成单个 Pass 的收益。
 # 历史计时不代表当前实现的单项收益。
-# 本次更新：PIPELINE 补齐 Frisk 入口、LowerInfo 布局分析、AutoPipeline、
-# Fragment CP-SAT 调度、线程合法化和 LLVM 导出，并在第 4 部分补充白话说明。
-# 补充 V 双缓冲逻辑规划前移至 AutoPipeline、V0 首次 DMA 提前发射的回退修复；
-# 后续更新：提前展开有标记的内层 QK，跨 bn K0 逻辑规划也前移至 AutoPipeline；
+# 本次更新：PIPELINE 对齐 PreparePipeline → MultiVersionBuffer → AutoPipeline。
+# 前置展开、循环/V/K0 存储契约、发射/依赖调度分别负责；支持存储 IR 保存后继续调度。
+# 独立 Pass 可分别调用；MyTest 保留 V/K0 开关联动，尚无三个独立总开关。
+# 同步修正槽数/距离参数、旧入口迁移和后端消费契约；历史 V0 首发修复记录保留。
 # Fragment 调度统一收拢为 buildFragmentSchedulingPipeline，执行 lane-sum deferral、
 # reorder / 循环特化 / retention / LDS 预取 / DMA 调度。
 # 当前主路径进一步前移为第 83 项 BlockMaskAddBypass，位于 BlockLazySoftmaxBase
@@ -131,7 +131,8 @@ def attention_online_softmax(Q, K, V, query_tile):
 # 第 3 部分：当前调度主线的完整程序（未开启第 34/35/41 项）
 # =============================================================================
 # 方括号是优化名，对应第 5 部分的同名步骤。这里关注“一个 block 的执行顺序”。
-# V 的逻辑 stage / slot / 发射锚点先由 AutoPipeline 规划；LDS/DMA 布局在
+# PreparePipeline 先暴露标记内循环；MultiVersionBuffer 声明 V/K0 存储槽，
+# AutoPipeline 仅规划 stage / 发射锚点与依赖；LDS/DMA 布局在
 # block → fragment 时联合选择。LowerFriskFragments 内的 SharedMemoryPlan.execution
 # 校验并落实物理槽位、发射顺序及早期跨 bn K0 计划；LLVM 发射已定方案。
 # 下面写的是本配置规划成功的结果；不能把两个固定 8 KiB 槽当作所有输入的默认布局。
@@ -202,8 +203,8 @@ def final_program_one_block(bx, by):
 # 同一行中的多个编号表示这些步骤由同一次 Pass 调用处理。
 # 默认介绍非 CP-SAT 路径；“可选”只在相应开关/标注存在时生效，不是全部串行叠加。
 # 第 6 项下的 52/55/14/28/37 和第 15 项下的 78/11/27/32 都是内部阶段。
-# 第 27 项分两段：第 51 项内部做逻辑规划，第 15 项内部做物理校验与落实。
-# 第 32 项也按相同边界拆分，逻辑跨轮关系已前移至第 51 项。
+# 第 27/32 项先经第 85 项展开准备，第 84 项声明存储，第 51 项声明发射与依赖；
+# 第 15 项内部消费两份契约，做物理校验与落实。85/84/51 都有独立 Pass 入口。
 # 第 52 项在第 5、6 项中分别调用；第 57 项分别观察 fragment 和 thread。
 # 第 83 项是 BlockIR 的 mask bypass，第 20 项仍保留在线程级补处理；
 # 两者共用 --mask-add-bypass=approx，MyTest 要求同时使用 --math=approx。
@@ -228,7 +229,7 @@ PIPELINE = [
     # → ReconcileUnrealizedCasts → FriskFuseBlockOps → ConvertFriskToBase。
     (36, "FriskOpFuse（分块前）",            "block",    "allow-reassociation=(math!=strict)", "先融合完整 PV 的 alpha*O 初值"),
     (40, "TileAttention",                    "block",    "QK=32，VO=32；math!=strict 可切 QK；frisk.qk_simplify_loop=false 可去标记",
-     "真实切加载/分配；新 QK 归约循环默认带 frisk.simplify_loop + frisk.loopUnrollFull，供第 9/51/15 项展开；无 GPU 单项计时"),
+     "真实切加载/分配；新 QK 归约循环默认带 frisk.simplify_loop + frisk.loopUnrollFull，供第 85/9/15 项展开；无 GPU 单项计时"),
     # --pipeline=1 在此标注手动 stage/order，第 5 项后才运行 PipelineSchedule。
     (36, "FriskOpFuse（分块后）",            "block",    "同上",                          "补充分块暴露的融合机会"),
     (34, "BlockLazySoftmaxBase",             "block，tile/fuse 之后、布局转换之前", "--lazy-softmax-base=8；非 CP-SAT；默认 off",
@@ -239,11 +240,16 @@ PIPELINE = [
     (3,  "NormalizeAttentionKLayout",        "block",    "Attn_p2 缺失或无 frisk.arg_layouts", "显式布局保留输入 ABI"),
     (4,  "PromoteGlobalToSharedAsync",       "block",    "FRISK_GM_TO_SHM_MODE 非 legacy", "将合适的 GM→LDS copy 改为异步搬运及显式 readiness"),
     # ---- 至此，attention 算法结构确定；下面开始规划数据搬运
-    # 启发式路径调用一次 AutoPipeline；27/32 任一开启时先尝试展开标记的内循环，
-    # 然后处理显式 pipeline_hint，再按开关生成下面两种 DMA 计划。
-    (51, "AutoPipeline",                     "block", "非 CP-SAT 时调用；hint / 27 / 32 按需生效", "有界内层展开、N 槽循环预取、V 流及跨轮逻辑规划"),
-    ((27, 32), "V 双缓冲与跨 bn K0 逻辑计划", "block，第 51 项内部", "--v-double-buffer=1 / --cross-bn-k0=1，各自可选",
-     "27 记录 stage / slot / issue-after；32 指定首 DMA、末片 readiness 与跨轮关系，均待后端校验"),
+    # 非 CP-SAT：PreparePipeline（27/32 任一开启时）→ MultiVersionBuffer → AutoPipeline。
+    # 后两者均接入 MyTest；无标记且对应 V/K0 选项关闭时不改写。
+    (85, "PreparePipeline",                  "block，独立前置 Pass", "非 CP-SAT；MyTest 中 27/32 任一开启时调用",
+     "有界展开带 frisk.loopUnrollFull 的内层循环，先恢复 legacy vector carrier 的 SSA 递推；不分配版本、不生成调度"),
+    (84, "MultiVersionBuffer",               "block，存储 Pass", "非 CP-SAT；循环标记 / 27 / 32 按需生效",
+     "建立 S 槽 family、版本选择与读者交接；另声明 V 两槽和 K0 单槽跨轮复用；保持原 copy/wait 顺序"),
+    (51, "AutoPipeline",                     "block，调度 Pass", "非 CP-SAT；消费 84 的存储结果；循环 D>0 / 27 / 32 按需生效",
+     "不展开、不分配或增加版本；D=0 保留循环输入，D>0 生成预取/FIFO/出口等待；V/K0 只声明发射与依赖"),
+    ((27, 32), "V 双缓冲与跨 bn K0 契约",     "block，第 84/51 项内部", "--v-double-buffer=1 / --cross-bn-k0=1；MyTest 联动存储、调度和后端",
+     "84 声明 V slot / K0 单槽复用；51 指定 stage / issue-after 或首 DMA / 末片 readiness；均待后端校验"),
     (5,  "PromoteGemmMatrixLoads",           "block",    "默认；透传 --wmma-layout",       "依照 GEMM 操作数布局选择矩阵读取，供后续 fragment lowering"),
     # CSE → PipelineSchedule（--pipeline=1）→ LowerFriskAsyncToSync（copy mode 为 sync）。
     (52, "LowerInfoAnalysis（矩阵读选型）",    "block，第 5 项内部", "有未分配线程的 GEMM 时运行", "先推断各线程拿哪些元素，才能选择矩阵读"),
@@ -394,12 +400,17 @@ PIPELINE = [
 # 想象一个 workgroup 是一组工人，tile 是一批货，LDS 是共同使用的临时货架：
 #   LowerInfo（52）：分工表。某个矩阵元素交给哪个 wave、哪个 lane、哪个寄存器位置？
 #   SharedMemoryPlan.layout（28）：货架排布。元素放哪一格，怎样搬得宽、读得顺？
+#   PreparePipeline（85）：先展开有标记的小内循环，让每批货的计算/搬运显式可见。
+#   MultiVersionBuffer（84）：准备 S 个货架版本，或声明 V/K0 的槽位复用约定。
+#       保持原 copy/wait 顺序；AutoPipeline（51）再决定是否提前 D 轮搬货。
+#       两个 Pass 共用 LoopBufferPlan 的基础分析，但各自物化、可以串联。
+#       D=0 时调度器保持存储结果；版本化由前面的 84 完成。
 #   AutoPipeline / PipelineSchedule / CP-SAT（51/53/56）：作业时间表。
 #       当前批在计算时，下一批能不能先搬？什么操作必须等前面的结果？
 #   SharedMemoryPlan.execution（15 内部）：货架使用时间表。
 #       哪批货已经用完，空位能否给下一批；覆盖旧数据之前是否需要同步？
-#       V 的逻辑时间表来自 AutoPipeline；这里证明真实访问安全后再落实。
-#       跨 bn K0 的逻辑时间表也来自 AutoPipeline；这里验证循环生命周期并落实。
+#       V 槽位来自 MultiVersionBuffer，时间表来自 AutoPipeline；验证后一起落实。
+#       跨 bn K0 同样先有单槽复用声明，再有跨轮发射关系；这里验证循环生命周期。
 # 这几件事互相约束：提前搬运能减少等待，却可能多占 LDS 和寄存器，未必总是更快。
 #
 # ---- 4B. 进入 Frisk 的准备（42~50）---------------------------------------
@@ -443,35 +454,69 @@ PIPELINE = [
 # 它也不是全局最优布局搜索器：要满足硬件规则、线程数、使用点约束和所选布局方案。
 # 需要推断的计算通常要求 GEMM 起点；单纯显式搬运等路径可以跳过这项推断。
 #
-# ---- 4D. AutoPipeline 与其他调度（51、53、56）-----------------------------
+# ---- 4D. 前置规范化、存储版本化与调度（85、84、51、53、56）------------------------
 #
-# AutoPipeline 的直观目标是“算这一块时，先搬下一块”。当前有两条独立路径：
-#   循环 hint 路径：生成 N 槽循环预取；直线 V 流路径：生成双缓冲逻辑计划。
-# 后者由 --v-double-buffer=1 开启，不要求循环 hint；--cross-bn-k0=1 另启跨轮计划。
-# 两者都可触发有标记的内层循环提前展开，详见 4D.2。
-# 例如 N=2，两块 LDS 缓冲交替使用（下面省略边界检查和同步细节）：
-#   原来：搬 tile0 → 等待 → 算 tile0 → 搬 tile1 → 等待 → 算 tile1。
-#   改后：先搬 tile0；等 tile0 到达后，发出 tile1 搬运并计算 tile0；
-#         等 tile1 到达后，向已空闲的槽发出 tile2 搬运并计算 tile1……
+# PreparePipeline → MultiVersionBuffer → AutoPipeline 是三个独立 Pass：
+#   85 负责有界展开和递推规范化；84 建立存储；51 消费已有存储并安排调度。
+#   S = buffer slots：84 为每个搬运分配多少个逻辑 LDS 版本；
+#   D = prefetch distance：51 提前多少轮搬运；D=0 不改循环，D>0 才生成循环预取。
+# 下文 S/D 示例表示“存储之后再调度”的组合效果，不表示 AutoPipeline 自行分配版本。
+# 例如 S=2、D=0：搬 tile0→槽0、等待、计算；搬 tile1→槽1、等待、计算；
+# 下一轮再用槽0。copy/wait 相对计算的位置不变，不生成序言或跨轮任务队列。
+# S=2、D=1：先搬 tile0；等 tile0 到达后发出 tile1 搬运并计算 tile0；
+# 等 tile1 到达后向空闲槽发出 tile2 搬运并计算 tile1，退出时等待剩余任务。
 # 真正的重叠发生在硬件执行期间；提前发出 DMA 不代表数据已经到达。
+# 单独增加版本数不保证提速，还会改变 LDS 占用和选槽开销；收益需要目标 GPU 实测。
 #
-# 循环路径的开关是 frisk.pipeline_hint=N：N>=2 使用 N 个轮换槽；
-# 该路径无 hint 不改写，只有标记而没有数值时按 2 处理，N=1 关闭。
-# 变换会生成受边界条件保护的前 N-1 次预取；稳态中等待 tile i，发出 tile i+N-1，
-# 再计算 tile i；退出时等完剩余任务，确保缓冲区可安全交给后续使用者。
-# 只有证明整块搬运与循环携带计算、外部写入等不冲突时才改写；证明不了就保留原循环。
-# N 更大意味着能看得更远，也需要更多同时存活的缓冲，不能简单认为越大越好。
+# 两个 Pass 共用 LoopBufferPlan 的候选遍历、所有权、生命周期和同步基础分析。
+# 84 通过 buildVersionedLoop 物化版本；51 在已有 family 上通过 buildPrefetchLoop 调度。
+# 可以先运行版本化、保存/重新读取 IR，再运行预取；调度不会增加或重分配版本。
+# pipeline.buffer_versioned 阻止重复版本化，但允许 51 消费；pipeline.scheduled 阻止重复调度。
+# 调度无法证明安全或容量不足时保留串行存储结果；物理 LDS 偏移仍由后端规划。
 #
-# ---- 4D.1 AutoPipeline 的循环 hint 路径 ---------------------------------
-# 对照 lib/Pipeline/AutoPipeline.cpp：runOnOperation → analyze → build。
-# 它做的是“整块 GM→LDS 数据的提前搬运”，不会搜索最优 stage 数，也不会重新排列
-# GEMM/softmax 的计算依赖；N 由 hint 指定，原循环的计算及递推关系仍留在原迭代。
+# 循环之外还有独立的直线 V 流计划（--v-double-buffer=1）和跨 bn K0 计划
+# （--cross-bn-k0=1）；它们不要求循环 hint，可触发内层提前展开，详见 4D.2。
+# --auto-pipeline-distance=0 只控制标记循环的路径，不关闭这两项其他能力。
+#
+# ---- 4D.1 独立循环存储与预取：共享分析，分开物化 ------------------------
+# 84 调用 applyLoopBufferStorage；51 调用 applyLoopPrefetchSchedule。
+# 两者在 LoopBufferPlan.cpp 共用 applyLoopPlans / analyze，但不再以 D=0 作为另一个 Pass 的替身。
+# LoopBufferStorage.cpp 管分配、版本访问器与 family 校验；LoopBufferPlan.cpp 保留循环预取构造。
+# 原 applyLoopBufferPlans 和按 distance 分支的 build() 已删除，旧功能迁移而非保留重复路径。
+# 实现不会搜索最优槽数/预取距离，也不会重排 GEMM/softmax 的计算依赖。
+#
+# 配置入口与优先级：
+#   循环 frisk.pipeline_hint=N：兼容旧行为，默认 S=N、D=N-1；unit 标记取 2。
+#   循环 frisk.buffer_slots=S：单独指定槽数；没有 pipeline_hint 时默认 D=0。
+#   MultiVersionBuffer 的 slots=0 表示按属性取值；AutoPipeline 的 prefetch-distance=-1 按 hint 推导。
+#   S 的优先级：非零 slots > frisk.buffer_slots > frisk.pipeline_hint；51 读取已物化的 pipeline.slots。
+#   原 AutoPipeline 的 buffer-slots 选项已移除；不能让调度 Pass 重新覆盖容量。
+#   D 由非负 prefetch-distance 覆盖；否则取 hint-1，无 hint 时取 0。
+#   仅有 hint=1、没有 buffer_slots 时仍关闭循环路径，即使设置了全局覆盖参数。
+#   未标记循环不成为候选；选项不会自动给所有循环加标记。
+#
+# 独立工具示例（输入为 Frisk Base，循环路径须有上述标记且为 affine.for）：
+#   ThreadTilingTest input.mlir --frisk-prepare-pipeline -o prepared.mlir
+#   ThreadTilingTest prepared.mlir --frisk-multiversion-buffer='slots=4' -o storage.mlir
+#   ThreadTilingTest storage.mlir --frisk-auto-pipeline='prefetch-distance=1' -o scheduled.mlir
+#   可以省略无需展开的准备阶段，也可以停在存储阶段。最后一条使用已有 4 槽，只提前 1 轮。
+#   若同时处理 V/K0，分别给存储和调度 Pass 添加 double-buffer=true cross-iteration=true；
+#   两个 Pass 的选项可以独立设置；只启用调度而没有对应存储声明，不会凭空生成存储。
+#
+# MyTest 保持旧命令兼容，尚无三个 Pass 各自的启停总开关：
+#   --auto-pipeline-slots=S → 84 的 slots；默认 0 代表按标记取值，不是关闭。
+#   --auto-pipeline-distance=D → 51 的 prefetch-distance；默认 -1；0 只关闭循环预取。
+#   --v-double-buffer=1 → 84 / 51 / lower-frisk-fragments 的 double-buffer=true。
+#   --cross-bn-k0=1 → 84 / 51 / lower-frisk-fragments 的 cross-iteration=true。
+#   27/32 任一开启时才插入 85；84/51 在非 CP-SAT 路径中都会调用，是否改写由标记/选项决定。
+#   因此 MyTest 暂不能单独要求“只展开”或“V/K0 只做存储，不做调度”；独立工具可以。
+#   --pipeline=0|1 仍只控制手动 stage/order 路径，0 不关闭上述启发式流程。
 #
 # 循环 hint 是什么时候加上的？当前有两条输入路径，这个分支只消费标记：
 #   路径 A：输入里已经有要流水化的循环。
 #     手动在 scf.for/affine.for 上写 frisk.pipeline_hint=N，或由 TuneAttention.py
 #     的 prepare_input 按 pipeline-stages=N 给选定的 scf.for 添加它。
-#     ConvertScfForOp 等循环转换会把已有 hint 复制到新 affine.for；不是在这里自动选 N。
+#     ConvertScfForOp 等循环转换保留 pipeline_hint / buffer_slots；不是在这里自动选 S/D。
 #   路径 B：输入还是 full-D Attention，QK 分块循环尚未生成。
 #     先在 Attn_p2 kernel 上指定 frisk.qk_pipeline_hint=N（注意多了 qk_）。
 #     TuneAttention.py 的共享 QK 输入路径也把 pipeline-stages=N 写到这个 kernel 属性。
@@ -485,24 +530,26 @@ PIPELINE = [
 #     → MyTest 保留到 Frisk Base func
 #     → TileAttention：新 QK 循环.frisk.pipeline_hint=N
 #     → PromoteGlobalToSharedAsync
-#     → AutoPipeline：读取循环 hint，检查并尝试改写。
+#     → MultiVersionBuffer：读取循环 hint/槽数，建立版本并保留 hint
+#     → AutoPipeline：读取距离和已建立的存储，检查并尝试预取调度。
 # 没有输入 hint 时，TileAttention 不会自行猜测预取深度，AutoPipeline 也不自动标注所有循环。
 # TuneAttention 的 pipeline-stages=keep 保留输入、none 删除标记、1 保留关闭标记；
 # --pipeline=1 是另一套显式 stage/order 调度入口，不负责添加这里的 hint。
 # 源码定位：TuneAttention.py::prepare_input；test_src.cpp 的 qkPipelineHint 保存/恢复；
 # TileAttention.cpp::tileQK；DeepgengraphToFrisk.cpp 中的循环 hint 复制。
 #
-# 第一步：找出用户指定的循环（AutoPipelinePass::runOnOperation）。
-#   从内向外遍历函数中的操作，收集 frisk.pipeline_hint，并先统一检查 hint 格式。
-#   正整数 N 表示槽数；unit 标记等于 2；N=1 不处理；没有 hint 的操作不处理。
-#   0、负数或不支持的属性格式会报错并让 Pass 失败，不是悄悄按默认值处理。
-#   N>=2 时，目标必须是 Frisk Base 的 affine.for；例如只给 scf.for 加 hint 会跳过。
+# 第一步：两个入口分别收集标记循环（共用 applyLoopPlans）。
+#   从内向外收集 pipeline_hint / buffer_slots，校验格式；存储侧确定 S，调度侧确定 D 并读取容量。
+#   两种属性都要求正整数；只有 pipeline_hint 接受 unit。属性为 0、负数或不支持的
+#   格式会让 Pass 失败；选项 slots<0 或 distance<-1 也报错。
+#   目标必须是 Frisk Base affine.for；尚未转换的 scf.for 会跳过。
 #   MyTest 在 PromoteGlobalToSharedAsync 之后、PromoteGemmMatrixLoads 之前调用它；
-#   即使输入还是符合条件的同步 frisk.copy，它也能在改写时生成异步搬运。
-#   CP-SAT 模式跳过整个 AutoPipeline；hint 和 --pipeline=1 是两个独立入口。
+#   D>0 可将合格的同步 frisk.copy 转成异步搬运；D=0 保留同步 copy。
+#   CP-SAT 模式跳过 85/84/51 全部三个启发式 Pass；循环标记和 --pipeline=1 是独立入口。
 #
-# 第二步：先检查循环本身能不能处理（PrefetchLoop::analyze）。
-#   a. 循环自身或祖先不能已有 pipeline.stage/order/scheduled，避免重复流水化。
+# 第二步：先检查循环本身能不能处理（LoopBufferPlan::analyze，两条路径共用）。
+#   a. 不能覆盖已有 pipeline.stage/order/scheduled，也不能越过祖先的 buffer_versioned 归属。
+#      自身 buffer_versioned 是 51 的必要输入；84 遇到它直接跳过，51 已 scheduled 时也跳过。
 #   b. 循环边界和所在控制流必须能证明对整个 block/workgroup 一致，不只是 warp/wave 内一致。
 #      所有线程必须参与同一轮的集体等待/同步；不能只有部分 wave 进入或迭代次数不同。
 #      这要求同步点的参与和顺序一致，不要求每个线程的数据、地址或所有计算路径都相同。
@@ -521,7 +568,8 @@ PIPELINE = [
 #          特别是预取缓冲的直接读者必须在循环体顶层，不能移到这个 if 内，
 #          也不能在分歧路径插入本 Pass 不支持的同步或外部写入。
 #      因此“warp 内不分歧”不够，但“出现任何 tid 相关 op 就拒绝”也不符合当前实现。
-#   c. N 不能超过 64，且 N*step 不能溢出；这里的 64 是代码体积上限，非性能建议。
+#   c. 1<=S<=64、0<=D<=63，且 S>D，保证当前发射顺序不覆盖活跃版本；
+#      D>0 时还要求 D*step 不溢出。64 是代码体积上限，不是性能建议。
 #   d. 不支持 memref 类型的循环携带结果，避免跨轮指针别名难以证明。
 #      普通标量/vector 的累加状态可以保留，例如每轮更新的 sum、acc。
 #   边界不要求全是编译期常量，但需要满足上面的 workgroup 一致性要求。
@@ -529,15 +577,18 @@ PIPELINE = [
 # 第三步：找出可预取的整块搬运，并检查地址（analyze / address）。
 #   只扫描循环体顶层的 async_copy_gm_to_shm 或表示完整拷贝的 frisk.copy。
 #   候选必须满足：源是 GM（地址空间 1），目的地是 LDS（地址空间 3）；
-#   tile 形状静态、源/目的形状及元素类型相同；目的地由循环体内的 alloc_buffer 分配。
+#   tile 形状静态、源/目的形状及元素类型相同；84 要求目的地由循环体内 alloc_buffer 分配。
+#   51 则通过 recoverVersions 恢复已分配在循环外的 family，校验各槽完整、支配循环且没有逃逸，
+#   并验证选择器确为基于原 lb/step 的迭代序号取模；仅有元数据不能授权任意描述符重绑定。
 #   同一目的缓冲不能登记两次；已有 frisk.source_map 的异步搬运拒绝，
 #   因为此时已涉及物理 packing，AutoPipeline 应在那之前安排逻辑 tile 的流水。
 #   没有找到合格搬运，就不改写这个循环。
 #
 #   地址可以随当前循环下标 iv 变化，也可以依赖循环外的值；
-#   例如 K[iv * stride] 可以提前算出 K[(iv + (N-1)*step) * stride]。
-#   地址不能依赖本循环上一轮算出来的 iter_arg，也不能依赖有副作用或不能安全提前
-#   执行的操作。循环内地址表达式还必须在顶层、没有 region，且其所有输入都通过检查。
+#   D>0 时，例如 K[iv * stride] 可以提前算出 K[(iv + D*step) * stride]。
+#   只有 D>0 才要求源地址不依赖本循环 iter_arg，且可以安全提前计算：
+#   循环内地址表达式须在顶层、没有 region，所有输入通过检查，不能依赖副作用。
+#   D=0 没有未来地址，可以保留依赖标量递推状态的当前轮地址；其余安全检查仍需通过。
 #   所以“可提前计算地址”不等于“地址完全不随循环变化”。
 #
 # 第四步：确认缓冲读写和异步任务不会逃出当前迭代（analyze / safeEffects）。
@@ -554,38 +605,51 @@ PIPELINE = [
 #   这些是当前实现的保守规则，不是完整的通用别名分析或任意循环流水调度器。
 #
 #   以上 analyze 阶段只收集信息，不修改 IR。任何一项证明失败，就输出
-#   “automatic pipeline skipped: 原因”并保留该循环；通过后才进入 build。
+#   “automatic pipeline skipped: 原因”并保留各自输入；通过后才物化该 Pass 的变换。
 #   这与第一步的非法 hint 不同：非法 hint 是报错，合法但不支持的循环是跳过。
+#   已标记版本化的循环若缺失有效 pipeline.slots，也会报错，不能当作普通不支持候选。
 #
-# 第五步：在循环前创建 N 个槽，并发出预热搬运（build / issue）。
-#   对每一个被识别的搬运，都把它的 alloc_buffer 复制成循环外的 N 份，
-#   分别加 pipeline_slot=0..N-1；多个输入各有自己的 N 个槽，使用相同的轮换相位。
-#   若有 T 个搬运，便有 T*N 个逻辑缓冲；这一步不负责最终 LDS 字节偏移或跨区域复用。
-#   若每份 tile 为 B 字节，单个搬运的逻辑容量就是 N*B，还未计入对齐和后续物理规划。
+# 第五步：84 独立物化存储，51 消费该结果；以下不是二选一的分支。
+#   allocateVersions 将每个候选搬运的 alloc_buffer 复制为循环外的 S 份，
+#   分配和搬运关联 pipeline.buffer_family，各版本标记 pipeline_slot=0..S-1；共 T*S 个缓冲。
+#   每份 tile 为 B 字节时，单个搬运的逻辑容量为 S*B；此处不决定物理偏移或跨区域复用。
+#   存储与预取阶段都通过存储访问器按 j=(iv-lb)/step 选当前槽 j%S，而不是直接用 iv%S。
+#   selectVersion 用 scf.if 返回所选缓冲描述符，不为每个槽复制一套 GEMM。
 #
-#   在进入循环前，尝试发出 tile 0..N-2 的搬运，分别放入槽 0..N-2。
-#   每个预热搬运都有独立边界检查，连 tile 0 也检查：零次循环不发 DMA，短循环不越界。
-#   issue 会复制必要的源地址计算，并把 iv 替换成目标 tile 的下标；
-#   原来是 async copy 就复制它，原来是同步 copy 就生成 async_copy_gm_to_shm，返回 task。
-#   越界的分支返回 async_task_completed，表示“这项任务无需等待”，而不是读取越界数据。
+#   存储阶段：buildVersionedLoop 保留原循环上下界、step、iter_args，以及原 copy、
+#   copy-result alias 和精确 wait 的相对顺序；只把缓冲用途替换为当前槽并删除原 alloc。
+#   同步 copy 不转为 async；无预热、未来地址、task FIFO 或循环后新增 drain。
+#   循环体末尾添加 block 同步并标记 pipeline.storage_release，结束旧版本及最后一轮的读者生命周期。
+#   版本选择计算标记 pipeline.storage_index，供调度验证后重建；成功后保留输入 hint，写
+#   pipeline.buffer_versioned、pipeline.slots=S、
+#   pipeline.prefetch_distance=0，不写 pipeline.scheduled / pipeline.num_stages。
+#   仅有 buffer_versioned 不会触发 SimplifyLoopControl 默认展开；
+#   若另有 frisk.simplify_loop，仍按第 9 项的条件处理。
+#   版本化本身不证明 barrier 冗余，删除同步仍需下游生命周期/依赖证明。
 #
-# 第六步：重建稳态循环，使用任务 FIFO 和环形槽（build / selectSlots）。
-#   新 affine.for 保留原上下界、step 和原 iter_args，在后面追加 (N-1)*T 个 task。
+#   调度阶段：D=0 直接保留上述循环；D>0 先校验已有存储，失败时保持该存储结果。
+#   buildPrefetchLoop 不再调用 allocateVersions；通过存储访问器把 tile 0..D-1 发往对应版本，形成预热。
+#   每次预热都有边界检查，零轮不发 DMA，短循环不越界；越界返回 async_task_completed。
+#   issue 克隆必要的源地址计算，以目标下标替换 iv；同步 copy 在此转为 async copy。
+#   以下第六/七步仅适用于 D>0。
+#
+# 第六步：重建稳态循环，使用任务 FIFO 和环形槽（buildPrefetchLoop / selectVersion）。
+#   新 affine.for 保留原上下界、step 和原 iter_args，在后面追加 D*T 个 task。
 #   FIFO 就是“先进先出的任务队列”：每组 T 个 task 对应同一轮的所有输入搬运。
-#   队首对应当前轮的数据，后面是尚未消费的未来轮；队列深度是 N-1，缓冲槽数是 N。
+#   队首对应当前轮的数据，后面是尚未消费的未来轮；队列深度是 D，缓冲槽数是 S。
 #   令 j=(iv-lb)/step，j 是从 0 开始的迭代编号，不是原始 iv：
-#       当前读取槽 = j % N
-#       未来写入槽 = (j + N - 1) % N
-#       未来数据下标 = iv + (N - 1) * step
-#   因此非零/负的 lb、step>1 都不能直接拿 iv%N 选槽。
-#   selectSlots 用 scf.if 返回所选缓冲的描述符；不会为每个槽复制一份 GEMM。
+#       当前读取槽 = j % S
+#       未来写入槽 = (j + D) % S
+#       未来数据下标 = iv + D * step
+#   因此非零/负的 lb、step>1 都不能直接拿 iv%S 选槽。
+#   selectVersion 用 scf.if 返回所选缓冲的描述符；不会为每个槽复制一份 GEMM。
 #
 #   每轮严格按下面的顺序生成：
 #     ① wait 队首的 T 个 task，确保当前 tile 可读。
 #     ② sync_threads_in_block，让所有线程都结束上一轮对旧槽的读取，才允许覆盖旧槽。
 #     ③ 若未来 tile 存在，向未来槽发出它的搬运；否则返回 completed task。
 #     ④ 执行原循环体的计算，把原缓冲/句柄替换成“当前槽”，原 iter_args 接到新循环上。
-#        原预取 copy、相应 alloc 和旧 wait 不再复制，其他计算仍按原顺序复制。
+#        原预取 copy、旧 wait 和存储选择/释放脚手架不再复制；已有槽分配复用，其他计算保持顺序。
 #     ⑤ yield 原计算结果，同时将 task 队列左移一组，尾部追加本轮新发出的 T 个 task。
 #
 #   为什么一定先 wait，再发未来搬运？
@@ -593,11 +657,11 @@ PIPELINE = [
 #   就可能把刚发出的未来任务也等完，再去计算，导致本想隐藏的搬运延迟重新暴露出来。
 #   显式的 block 同步还保护旧槽的读者；不能只因当前 task 完成就认为所有旧读者都已退出。
 #
-#   未来 tile 的检查用 remaining=ub-iv，再比较 remaining>(N-1)*step；
+#   未来 tile 的检查用 remaining=ub-iv，再比较 remaining>D*step；
 #   只有条件成立的分支内才生成 futureIv，避免先算最后几轮的未来下标而溢出。
-#   预热也使用剩余跨度和距离检查，支持少于 N-1 轮、尾部不足一个 step 等情况。
+#   预热也使用剩余跨度和距离检查，支持少于 D 轮、尾部不足一个 step 等情况。
 #
-# 一个 N=3、总共 5 个 tile、只有 1 个搬运的例子（tX 表示 tile X 的 task）：
+# 一个 S=3、D=2、总共 5 个 tile、只有 1 个搬运的例子（tX 表示 tile X 的 task）：
 #   阶段        当前读取/等待       提前发出的搬运       计算后任务队列
 #   预热        —                   tile0→槽0、tile1→槽1 [t0,t1]
 #   第 0 轮     槽0，wait t0        tile2→槽2             [t1,t2]
@@ -607,87 +671,97 @@ PIPELINE = [
 #   第 4 轮     槽1，wait t4        不发射，返回 done      [done,done]
 #   每一轮 wait 后都有上述 block 同步；第 1 轮重用槽0时，tile0 的读取已经结束。
 #
-# 用伪代码把 build 的核心串起来（仅说明顺序，边界检查使用上面所述的安全算法）：
-#   slots = 为每个搬运分配 N 个槽
-#   queue = [带边界检查地搬第 j 块到槽 j，j=0..N-2]
+# 用伪代码把 D>0 的核心串起来（仅说明顺序，边界检查使用上面所述的安全算法）：
+#   slots = 读取并校验存储 Pass 已分配的 S 个版本  # 不新建槽
+#   queue = [带边界检查地搬第 j 块到槽 j，j=0..D-1]
 #   state = 原循环初值
 #   for iv in 原来的循环范围:
 #       j = (iv-lb)//step
 #       wait(queue[0])                         # 一组 T 个任务
 #       block_barrier()                       # 保护将被覆盖的旧槽
-#       future = guarded_issue(iv+(N-1)*step, slots[(j+N-1)%N])
-#       state = 原计算(state, slots[j%N])     # 例如原来的累加/softmax 递推
+#       future = guarded_issue(iv+D*step, slots[(j+D)%S])
+#       state = 原计算(state, slots[j%S])     # 例如原来的累加/softmax 递推
 #       queue = queue[1:] + [future]
 #   wait(queue 中全部剩余任务)
 #   return state
 #
-# 第七步：明确收尾、替换旧循环（build 尾部）。
-#   在新循环后对全部 (N-1)*T 个出口 task 分别生成 wait_buffer_ready。
+# 第七步：明确收尾、替换旧循环（buildPrefetchLoop 尾部）。
+#   在新循环后对全部 D*T 个出口 task 分别生成 wait_buffer_ready。
 #   即使边界分析可推断它们通常已经是 completed，也仍保留显式完成关系，
 #   让后续共享内存活跃性分析能证明任务已经结束，进而判断前后区域能否复用存储。
-#   这不代表 N 个轮换槽可彼此合并：流水内部它们的生命周期仍可能同时重叠。
-#   新循环增加 pipeline.scheduled、pipeline.num_stages、pipeline.slots，移除原 hint；
+#   这不代表 S 个轮换槽可彼此合并：流水内部它们的生命周期仍可能同时重叠。
+#   新循环写 pipeline.scheduled、pipeline.num_stages=D+1、pipeline.slots=S、
+#   pipeline.prefetch_distance=D，移除 pipeline_hint / buffer_slots / buffer_versioned；
 #   对外仅用原数量的计算结果替换旧结果，再删除旧循环，新增 task 只用于内部收尾。
 #   再跑一次本 Pass 不会重复改写成功生成的循环。
 #   尾部通过条件发射和队列完成来处理，没有另外复制一套 GEMM/softmax 收尾循环。
 #
 # 如何对照代码或排查没有生效：
-#   runOnOperation：hint 收集、格式错误、仅接受 affine.for，以及跳过原因输出。
-#   analyze / address / safeEffects：候选搬运、地址依赖、消费者和副作用检查。
-#   build / issue / selectSlots：预热、克隆地址、选槽、稳态 task FIFO 和出口 wait。
-#   已有用例：test/unittest/check_auto_pipeline.py、check_auto_pipeline_shm_reuse.py，
-#   覆盖多 stage、边界、槽位轮换、递推值、拒绝路径和退出任务对存储复用的影响；
-#   CPU 模型不能说明 GPU 实际重叠程度或加速比，本次仅核对源码并补充说明。
+#   LoopBufferPlan.cpp::applyLoopBufferStorage / applyLoopPrefetchSchedule：独立入口，共用 applyLoopPlans。
+#   analyze / address / safeEffects：共用候选搬运、消费者及副作用检查，D>0 额外检查未来地址。
+#   LoopBufferStorage.cpp：allocateVersions / selectVersion / recoverVersions / buildVersionedLoop。
+#   LoopBufferPlan.cpp::buildPrefetchLoop / protectReaders：消费已有版本，生成预热、FIFO、出口 wait。
+#   FriskOps.cpp::AllocBufferOp::print 保留 family/slot 等附加属性，避免保存 IR 时丢失存储契约。
+#   check_pipeline_pass_split.py 验证单独调用、跨进程序列化后串联、固定容量、损坏契约拒绝和幂等。
+#   回归 check_multiversion_buffer.py 覆盖独立 S/D、D=0 原顺序和递推地址、延迟 DMA、
+#   负/非零/极值 bounds、槽位复用、拒绝路径、串联组合与幂等性；
+#   check_auto_pipeline.py / check_auto_pipeline_shm_reuse.py 继续覆盖预取及出口存储复用。
+#   CPU 模型不说明 GPU 的实际重叠程度或加速比。
 #
-# ---- 4D.2 AutoPipeline 的直线 V 流逻辑计划与后端分工 ---------------------
+# ---- 4D.2 前置展开、直线 V 流存储/调度契约与后端分工 ---------------------
 # 本例 vo-tile=32 将 V/O 拆为 4 个直线 slice，并没有创建一个 V 循环。
-# AutoPipeline 先展开有 frisk.loopUnrollFull=true 的内层 QK 循环，保留外层 bn。
+# PreparePipeline 先展开有 frisk.loopUnrollFull=true 的内层 QK 循环，保留外层 bn。
 # 先将 legacy copy-to-vector iter_arg 更新恢复为显式 SSA，再展开并清理临时 carrier；
 # 否则会丢失累加递推，或让人工引入的 cast 边界影响布局推断。
-# 单循环最多 64 次、累计最多新增 65536 个操作；有 hint/显式调度归属的循环保留。
+# 单循环最多 64 次、累计最多新增 65536 个操作；有 pipeline_hint / buffer_slots，
+# 或已有显式调度/版本化归属的循环保留。
 # Q0/K0～Q3/K3 与 V0～V3 在同一 block 内可见，候选搬运流按源存储分别分析；
 # 当前双缓冲契约每 block 选择一个合法末尾流，其余搬运仍走依赖/别名检查的调度。
-# MyTest 将 --v-double-buffer=1 传给 AutoPipeline 的 double-buffer 选项；
-# --pipeline=0、没有循环 hint 时，这条路径仍可工作。CP-SAT 模式跳过此 Pass。
+# MyTest 将 --v-double-buffer=1 同时传给 84、51 和后端的 double-buffer 选项；
+# --pipeline=0、没有循环 hint 时，这条路径仍可工作。CP-SAT 模式跳过全部早期启发式 Pass。
 #
-# planSharedCopyStream 在同一 block 内识别 2~32 个 GM→shared async copy stage：
+# MultiVersionBuffer.cpp::planSharedCopyStream 在同一 block 内识别 2~32 个 GM→shared copy：
 # 要求同源、形状匹配、独立 owned allocation、直接 GEMM B 消费者，
-# 并检查控制流一致性、地址依赖和副作用；不满足条件就不生成逻辑计划。
-# 成功时给 DMA 写 frisk.shared_pipeline_plan，字段为
-#   [stage, count, logicalSlot, issueAfter]，stage 编号仅在当前 block 内有效。
-# 本例依次为 [0,4,0,-1]、[1,4,1,0]、[2,4,0,1]、[3,4,1,2]。
-# 这里保留串行流顺序及独立分配，只声明逻辑槽和发射锚点，不直接分配物理 LDS。
+# 并检查控制流一致性、读者与副作用。成功后给 DMA 写 frisk.shared_buffer_plan：
+#   [member, count, slots, slot]，本例为 [0,4,2,0]、[1,4,2,1]、[2,4,2,0]、[3,4,2,1]。
+# AutoPipeline.cpp 消费存储声明，重新验证发射依赖、地址可用性和调度归属，再写
+#   frisk.shared_pipeline_plan = [stage, count, issueAfter]，不再包含槽号。
+# 本例为 [0,4,-1]、[1,4,0]、[2,4,1]、[3,4,2]；stage 编号仅在当前 block 内有效。
+# 两个阶段均保留串行流顺序及独立分配；存储侧的逻辑槽声明不等于已完成物理 LDS packing。
 #
 # 随后 Fragment/Thread 调度保护这个契约；其中 stage 0 的 issueAfter=-1
 # 表示没有前一 V stage 的就绪锚点，仍允许既有 alias-checked 调度器安全前移首次 DMA。
 # 所有 wait 和其余 stage 的 DMA 都继续受保护；显式调度、同步、其他搬运、
 # 未知副作用、源写入或目的访问仍限制前移，不能把“首发无锚点”理解成任意移动。
-# 将 V0 也完全冻结会丢掉最后一段 QK 对 V0 DMA 的延迟掩盖；本次修复见第 6 部分第 10 条。
+# 将 V0 也完全冻结会丢掉最后一段 QK 对 V0 DMA 的延迟掩盖；历史修复见第 6 部分第 10 条。
 #
-# SharedMemoryPlan.execution 消费上述契约，结合真实 DMA、matrix reader、
+# SharedMemoryPlan.execution 分别校验存储与调度契约，结合真实 DMA、matrix reader、
 # task readiness、别名活跃期和原 LDS 预算验证后，才建物理池、落实 handoff 和 DMA 移动。
 # 本例 4 个 V stage 使用两个 8192 B 槽，整个 kernel LDS 仍为 16384 B。
 # 证明失败时保留普通分配/安全调度；不重新发现没有早期标记的 V 流。
 # 因此单独启用 lower-frisk-fragments 的 double-buffer=true 不等价于完整 MyTest 路径。
 #
-# --cross-bn-k0=1 同时启用 AutoPipeline / execution 的 cross-iteration 选项。
-# 早期用 frisk.cross_iteration_plan 标记外层循环，cross_iteration_issue 标记首 DMA，
+# --cross-bn-k0=1 同时启用 MultiVersionBuffer / AutoPipeline / execution 的 cross-iteration。
+# 84 在首 DMA 写 frisk.cross_iteration_buffer=[1,0]，表示旧读者结束后跨轮复用同一个槽。
+# 51 用 frisk.cross_iteration_plan 标记外层循环，cross_iteration_issue 标记首 DMA，
 # cross_iteration_anchor 标记末片 DMA（后两者同样以 frisk. 为前缀）；等待点由 task 恢复。
 # execution 的 collectCrossIteration 消费并验证契约，不再自行寻找未标记候选；
 # materializeCrossIteration 落实首次/下一 bn 的 K0、原 bounds/step guard、
 # loop-carried task、inactive completed task、exit drain 和跨轮生命周期，详见第 32 项。
-# 代码：Pipeline/AutoPipeline.cpp；Pipeline/SharedPipelinePlan.h（include 目录）；
+# 代码：Pipeline/{PreparePipeline,MultiVersionBuffer,AutoPipeline}.cpp；
+# Pipeline/SharedPipelinePlan.h（include 目录）；
 # Analysis/SharedMemorySchedule.cpp；FriskToBase/FriskFragIRReorder.cpp。
 #
 # ---- 4D.3 三种调度入口的区别 --------------------------------------------
-#   51 AutoPipeline：按循环 hint 生成轮换流水，或按 double-buffer 选项规划直线 V 流。
+#   启发式 85 → 84 → 51：前置展开、建立循环/V/K0 存储、消费存储并调度。
+#       84 可单独运行；51 的 D=0 不改变循环，D>0 才预取；V/K0 时间计划由各自选项控制。
 #   53 PipelineSchedule：给 pipeline.stage/order，按已有分级和顺序展开流水。
 #       stage 表示提前多少级安排，order 表示稳态内发射顺序；生成预热/稳态/收尾。
 #       MyTest 的 --pipeline=1 会调用已有 attention 标注逻辑，再运行这个 Pass。
 #       它和 AutoPipeline 的 hint 是独立开关，不应当成同一个选项。
 #   56 ScheduleJSON / CP-SAT：在 Fragment 阶段建立依赖/资源约束调度图，导出给外部求解器；
 #       导入时先校验再应用。它是驱动流程，不能只在 Pass 列表中加一个名字就完成求解。
-#       当前在第 10 项之后，替代第 11 项；与 --pipeline=1 互斥，并跳过 AutoPipeline。
+#       当前在第 10 项之后，替代第 11 项；与 --pipeline=1 互斥，并跳过 85/84/51。
 #       --cpsat-stop-after=1 可在该阶段结束；否则继续 lowering，并保护导入的顺序。
 #
 # ---- 4E. Fragment、共享内存和线程代码如何接起来（6~16、57~60、78）---------
@@ -709,7 +783,7 @@ PIPELINE = [
 # 15：根据已经展开的真实访问，落实物理 LDS 与任务生命周期；其中：
 #     78 先把已选的 packing/swizzle 应用到分配及所有别名访问，保证搬入和读出一致；
 #     非 CP-SAT 路径还会重排 async copy、检查循环回边同步，再规划最终存储复用。
-#     27/32 消费 AutoPipeline 的 V / 跨轮逻辑计划，做物理验证与落实。
+#     27/32 同时消费 MultiVersionBuffer 的存储契约和 AutoPipeline 的发射/依赖契约。
 #     两项均关闭时仍要落实基本存储；V 逻辑规划前移不意味着整个 execution 前移。
 #     CP-SAT 路径落实导入的存储安排或按最终活跃期分配，并补充必要的交接同步。
 # 59：把共享分配、矩阵乘和 block 同步变成后端能接收的形式，并整理 kernel 信息。
@@ -762,7 +836,9 @@ PIPELINE = [
 #   实际执行顺序：test/test_src.cpp；lib/Conversion/ConvertToLLVM/LowerPipe.cpp。
 #   LowerInfo：include/deepgengraph/Analysis/LowerInfo.h；lib/Analysis/LowerInfo.cpp。
 #   布局与线程转换：lib/Conversion/FriskToBase/FriskBaseToTheadlevelIR_plan2.cpp。
-#   自动/手动/外部调度：lib/Pipeline/{AutoPipeline,PipelineSchedule,ScheduleJSON}.cpp。
+#   前置展开与存储：lib/Pipeline/{PreparePipeline,MultiVersionBuffer,LoopBufferStorage}.cpp。
+#   共享循环分析与自动调度：lib/Pipeline/{LoopBufferPlan,AutoPipeline}.cpp；LoopBufferPlanInternal.h。
+#   手动/外部调度：lib/Pipeline/{PipelineSchedule,ScheduleJSON}.cpp。
 #   存储落实：lib/Conversion/FriskToBase/{FriskFragIRReorder,PackSharedMemory}.cpp。
 #
 # MyTest 默认值（不是 ThreadTilingTest 独立 Pass 的默认值）：
@@ -772,6 +848,7 @@ PIPELINE = [
 #   mask-add-bypass=off；local-reduce=off；defer-lane-sum=off；causal-mask=off；
 #   lazy-softmax-base=off；softmax-cvt-pack=off；math=strict；llvm-cleanup=both；llvm-opt=3。
 #   prefetch-packets=0；lds-reuse-words=0；register-lifetimes=1。
+#   auto-pipeline-slots=0（读取循环属性）；auto-pipeline-distance=-1（hint-1，无 hint 则 0）。
 #   simplify-loop-control / simplify-bounded-affine / hoist-lds-bases /
 #   hoist-lane-shuffles / coalesce-waits / elide-backedge-barrier 默认为 1。
 #   local-reduce、defer-lane-sum 支持 off|legal|approx；mask-add-bypass 仅 off|approx。
@@ -792,13 +869,15 @@ PIPELINE = [
 #   命名参数本身不改变优化或默认值；完整例见 causal_kv_shm_reuse_20261119/command.sh。
 #
 # MyTest 的三种流水入口：
-#   AutoPipeline（启发式路径，第 4/5 项之间）：frisk.pipeline_hint=N（N≥2，unit 取 2）
-#     在可分析的 affine.for 上生成环形预取，并在出口等待所有 FIFO task。另有独立的
-#     double-buffer / cross-iteration 开关；27/32 可在没有 hint 的循环上规划。
+#   启发式 85 → 84 → 51（第 4/5 项之间）：27/32 任一开启时先展开标记内循环；
+#     存储和调度 Pass 随后分别运行。循环路径读取 hint/槽数并建立版本，再按距离调度。
+#     默认 hint=N 仍得到 S=N、D=N-1；D=0 保留存储结果，D>0 生成预取/FIFO/出口 wait。
+#     V/K0 不要求循环 hint；MyTest 的两个功能开关联动准备、存储、调度和后端，
+#     尚无三个独立总开关。ThreadTilingTest 可单独调用/保存各阶段，详见 4D.1。
 #   手动 --pipeline=1：第 40 项后标注 stage/order，第 5 项及 CSE 后由 PipelineSchedule
 #     展开序言、稳态、收尾。AutoPipeline 尊重已有调度标记。
 #   CP-SAT（--pipeline=0）：--cpsat-export / --cpsat-baseline / --cpsat-import 任一启用，
-#     关闭 AutoPipeline。第 7 项后仍跑 fragment 子流水的规范化、可选 22/9/10；
+#     跳过 PreparePipeline、MultiVersionBuffer、AutoPipeline。第 7 项后仍跑 fragment 子流水的规范化、可选 22/9/10；
 #     跳过 34、8、29/31、11（由 heuristic-scheduling=false 控制）。
 #     在第 12 项前设置 cpsat.preserve_schedule，调用 processScheduleJSON，
 #     展开所选外循环内的静态循环，在 FragmentIR 导出问题/基线或校验并应用外部解。
@@ -810,16 +889,18 @@ PIPELINE = [
 # 可选预取参数：ThreadPrefetchGlobalPackets 用 --prefetch-packets=1，LLVM reuseLDSFragments 用
 # --lds-reuse-words=N。
 # 可选分支补充（已列入 PIPELINE；按各自开关启用，不与主线混作默认链）：
-#   AutoPipeline：在第 4 项之后、第 5 项之前运行。循环路径读取 frisk.pipeline_hint=N，
-#     生成环形 tile 预取；无 hint 不走循环改写，与旧位置参数 pipeline=0|1 独立。
-#     本例 --v-double-buffer=1 启用另一条直线 V 流逻辑规划路径，不依赖循环 hint。
-#     以下关于 FIFO 和出口的说明仅针对循环 hint 路径：
-#     允许内部全为无内存副作用操作的 causal MaskOp；有副作用/未知嵌套操作仍拒绝。
-#     退出时显式 wait 所有 FIFO task，闭合生命周期证明，使 Q 暂存可与后续 KV 复用。
-#     N 个未来/当前槽仍跨迭代互相冲突；不能仅凭 completed token 省略出口交接。
+#   PreparePipeline（85）→ MultiVersionBuffer（84）→ AutoPipeline（51）：在第 4/5 项之间运行。
+#     无 pipeline_hint / buffer_slots 不走循环改写；与旧位置参数 pipeline=0|1 独立。
+#     本例 --v-double-buffer=1 启用直线 V 流逻辑规划，不受循环 D=0 开关关闭。
+#     共用分析允许内部全为无内存副作用操作的 causal MaskOp；有副作用/未知嵌套操作仍拒绝。
+#     D>0 才有 FIFO / 出口 drain：显式 wait 闭合任务生命周期，供后端判断 Q/KV 存储复用。
+#     S 个槽的生命周期仍可能重叠，不能仅凭 completed token 省略读者交接。
+#   MultiVersionBuffer（84）：slots=N 控制标记循环；double-buffer / cross-iteration 声明 V/K0 存储。
+#     保留原 copy/wait，在体末释放旧读者；既可单独运行，也可把输出交给 51 调度。
+#   PreparePipeline（85）：独立入口 --frisk-prepare-pipeline；不隐含存储或调度。
 #   ScheduleJSON / CP-SAT：--cpsat-export=graph.json / --cpsat-import=solution.json
 #     或 --cpsat-baseline=baseline.json，在第 10 项后处理 typed Fragment 调度图。
-#     求解器在外部生成 JSON，编译器校验后导入；启用时跳过 AutoPipeline、第 8/11 项，
+#     求解器在外部生成 JSON，编译器校验后导入；启用时跳过 85/84/51、第 8/11 项，
 #     以及会改变既定顺序的多项 Thread/LLVM 调度、两轮 25 和最终 O3。
 #     第 83 项的 BlockIR mask bypass、第 22 项的 f32 延迟 lane sum 和第 9/10 项会改变工作图，
 #     因此按各自开关在导出之前执行；第 34 项仍跳过。
@@ -1191,13 +1272,13 @@ def lds_plan_before():
     v0, v1, v2, v3 = alloc(8192), alloc(8192), alloc(8192), alloc(8192)
 
 def lds_plan_after():
-    # 本配置：消费 AutoPipeline 的 V 与跨轮 K0 计划；
+    # 本配置：消费 MultiVersionBuffer 的 V/K0 存储声明和 AutoPipeline 的时间计划；
     # 按拟定发射顺序投影生命周期，再分配物理偏移
     # 只有互不干扰的生命周期能复用；先只读规划、验证输入快照，再统一落实
     slot0, slot1 = LDS[0:8192], LDS[8192:16384]
     k0, k2 = slot0, slot0                         # K 沿 DK 交替，当前片读、下一片写，互不覆盖
     k1, k3 = slot1, slot1
-    v0, v2 = slot0, slot0                        # 开启 27 时，V 槽位在同一规划中确定
+    v0, v2 = slot0, slot0                        # 27 的逻辑槽来自存储声明，此处落实物理偏移
     v1, v3 = slot1, slot1
     # Q 在 BN 循环前就读完了（第 10 项），它占用的空间也复用同一个池
     # XOR / DMA 宽度沿用第 28 项发布的方案，本阶段不再重新选 swizzle
@@ -1467,10 +1548,10 @@ def pv_interleave_after(a, b, c, d):
 # 代码：ConvertToLLVM/ThreadInterleaveMMAChains.cpp；说明：ConvertToLLVM/PVInterleave.md。
 
 
-# ---- 27. V 双缓冲：AutoPipeline 逻辑计划 + execution 物理落实 -----------------
+# ---- 27. V 双缓冲：独立存储/调度契约 + execution 物理落实 -----------------
 # 历史实测：1.822 -> 1.768 ms；不代表本次迁移或 V0 修复的单项收益。
-# 当前第 51 项先写 stage / slot / issue-after 契约，第 15 项再验证并落实物理分配、
-# handoff 和最终发射点，细节见 4D.2。跨 bn K0 的逻辑规划也已随后前移。
+# 当前第 84 项声明 V 的 slots/slot，第 51 项写 stage/count/issue-after；
+# 第 15 项联合验证两份契约，落实物理分配、handoff 和发射点，细节见 4D.2。
 
 def v_double_buffer_before():
     # V0~V3 都放 slot0。下一片要覆盖当前片，所以必须等当前片读完
@@ -1502,7 +1583,7 @@ def v_double_buffer_after():
 # 地址须证明合法的 4/8/16 B wave transfer，控制流 uniform；在原 LDS 预算内选择两个槽。
 # 相邻阶段按更早发射时间形成干扰，隔两阶段可复用；还须检查与其他 Q/K 缓冲的冲突。
 # 无法规划时保留普通分配和调度，不在 LLVM 另找备用槽；落实前再次核验输入快照。
-# 代码：Pipeline/AutoPipeline.cpp；Analysis/SharedMemorySchedule.cpp；
+# 代码：Pipeline/{MultiVersionBuffer,AutoPipeline}.cpp；Analysis/SharedMemorySchedule.cpp；
 # FriskToBase/FriskFragIRReorder.cpp；说明：FriskToBase/VDoubleBuffer.md。
 
 
@@ -1629,8 +1710,9 @@ def tail_prefetch_after():
 
 
 # ---- 32. SharedMemoryPlan.execution：跨轮首 DMA 预取 + LLVM 分母锚定 ------------
-# --cross-bn-k0=1 同时映射为 AutoPipeline / lower-frisk-fragments 的 cross-iteration=true。
-# 逻辑候选与锚点已前移到 AutoPipeline；SharedMemoryPlan.execution 消费契约并验证物理可行性。
+# --cross-bn-k0=1 同时映射为 MultiVersionBuffer / AutoPipeline / lower-frisk-fragments 的 cross-iteration=true。
+# MyTest 还会先运行 PreparePipeline；存储侧声明首 DMA 的单槽复用，调度侧声明首发/末片锚点。
+# SharedMemoryPlan.execution 联合验证两份契约和物理生命周期，再落实跨轮发射。
 # 调用链：planSharedMemoryExecution → collectCrossIteration，验证后由
 # materializeCrossIteration 落实；首次发射、跨轮生命周期、槽位和 handoff
 # 与第 27 项的物理计划协调。MyTest 不在 LLVM 重试预取。
@@ -2110,14 +2192,14 @@ def global_packets_after(x, ptr):
 #    回退汇编中为 0 条，DMA 后紧跟 s_waitcnt vmcnt(0)，丢失了预取重叠窗口。
 #
 #    原因是调度保护连无前驱锚点的 stage 0 也冻结在 QK/softmax 之后。
-#    修复仅允许合法 [0,count,0,-1] 首次 DMA 参与已有别名检查的安全前移；
+#    当时的修复仅允许旧格式 [0,count,0,-1] 首次 DMA 安全前移；拆分后时间契约为 [0,count,-1]；
 #    中间 stage、全部 wait 和显式调度继续保护，V 两槽与跨 bn K0 均保留。
 #    修复后 O3 LLVM 中 V0→wait 恢复 32 条 MMAC、447 条 LLVM 指令；
 #    历史最佳 IR 对应为 32 / 424。LLVM 指令数不能与上面的 229 条机器指令直接比较。
 #    修复前后总量均为 256 MMAC、13 个显式 VM wait、14 个 block barrier，
 #    DMA 为 16 个 dwordx4 包、20 个 dwordx2 包；LDS 仍为 16384 B。
 #
-#    当前修复产物（以下路径相对 generated_ir/）：
+#    当时修复产物（以下路径相对 generated_ir/；当前拆分验证见第 13 条）：
 #      auto_pipeline_v_regression_fix_20261126/fixed/kernel.ll
 #      同目录 command.sh、after_auto_pipeline.mlir、after_fragment_scheduling.mlir、
 #      after_lower_frisk_fragments.mlir 和 lowering.log 保存复现命令与各阶段 IR。
@@ -2129,8 +2211,8 @@ def global_packets_after(x, ptr):
 #
 # 11. 提前展开 QK，并将跨 bn K0 逻辑规划前移（2026-11-26）
 #    generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt：
-#    保持同一 noncausal 输入和完整参数，当前产物为该目录 after/kernel.ll。
-#    AutoPipeline 先把内层 0..128 step 32 展开为四段，外层 bn 仍保持循环；
+#    保持同一 noncausal 输入和完整参数，当时产物为该目录 after/kernel.ll。
+#    当时 AutoPipeline 先把内层 0..128 step 32 展开为四段；现已迁至 PreparePipeline，外层 bn 保留；
 #    先显式化 legacy vector iter_arg 的更新，保留 QK0→QK1→QK2→QK3 的累加链。
 #    布局选择沿 GEMM 的 acc 边传播，使四段采用相同 C 排列，避免整块累加器落 LDS。
 #    早期 IR 中有四个 V stage 契约，以及唯一的 cross_iteration_plan / issue / anchor；
@@ -2145,6 +2227,17 @@ def global_packets_after(x, ptr):
 #    causal 的 coalesce-waits=1/0、CP-SAT 保序、strict，以及 non-causal 的
 #    K swizzle 和关闭两项地址/索引规范化的 mmac-recip。六组逐字节一致，
 #    且各自通过 opt -passes='default<O3>,verify'。本次未测 GPU 耗时。
+
+#
+# 13. PreparePipeline / MultiVersionBuffer / AutoPipeline 完整拆分（2026-12-01）
+#    generated_ir/multiversion_buffer_split_noncausal_20261201/ 保存用户原 noncausal 命令和产物。
+#    generation.json 记录 pass_order、输入/输出哈希和校验结果；kernel.ll 与 baseline.ll 逐字节一致。
+#    after_prepare_pipeline.mlir：尚无存储或时间契约；after_multiversion_buffer.mlir：
+#    4 个 V 存储契约 + 1 个 K0 单槽声明，无时间计划；after_auto_pipeline.mlir 再增加
+#    4 个 V 时间契约 + 1 个跨轮计划。物理 LDS 保持 16384 B。
+#    10 组回归通过，包含跨进程序列化后串联、固定容量、损坏契约拒绝、延迟 DMA 和 V/K0 生命周期。
+#    主产物、纯版本化及 S=3/D=1 两种附加模式都通过完整 lowering 与 LLVM 校验。
+#    此记录不表示新增性能收益；本次拆分没有重新运行 GPU 计时。
 
 
 # =============================================================================
@@ -2171,13 +2264,16 @@ def global_packets_after(x, ptr):
 #   3rd/deepgengraph/test/unittest/check_block_lazy_softmax_noncausal.py（34 BlockIR 非因果基准改写）
 #   3rd/deepgengraph/test/unittest/check_thread_packet_prefetch.py（71 ThreadIR GM 预取）
 #   3rd/deepgengraph/test/unittest/check_mma_interleave.py（26/41 调度、预算和 guard 回归）
+#   3rd/deepgengraph/test/unittest/check_pipeline_pass_split.py（独立 Pass、序列化后串联、契约与幂等）
+#   3rd/deepgengraph/test/unittest/check_multiversion_buffer.py（独立 S/D、纯版本化及共享生命周期检查）
 #   3rd/deepgengraph/test/unittest/check_auto_pipeline_shm_reuse.py（自动流水的出口等待和复用）
 #   3rd/deepgengraph/test/unittest/check_auto_pipeline_v_stream.py（V 逻辑契约及拒绝路径）
 #   3rd/deepgengraph/test/unittest/check_auto_pipeline_v_head_prefetch.py（V0 安全前移与边界）
 #   3rd/deepgengraph/test/unittest/check_v_double_buffer.py（消费早期计划、物理验证与落实）
-#   generated_ir/auto_pipeline_v_regression_fix_20261126/README.txt（本次修复及复测入口）
+#   generated_ir/auto_pipeline_v_regression_fix_20261126/README.txt（历史 V0 修复及复测入口）
 #   3rd/deepgengraph/test/unittest/check_auto_pipeline_cross_iteration.py（早期展开、递推及跨轮契约）
-#   generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt（当前生成产物与验证）
+#   generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt（历史展开/跨轮迁移验证）
+#   generated_ir/multiversion_buffer_split_noncausal_20261201/generation.json（三 Pass 拆分后的生成与校验）
 #   generated_ir/shared_memory_plan/README.txt（28 联合布局 / DMA 的历史验证记录）
 #   generated_ir/thread_approximate_math/README.md（19 前移验证记录）
 #   generated_ir/thread_mask_add_bypass/README.md（20 前移验证记录）
