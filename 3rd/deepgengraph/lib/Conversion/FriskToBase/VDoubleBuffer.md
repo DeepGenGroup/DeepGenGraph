@@ -1,6 +1,8 @@
 # Shared-memory execution planning
 
 `MyTest --v-double-buffer=1` enables logical stream planning in
+`frisk-prepare-pipeline`, then independent
+`frisk-multiversion-buffer=double-buffer=true` and
 `frisk-auto-pipeline=double-buffer=true`, followed by physical validation and
 materialization in `lower-frisk-fragments=double-buffer=true`. The independent
 `frisk-thread-double-buffer-v` pass has been removed. LLVM does not choose
@@ -8,7 +10,7 @@ buffer slots or copy issue times.
 
 ## Planning boundary
 
-When either buffering or cross-iteration planning is enabled, AutoPipeline
+When either buffering or cross-iteration planning is enabled, PreparePipeline
 first fully unrolls marked inner affine loops (at most 64 trips, cumulative
 65536 extra operations). Loops owned by a hint or explicit schedule are left
 to that owner. The outer compute loop remains rolled. This exposes the QK
@@ -22,10 +24,12 @@ participants and source/destination maps. The execution phase runs after these
 maps are materialized and bounded fragment loops are exposed, **before** the
 logical allocations become views of an LDS pool.
 
-`AutoPipeline` identifies straight-line full-tile global-to-shared copies with
-direct GEMM B consumers, common source storage and matching tile shapes. It
-records `frisk.shared_pipeline_plan = array<i64: stage, count, slot, issueAfter>`
-on each copy. Stage IDs are block-local, slots alternate 0/1, and `issueAfter`
+`MultiVersionBuffer` identifies straight-line full-tile global-to-shared copies
+with direct GEMM B consumers, common source storage and matching tile shapes.
+It records `frisk.shared_buffer_plan = array<i64: member, count, slots, slot>`.
+`AutoPipeline` consumes this storage and separately records
+`frisk.shared_pipeline_plan = array<i64: stage, count, issueAfter>` on each copy.
+Stage IDs are block-local, storage slots alternate 0/1, and `issueAfter`
 names the preceding stage's exact task readiness (`-1` for the first issue,
 which retains ordinary alias-checked hoisting across preceding compute).
 This is a provisional logical schedule: serial stream order and
@@ -120,8 +124,11 @@ attention. This compares the before/after kernels in both run orders.
 
 ## Cross-iteration first-copy prefetch
 
-`MyTest --cross-bn-k0=1` enables `cross-iteration=true` in both AutoPipeline
-and lower-frisk-fragments. AutoPipeline selects the opening induction-dependent
+`MyTest --cross-bn-k0=1` enables `cross-iteration=true` in MultiVersionBuffer,
+AutoPipeline and lower-frisk-fragments, after PreparePipeline normalization.
+MultiVersionBuffer declares `frisk.cross_iteration_buffer = array<i64: 1, 0>`
+on the opening DMA: reuse one slot after its previous readers finish.
+AutoPipeline selects the declared opening induction-dependent
 matrix-B copy and the final matrix stream's readiness in an outer affine/scf
 loop. It records unit attributes `frisk.cross_iteration_plan` on the loop,
 `frisk.cross_iteration_issue` on the opening DMA and

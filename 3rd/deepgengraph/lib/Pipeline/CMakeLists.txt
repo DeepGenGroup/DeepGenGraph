@@ -1,8 +1,11 @@
 add_deepgengraph_library(FriskPipeline
     PipelineSchedule.cpp
     ScheduleJSON.cpp
+    PreparePipeline.cpp
+    MultiVersionBuffer.cpp
     AutoPipeline.cpp
     LoopBufferPlan.cpp
+    LoopBufferStorage.cpp
     SimplifyLoopControl.cpp
     FragmentScheduling.cpp
 

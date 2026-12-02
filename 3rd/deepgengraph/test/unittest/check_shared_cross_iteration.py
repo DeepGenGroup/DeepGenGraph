@@ -35,7 +35,7 @@ gpu.barrier
     # Physical fixtures explicitly supply the provisional early contract.
     # Candidate discovery belongs to AutoPipeline, not this consumer test.
     text = text.replace('%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {',
-                        '%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {frisk.cross_iteration_issue, ')
+                        '%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {frisk.cross_iteration_buffer = array<i64: 1, 0>, frisk.cross_iteration_issue, ')
     text = re.sub(r'(%task' + str(stages - 1) + r' = frisk.async_copy_gm_to_shm [^\n]*?\{)',
                   r'\1frisk.cross_iteration_anchor, ', text)
     text = text.replace('}\nreturn', '} {frisk.cross_iteration_plan}\nreturn')
@@ -265,6 +265,9 @@ def main():
             with_registers.replace('%yes =', 'gpu.barrier\n%yes ='),
             with_registers.replace('%yes =',
                 '%conditional_read = memref.load %kbuf[%idx] : memref<512xf16, 3>\n%yes ='),
+            base.replace('frisk.cross_iteration_buffer', 'test.no_cross_storage'),
+            base.replace('frisk.cross_iteration_buffer = array<i64: 1, 0>',
+                         'frisk.cross_iteration_buffer = array<i64: 2, 1>'),
             base.replace('frisk.cross_iteration_plan', 'test.no_cross_plan'),
             base.replace('frisk.cross_iteration_issue', 'test.no_cross_issue'),
             base.replace('frisk.cross_iteration_anchor', 'test.no_cross_anchor'),

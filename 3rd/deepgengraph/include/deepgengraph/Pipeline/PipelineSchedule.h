@@ -40,6 +40,7 @@ std::unique_ptr<::mlir::Pass> createPipelineSchedulePass();
 
 /// Opt-in automatic tile prefetching, before thread tiling/physical packing.
 std::unique_ptr<::mlir::Pass> createAutoPipelinePass();
+std::unique_ptr<::mlir::Pass> createPreparePipelinePass();
 /// Rotate owned shared buffers without advancing any copy or changing carriers.
 std::unique_ptr<::mlir::Pass> createMultiVersionBufferPass();
 std::unique_ptr<::mlir::Pass> createSimplifyLoopControlPass();

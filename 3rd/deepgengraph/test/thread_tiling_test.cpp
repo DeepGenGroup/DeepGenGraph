@@ -143,6 +143,7 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::frisk::createLowerFriskSchedBarrierPass(); });
   mlir::registerPass([] { return mlir::frisk::createLowerGPUShuffleToROCDLPass(); });
   mlir::registerPass([] { return mlir::pipeline::createPipelineSchedulePass(); });
+  mlir::registerPass([] { return mlir::pipeline::createPreparePipelinePass(); });
   mlir::registerPass([] { return mlir::pipeline::createAutoPipelinePass(); });
   mlir::registerPass([] { return mlir::pipeline::createMultiVersionBufferPass(); });
   mlir::registerPass([] { return mlir::pipeline::createSimplifyLoopControlPass(); });

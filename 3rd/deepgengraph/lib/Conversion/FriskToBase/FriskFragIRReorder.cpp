@@ -780,9 +780,9 @@ private:
 // remain fixed until physical validation commits the two-slot schedule.
 static bool hasUnanchoredSharedIssue(Operation *op) {
   auto plan = op->getAttrOfType<DenseI64ArrayAttr>(pipeline::sharedPipelinePlanAttr);
-  return isa<AsyncCopyGmToShmOp>(op) && plan && plan.size() == 4 &&
+  return isa<AsyncCopyGmToShmOp>(op) && plan && plan.size() == 3 &&
          plan[0] == 0 && plan[1] >= 2 && plan[1] <= 32 &&
-         plan[2] == 0 && plan[3] == -1;
+         plan[2] == -1;
 }
 
 // Preserve both explicit schedules and AutoPipeline's provisional stream.

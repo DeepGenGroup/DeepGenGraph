@@ -23,13 +23,13 @@ func.func @test(%src: memref<64xf32, 1>, %x: f32) -> f32
   %e = math.exp2 %x : f32
   {boundary}
   %t0 = frisk.async_copy_gm_to_shm %src to %a
-    {{frisk.shared_pipeline_plan = array<i64: 0, 2, 0, -1>}} :
+    {{frisk.shared_pipeline_plan = array<i64: 0, 2, -1>}} :
     memref<64xf32, 1>, memref<64xf32, 3> -> !frisk.async_task
   frisk.wait_buffer_ready %t0 : !frisk.async_task
   {read('r0', 'a')}
   %sum = arith.addf %e, %x : f32
   %t1 = frisk.async_copy_gm_to_shm %src to %b
-    {{frisk.shared_pipeline_plan = array<i64: 1, 2, 1, 0>}} :
+    {{frisk.shared_pipeline_plan = array<i64: 1, 2, 0>}} :
     memref<64xf32, 1>, memref<64xf32, 3> -> !frisk.async_task
   frisk.wait_buffer_ready %t1 : !frisk.async_task
   {read('r1', 'b')}
@@ -71,8 +71,8 @@ def main():
             source = fixture(fragment, schedule=schedule)
             assert run(source) == run(source, False)
             cases += 1
-        for invalid in ('0, 2, 1, -1', '0, 2, 0, 0', '0, 0, 0, -1', '0, 2, 0'):
-            source = fixture(fragment).replace('0, 2, 0, -1', invalid)
+        for invalid in ('1, 2, -1', '0, 2, 0', '0, 0, -1', '0, 2'):
+            source = fixture(fragment).replace('0, 2, -1', invalid)
             assert run(source) == run(source, False), 'malformed plan must not grant head motion'
             cases += 1
     print(f'PASS {cases} stream-head cases: compute overlap, fixed waits/interior, aliases, effects and explicit schedules')

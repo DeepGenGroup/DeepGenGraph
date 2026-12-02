@@ -36,7 +36,7 @@ def check_serial(out, slots):
     for task in re.findall(r"(%\w+) = frisk.async_copy_gm_to_shm", probe):
         assert f"frisk.wait_buffer_ready {task} : !frisk.async_task" in probe
     assert run([TOOL, VERSION, "--verify-each"], out)[0] == out
-    assert run([TOOL, PASS, "--verify-each"], out)[0] == out
+    assert run([TOOL, PASS + "=prefetch-distance=0", "--verify-each"], out)[0] == out
 
 
 def main():
@@ -49,15 +49,15 @@ def main():
             out, err = run([TOOL, VERSION, "--verify-each"], source)
             assert "skipped" not in err, err
             check_serial(out, slots)
-            # AutoPipeline's zero-distance path is the same capability.
-            assert run([TOOL, PASS, "--verify-each"], source)[0] == out
+            # Scheduling at zero distance preserves the storage pass result.
+            assert run([TOOL, VERSION, PASS, "--verify-each"], source)[0] == out
             execute_cpu(out, work, f"versions{slots}")
         print("PASS version-only: 1/2/3/4 slots, unchanged issue/wait order and carriers, delayed DMA, bounds and ring wraps")
 
         for slots, distance in ((3, 1), (4, 1), (4, 2), (5, 3)):
             source = fixture() + fixture(None, "reference") + main_ir()
-            option = f"{PASS}=buffer-slots={slots} prefetch-distance={distance}"
-            out, err = run([TOOL, option, "--verify-each"], source)
+            option = f"{PASS}=prefetch-distance={distance}"
+            out, err = run([TOOL, f"{VERSION}=slots={slots}", option, "--verify-each"], source)
             assert "skipped" not in err, err
             assert f"pipeline.slots = {slots} : i64" in out
             assert f"pipeline.num_stages = {distance + 1} : i64" in out
@@ -69,7 +69,7 @@ def main():
 
         source = fixture() + fixture(None, "reference") + main_ir()
         a, _ = run([TOOL, VERSION + "=slots=3"], source)
-        b, _ = run([TOOL, PASS + "=buffer-slots=3 prefetch-distance=0"], source)
+        b, _ = run([TOOL, VERSION + "=slots=3", PASS + "=prefetch-distance=0"], source)
         assert a == b
         check_serial(a, 3)
         # A recurrence-derived address is legal when no copy moves iterations.
@@ -85,7 +85,7 @@ def main():
         out, err = run([TOOL, VERSION], source)
         assert "skipped" not in err, err
         execute_cpu(out, work, "recurrence-address")
-        _, err = run([TOOL, PASS], source)
+        _, err = run([TOOL, VERSION, PASS], source)
         assert "prefetch address depends on a loop-carried" in err
         sync, _ = run([TOOL, VERSION], fixture(asynchronous=False))
         assert sync.count("frisk.copy ") == 2 and "frisk.async_copy" not in sync
@@ -104,9 +104,9 @@ def main():
 
         annotated = fixture().replace("frisk.pipeline_hint = 2 : i64",
                                       "frisk.pipeline_hint = 2 : i64, frisk.buffer_slots = 4 : i64")
-        out, _ = run([TOOL, PASS], annotated)
+        out, _ = run([TOOL, VERSION, PASS], annotated)
         assert "pipeline.slots = 4 : i64" in out and "pipeline.num_stages = 2 : i64" in out
-        out, _ = run([TOOL, PASS + "=buffer-slots=3"], annotated)
+        out, _ = run([TOOL, VERSION + "=slots=3", PASS], annotated)
         assert "pipeline.slots = 3 : i64" in out
 
         bad = {
@@ -122,8 +122,8 @@ def main():
                 assert "skipped" in err and out == original
         for slots, distance in ((1, 1), (2, 2), (3, 4), (65, 0)):
             source = fixture()
-            out, err = run([TOOL, f"{PASS}=buffer-slots={slots} prefetch-distance={distance}"], source)
-            assert "skipped" in err and out == run([TOOL], source)[0]
+            out, err = run([TOOL, f"{VERSION}=slots={slots}", f"{PASS}=prefetch-distance={distance}"], source)
+            assert "skipped" in err and out == run([TOOL, f"{VERSION}=slots={slots}"], source)[0]
         for value in ('0 : i64', '-1 : i64', '"two"', '2.0 : f32'):
             source = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.buffer_slots = " + value)
             run([TOOL, VERSION], source, ok=False)

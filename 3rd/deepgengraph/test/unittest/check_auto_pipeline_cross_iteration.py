@@ -27,6 +27,8 @@ def fixture():
 
 def run(text, options='double-buffer=true cross-iteration=true'):
     p = subprocess.run([str(TOOL), '-', '--allow-unregistered-dialect',
+                        *(['--frisk-prepare-pipeline'] if 'true' in options else []),
+                        '--frisk-multiversion-buffer=' + options,
                         '--frisk-auto-pipeline=' + options, '--verify-each'],
                        input=text, text=True, capture_output=True)
     assert p.returncode == 0, p.stderr
@@ -51,7 +53,7 @@ def main():
             assert all('frisk.async_copy_gm_to_shm' in line for line in issues + anchors)
             assert 'frisk.shared_pipeline_plan' not in issues[0], 'selected V instead of K0'
             if v:
-                assert 'array<i64: 3, 4, 1, 2>' in anchors[0], 'wrong tail readiness'
+                assert 'frisk.shared_pipeline_plan = array<i64: 3, 4, 2>' in anchors[0], 'wrong tail readiness'
         count += 1
         return out
 

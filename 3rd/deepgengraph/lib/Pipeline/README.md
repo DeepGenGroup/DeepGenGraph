@@ -1,63 +1,72 @@
 # Pipeline 模块（FA3 风格软件流水）
 
-## Buffer 版本化与循环预取独立配置
+## 独立的规范化、存储与调度 Pass
 
-`LoopBufferPlan` 共用完整 tile 识别、存储所有权/别名、读者生命周期、
-精确 task readiness 和 block-uniform 检查，然后分别物化 buffer 版本与
-可选的跨迭代预取。物理 LDS 分配仍在最终调度之后由共享内存规划处理。
+默认启发式主流程按顺序运行三个独立 Pass：
 
-* `frisk-multiversion-buffer` 只轮转 buffer，保持原循环 bounds、step、
-  iter_args、copy 与 wait 的位置，不生成序言、未来地址和 task FIFO。
-  循环使用 `frisk.buffer_slots = N : i64`，也兼容已有的 pipeline hint；
-  pass 的 `slots=N` 可覆盖槽数。同步 copy 仍为同步 copy。
-* `frisk-auto-pipeline` 使用同一份分析与版本化实现，另有
-  `buffer-slots=N` 和 `prefetch-distance=D`。`D=0` 调用纯版本化路径；
-  `D>0` 才生成预取序言、任务队列和退出 drain。当前发射顺序要求 `N>D`，
-  不足时原样回退。槽数最多 64，默认 `N=hint`、`D=hint-1` 保持兼容。
-  只有 `frisk.buffer_slots`、没有 pipeline hint 时，默认 `D=0`。
+1. `frisk-prepare-pipeline`：展开有 `frisk.loopUnrollFull=true` 的有界内层循环，
+   先规范化旧式 vector copy 的迭代依赖。上限为单循环 64 次、累计新增
+   65536 个操作；已有 hint 或显式调度拥有的循环保持原样。
+2. `frisk-multiversion-buffer`：建立存储版本或存储契约，不提前 copy/wait。
+3. `frisk-auto-pipeline`：消费存储结果，只决定发射、等待和依赖关系。
+   不分配或增加 buffer 版本，不选择 V/K0 槽位，不展开内层循环。
+
+循环存储 Pass 使用 `frisk.buffer_slots=N` 或 `frisk.pipeline_hint=N`，
+`slots=N` 可以覆盖槽数；没有标记的循环不处理。它分配 N 个版本并建立
+`pipeline.buffer_family`、`pipeline_slot` 和基于迭代序号的选择器，保留原
+bounds、step、iter_args、copy/wait 顺序及显式读者释放。同步 copy 仍为同步。
+原 hint 保留给后续调度，`pipeline.buffer_versioned` 仅阻止重复版本化。
+
+调度 Pass 的 `prefetch-distance=D` 默认使用 hint-1；只有 buffer_slots 时
+默认 D=0。D=0 保留输入，D>0 校验已有存储后生成序言、未来地址、task FIFO
+及退出 drain。当前发射顺序要求 N>D。它使用存储访问器按逻辑数据版本访问
+已有 family，而不是识别任意 memref 别名。缺失或损坏的 family/选择器、容量
+不足或不可提前计算的地址会保留存储结果并输出 remark。
 
 ```bash
-build/test/ThreadTilingTest input.mlir --frisk-multiversion-buffer='slots=2'
+# 单独版本化；可保存输出后，再用另一个进程调度。
 build/test/ThreadTilingTest input.mlir \
-  --frisk-auto-pipeline='buffer-slots=4 prefetch-distance=1'
-# 与独立版本化入口等价：
-build/test/ThreadTilingTest input.mlir \
-  --frisk-auto-pipeline='buffer-slots=2 prefetch-distance=0'
+  --frisk-multiversion-buffer='slots=4' -o storage.mlir
+build/test/ThreadTilingTest storage.mlir \
+  --frisk-auto-pipeline='prefetch-distance=1' -o scheduled.mlir
+
+# V 流与跨轮 K0：每个阶段可单独调用、检查和保存。
+build/test/ThreadTilingTest input.mlir --frisk-prepare-pipeline \
+  --frisk-multiversion-buffer='double-buffer=true cross-iteration=true' \
+  --frisk-auto-pipeline='double-buffer=true cross-iteration=true'
 ```
 
-MyTest 对应 `--auto-pipeline-slots=N --auto-pipeline-distance=D`，只影响
-标记循环；`--v-double-buffer` 的直线流计划与 `--cross-bn-k0` 的跨 BN
-计划仍各自独立。未标记循环不会因为全局选项而自动成为候选。
-`frisk.buffer_slots` 会随 SCF→affine 和 tensor→Frisk 转换保留。
+旧的 `frisk-auto-pipeline buffer-slots` 选项移至存储 Pass 的 `slots`。
+MyTest 外部参数保持兼容：`--auto-pipeline-slots` 传给存储 Pass，
+`--auto-pipeline-distance` 传给调度 Pass。`--v-double-buffer`、`--cross-bn-k0`
+分别开启两者对应路径；任一开启时先运行 PreparePipeline。
+CP-SAT 路径跳过这三个启发式 Pass。
 
-先选择槽数与调度，再一次性物化；这两个 pass 是同一规划的不同入口，
-不是先把 IR 版本化、再对已物化结果做第二次预取。版本化后的循环标记为
-`pipeline.buffer_versioned`，现有调度器尊重其所有权。两条路径都保留显式
-旧读者交接，纯版本化不会自动删除 barrier，也不代表已有性能提升。
-只有提前 copy 的路径要求源地址独立于 loop-carried 计算。
+## V 流与跨轮存储契约
 
-回归：`test/unittest/check_multiversion_buffer.py`（传入 ThreadTilingTest
-路径），以及原有 `check_auto_pipeline.py`、`check_auto_pipeline_shm_reuse.py`。
-覆盖独立槽数/距离、延迟 DMA、负/非零/极值 bounds、短循环与多轮复用、
-原 copy/wait 顺序、零距离递推地址、非法别名/缺失等待和幂等性。
+V 流存储在每个 DMA 上记录
+`frisk.shared_buffer_plan = array<i64: member, count, slots, slot>`。
+当前选择一个合法的末尾流，使用两槽交替；保留独立逻辑 allocation 和串行
+顺序，等待物理验证。调度另外记录
+`frisk.shared_pipeline_plan = array<i64: stage, count, issueAfter>`，不含槽号。
+`issueAfter=-1` 允许首 DMA 继续进行普通的依赖安全提前发射。
 
-## AutoPipeline 的早期展开与跨轮计划
-
-`double-buffer=true` 或 `cross-iteration=true` 开启时，先展开标有
-`frisk.loopUnrollFull=true` 的内层 affine 循环，保留外层计算循环。
-上限为单循环 64 次、累计新增 65536 个操作；有 pipeline hint 或显式调度
-归属的循环不在这里展开。本例因此在 block 层直接暴露 Q0/K0～Q3/K3。
-后续 fragment/thread lowering 自身仍可能生成小循环。
-
-V 逻辑计划按源存储区分候选流，当前每个 block 选择一个合法的末尾双缓冲流。
-跨轮计划以 `frisk.cross_iteration_plan` 标记外层循环，分别用
+跨轮 K0 存储记录 `frisk.cross_iteration_buffer = array<i64: 1, 0>`，表达
+读者释放后复用同一槽。调度通过 `frisk.cross_iteration_plan` 标记外层循环，
 `frisk.cross_iteration_issue` / `frisk.cross_iteration_anchor` 标记首 DMA 和
-末片 DMA；等待点从各自 task 精确恢复。这里决定预取关系，保留串行 IR，
-SharedMemoryPlan.execution 再验证物理读者、循环生命周期和 LDS 预算并落实。
-MyTest 的 `--cross-bn-k0=1` 同时启用这两个阶段；仅启用后端开关不再发现候选。
+末片 DMA。精确 readiness 通过各自的 task 恢复，不以相邻 wait 猜测。
 
-回归：`test/unittest/check_auto_pipeline_cross_iteration.py` 与
-`test/unittest/check_shared_cross_iteration.py`。
+后端 SharedMemoryPlan.execution 同时校验独立的存储与调度契约，再依据真实
+DMA、读者、循环生命周期及 LDS 预算落实物理布局与发射。任何验证失败都
+保留串行路径。存储 Pass 的逻辑槽声明不等同于已完成物理 packing。
+
+共享安全分析在 `LoopBufferPlan.cpp`；循环存储物化、family 校验和版本访问器
+在 `LoopBufferStorage.cpp`；循环预取只消费既有版本。单独版本化仍保留同步，
+不会自动删除 barrier，也不保证性能提升。
+
+回归：`check_pipeline_pass_split.py` 验证独立调用、序列化后组合、拒绝和幂等；
+`check_multiversion_buffer.py`、`check_auto_pipeline.py` 通过延迟 DMA 的 CPU
+运行验证边界、版本轮转和 task FIFO；V/K0 早期契约与物理执行另有对应测试。
 
 ## 流水线清理 Pass 与共享内存复用
 

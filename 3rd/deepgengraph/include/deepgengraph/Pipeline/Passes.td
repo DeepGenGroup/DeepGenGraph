@@ -29,19 +29,33 @@ def SimplifyLoopControl : Pass<"frisk-simplify-loop-control", "::mlir::func::Fun
   ];
 }
 
+def PreparePipeline : Pass<"frisk-prepare-pipeline", "::mlir::func::FuncOp"> {
+  let summary = "Expose bounded marked inner loops before storage and scheduling";
+  let constructor = "mlir::pipeline::createPreparePipelinePass()";
+  let dependentDialects = [
+    "::mlir::frisk::FriskDialect", "::mlir::affine::AffineDialect",
+    "::mlir::arith::ArithDialect", "::mlir::scf::SCFDialect"
+  ];
+}
+
 def MultiVersionBuffer : Pass<"frisk-multiversion-buffer", "::mlir::func::FuncOp"> {
   let summary = "Rotate shared buffer versions while retaining the original loop schedule";
   let constructor = "mlir::pipeline::createMultiVersionBufferPass()";
   let description = [{
     Process loops carrying frisk.buffer_slots = N or frisk.pipeline_hint = N.
-    Reuse AutoPipeline's ownership, alias, lifetime and task-completion analysis.
+    Establish owned buffer families, version accesses and reader release.
+    AutoPipeline may subsequently consume these storage contracts.
     Only allocate/select buffer versions: copies and waits stay in their original
     iteration and order, with no prologue, future address or loop-carried tasks.
     Retain collective reader release; versioning alone does not remove barriers.
   }];
   let options = [
     Option<"slots", "slots", "int64_t", "0",
-           "Buffer versions per transfer; 0 uses the loop annotation">
+           "Buffer versions per transfer; 0 uses the loop annotation">,
+    Option<"doubleBuffer", "double-buffer", "bool", "false",
+           "Declare two-slot storage for straight-line matrix-copy streams">,
+    Option<"crossIteration", "cross-iteration", "bool", "false",
+           "Declare reusable opening-DMA storage across iterations">
   ];
   let dependentDialects = [
     "::mlir::frisk::FriskDialect", "::mlir::affine::AffineDialect",
@@ -53,32 +67,21 @@ def MultiVersionBuffer : Pass<"frisk-multiversion-buffer", "::mlir::func::FuncOp
 def AutoPipeline : Pass<"frisk-auto-pipeline", "::mlir::func::FuncOp"> {
   let summary = "Prefetch global tiles into rotating shared buffers on hinted loops";
   let description = [{
-    Only attempt loops carrying frisk.pipeline_hint = N : i64 (unit means 2,
-    1 disables). At Frisk Base level, prove full-tile global/shared transfers
-    independent of loop-carried computations and external writes. By default
-    allocate N slots, guard N-1 prologue loads, wait for tile i, issue tile i+N-1 and
-    compute tile i. Unproven loops remain unchanged with a diagnostic remark.
-    buffer-slots and prefetch-distance independently override those defaults.
-    Slots must exceed distance. Distance zero invokes only buffer versioning;
-    frisk.buffer_slots without a pipeline hint also defaults to distance zero.
-
-    With double-buffer, also plan straight-line shared-copy/GEMM streams at
-    block level. Record stage order, alternating slots and issue-after readiness
-    in frisk.shared_pipeline_plan. Physical execution planning validates DMA,
-    readers and the LDS budget before materializing this provisional schedule.
-    Bounded inner loops marked frisk.loopUnrollFull are expanded first, unless
-    a hint or explicit schedule owns them. With cross-iteration, also declare
-    the opening induction-dependent DMA and final readiness overlap anchor;
-    physical execution validates circular lifetimes before committing it.
+    Consume MultiVersionBuffer's storage contracts and schedule marked loops.
+    Never allocate buffer versions or choose slots. A positive prefetch distance
+    creates guarded prologue copies, a task FIFO, future issues and exit drains.
+    Zero distance leaves storage IR unchanged. Missing/insufficient storage or
+    unproven dependencies retain the serial storage result with a remark.
+    double-buffer and cross-iteration consume independent storage declarations
+    and record only issue/dependency relations for late physical validation.
+    Run frisk-prepare-pipeline explicitly before storage to expose marked loops.
   }];
   let constructor = "mlir::pipeline::createAutoPipelinePass()";
   let options = [
-    Option<"bufferSlots", "buffer-slots", "int64_t", "0",
-           "Buffer versions per transfer; 0 uses the loop annotation">,
     Option<"prefetchDistance", "prefetch-distance", "int64_t", "-1",
-           "Iterations to advance copies; -1 uses hint minus one, 0 only versions buffers">,
+           "Iterations to advance copies; -1 uses hint minus one, 0 preserves the input schedule">,
     Option<"doubleBuffer", "double-buffer", "bool", "false",
-           "Plan two-slot overlap for straight-line matrix-copy streams">,
+           "Schedule overlap for declared matrix-copy storage">,
     Option<"crossIteration", "cross-iteration", "bool", "false",
            "Plan next-iteration opening DMA at the final matrix stream">
   ];

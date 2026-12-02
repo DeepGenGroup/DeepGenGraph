@@ -2063,6 +2063,14 @@ void AllocBufferOp::print(OpAsmPrinter &p) {
     p << ", gpu_layout = ";
     p.printAttribute(gpuLayout);
   }
+  // Preserve pass contracts when storage IR is saved and parsed again.
+  for (NamedAttribute attr : (*this)->getAttrs()) {
+    StringRef name = attr.getName().getValue();
+    if (name == "scope" || name == "alignment" || name == "gpu_layout" ||
+        name == "shape" || name == "elementType" || name == "memorySpace") continue;
+    p << ", " << name << " = ";
+    p.printAttribute(attr.getValue());
+  }
   p << "}";
   // 打印结果类型
   p << " -> " << getResult().getType();

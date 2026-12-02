@@ -29,7 +29,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pipeline-shm-") as directory:
         work = Path(directory)
         for stages in (2, 3, 4):
-            pipelined, err = run([TOOL, PASS, "--verify-each"], source(stages))
+            pipelined, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source(stages))
             assert "skipped" not in err, err
             physical = physical_allocations(pipelined)
             _, report = run([TOOL, "--frisk-analyze-shm-liveness"], physical)

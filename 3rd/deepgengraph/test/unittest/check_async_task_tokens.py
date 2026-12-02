@@ -70,7 +70,7 @@ def main():
     for stages in (2, 3, 4):
         source = pipeline_fixture(f'{stages} : i64').replace('-> (f32, f32) {',
             '-> (f32, f32) attributes {thread_num = 128 : i32} {', 1)
-        out = lower(source, '--frisk-auto-pipeline', '--verify-each')
+        out = lower(source, '--frisk-multiversion-buffer', '--frisk-auto-pipeline', '--verify-each')
         assert 'pipeline.scheduled' in out
         steady = out[out.index('affine.for'):]
         assert len(re.findall(r'frisk.wait_buffer_ready %arg\d+ : !frisk.async_task', steady)) == 2

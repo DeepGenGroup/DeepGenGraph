@@ -1,5 +1,5 @@
 // Storage versioning and optional loop prefetch share one validated plan.
-#include "deepgengraph/Pipeline/LoopBufferPlan.h"
+#include "LoopBufferPlanInternal.h"
 #include "deepgengraph/Pipeline/PipelineSchedule.h"
 #include "deepgengraph/Analysis/LivelinessAnalyze.h"
 #include "deepgengraph/Dialect/Frisk/IR/FriskDialect.h"
@@ -8,14 +8,11 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include <limits>
 
-namespace mlir::pipeline {
-#define GEN_PASS_DEF_MULTIVERSIONBUFFER
-#include "deepgengraph/Pipeline/Passes.h.inc"
-}
 using namespace mlir;
 
 // These block-level computations read their operands and produce fresh logical
@@ -27,55 +24,8 @@ bool mlir::pipeline::readsPipelineOperands(Operation *op) {
              frisk::ReadMatrixFromShmOp>(op);
 }
 
-namespace {
-/*
-| 字段 | 含义 |
-|---|---|
-| `op` | 原始搬运操作，即 `CopyOp` 或 `AsyncCopyGmToShmOp` |
-| `source` | 原始源数据视图，指向 global memory 中待搬运的 tile |
-| `buffer` | 原始目标缓冲区，位于 shared memory |
-| `alloc` | 创建 `buffer` 的 `AllocBufferOp`，后续以它为模板分配多个缓冲区 |
-| `handles` | 用来访问这份目标数据的 SSA 值，包括 `buffer`，以及 `CopyOp` 返回的数据句柄（如果存在） |
-| `slots` | 流水线改造后创建的多个 shared memory 缓冲区，数量为独立的 `slots`，供各轮循环交替使用 |
-*/
-struct Transfer {
-  Operation *op;
-  Value source, buffer;
-  frisk::AllocBufferOp alloc;
-  SmallVector<Value> handles;
-  SmallVector<Value> slots;
-};
+using namespace mlir::pipeline::detail;
 
-class LoopBufferPlan {
-public:
-  LoopBufferPlan(affine::AffineForOp loop, int64_t slots, int64_t distance)
-      : loop(loop), slots(slots), distance(distance) {}
-
-  // Analysis is transactional: a rejected hint never leaves half a schedule.
-  bool analyze();
-  void build();
-  void allocateVersions(OpBuilder &b);
-  void buildVersionedLoop();
-  void buildPrefetchLoop();
-  void protectReaders(OpBuilder &b);
-  StringRef reason = "unsupported loop";
-
-private:
-  bool reject(StringRef why) { reason = why; return false; }
-  bool address(Value value);
-  bool safeEffects(Operation *op);
-  bool localDestination(Value value);
-  Value bound(OpBuilder &b, bool lower);
-  Value offset(OpBuilder &b, Value iv, int64_t tiles);
-  SmallVector<Value> selectSlots(OpBuilder &b, Value ordinal, int64_t lead);
-  SmallVector<Value> issue(OpBuilder &b, Value iv, ValueRange slots);
-
-  affine::AffineForOp loop;
-  int64_t slots, distance;
-  SmallVector<Transfer> transfers;
-  DenseSet<Operation *> producers, allocations, addresses, waits;
-  DenseSet<Value> rotated;
-};
 // 检查预取源地址能否提前计算，并收集需要复制的地址计算操作到 addresses 集合。
 bool LoopBufferPlan::address(Value value) {
   // loop 循环变量
@@ -116,6 +66,10 @@ bool LoopBufferPlan::localDestination(Value value) {
 }
 
 bool LoopBufferPlan::safeEffects(Operation *op) {
+  if (op->hasAttr(storageIndexAttr)) return isMemoryEffectFree(op);
+  if (op->hasAttr(storageReleaseAttr))
+    return isa<frisk::SyncThreadsInBlockOp>(op) &&
+           op->getNextNode() == loop.getBody()->getTerminator();
   // A causal mask computes a fresh tile from its coordinate arguments. Keep
   // the region in the consumer iteration, and accept it only when every
   // nested operation is free of memory effects (including nested control
@@ -165,6 +119,10 @@ bool LoopBufferPlan::safeEffects(Operation *op) {
   return true;
 }
 
+// Resolve the explicit family produced by the storage pass. Do not infer a
+// family from arbitrary aliases, and reject storage that escaped this loop.
+
+
 // 对loop 分析，能否按 stages 做pipeline化
 bool LoopBufferPlan::analyze() {
   // 递归向上查找，如果已有 pipeline.order 规划了，则直接拒绝
@@ -172,7 +130,7 @@ bool LoopBufferPlan::analyze() {
        parent = parent->getParentOp())
     if (parent->hasAttr("pipeline.stage") || parent->hasAttr("pipeline.order") ||
         parent->hasAttr("pipeline.scheduled") ||
-        parent->hasAttr(pipeline::bufferVersionedAttr))
+        (parent != loop && parent->hasAttr(pipeline::bufferVersionedAttr)))
       return reject("loop or ancestor already has an explicit pipeline schedule");
   // Require block-uniform bounds and enclosing control flow, since slot waits
   // are collective. Checking a body operation includes this loop's bounds.
@@ -225,21 +183,23 @@ bool LoopBufferPlan::analyze() {
       continue;
     // 寻找dst的 allocBufferOp，定义位置必须位于 loop内。且在 rotated 里无记录
     auto alloc = destination.getDefiningOp<frisk::AllocBufferOp>();
-    if (!alloc || alloc->getBlock() != loop.getBody() ||
+    bool versioned = loop->hasAttr(pipeline::bufferVersionedAttr);
+    if ((!versioned && (!alloc || alloc->getBlock() != loop.getBody())) ||
         !rotated.insert(destination).second)
-      return reject("prefetch destination must have one writer and be allocated in the loop");
+      return reject("prefetch destination must have one writer and owned storage");
     // source的addr 必须可被计算
     // iv可以，但是loop-carried value不行。因为不可预测（依赖前一轮结果）
     if (distance && !address(source))
       return reject("prefetch address depends on a loop-carried value or non-speculatable operation");
     Transfer transfer{&op, source, destination, alloc, {destination}, {}};
+    if (versioned && !recoverVersions(transfer)) return false;
     if (auto copy = dyn_cast<frisk::CopyOp>(op); copy && copy.hasValueResult()) {
       transfer.handles.push_back(copy.getValueResult());
       rotated.insert(copy.getValueResult());
     }
     transfers.push_back(std::move(transfer));
     producers.insert(&op);
-    allocations.insert(alloc);
+    if (!versioned) allocations.insert(alloc);
   }
   if (transfers.empty())
     return reject("no full-tile global-to-shared transfer with owned storage");
@@ -303,41 +263,7 @@ Value LoopBufferPlan::offset(OpBuilder &b, Value iv, int64_t tiles) {
       AffineMap::get(1, 0, b.getAffineDimExpr(0) + tiles * loop.getStepAsInt()), iv);
 }
 
-SmallVector<Value> LoopBufferPlan::selectSlots(OpBuilder &b, Value ordinal,
-                                            int64_t lead) {
-  auto loc = loop.getLoc();
-  Value count = b.create<arith::ConstantIndexOp>(loc, slots);
-  Value slot = b.create<arith::RemUIOp>(loc, ordinal, count);
-  if (lead) {
-    Value ahead = b.create<arith::ConstantIndexOp>(loc, lead);
-    slot = b.create<arith::AddIOp>(loc, slot, ahead);
-    slot = b.create<arith::RemUIOp>(loc, slot, count);
-  }
-  SmallVector<Value> selected;
-  for (auto &transfer : transfers)
-    selected.push_back(transfer.slots.back());
-  // All buffers use the same phase. Select descriptors, never duplicate GEMMs.
-  for (int64_t i = slots - 2; i >= 0; --i) {
-    Value index = b.create<arith::ConstantIndexOp>(loc, i);
-    Value isSlot = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, slot, index);
-    SmallVector<Type> types;
-    for (Value value : selected)
-      types.push_back(value.getType());
-    auto choose = b.create<scf::IfOp>(loc, types, isSlot, true);
-    {
-      OpBuilder::InsertionGuard guard(b);
-      b.setInsertionPointToStart(&choose.getThenRegion().front());
-      SmallVector<Value> values;
-      for (auto &transfer : transfers)
-        values.push_back(transfer.slots[i]);
-      b.create<scf::YieldOp>(loc, values);
-      b.setInsertionPointToStart(&choose.getElseRegion().front());
-      b.create<scf::YieldOp>(loc, selected);
-    }
-    selected.assign(choose.getResults().begin(), choose.getResults().end());
-  }
-  return selected;
-}
+
 
 SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slots) {
   SmallVector<Value> tasks;
@@ -365,14 +291,7 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
   return tasks;
 }
 
-void LoopBufferPlan::allocateVersions(OpBuilder &b) {
-  for (auto &transfer : transfers)
-    for (int64_t i = 0; i < slots; ++i) {
-      auto *alloc = b.clone(*transfer.alloc);
-      alloc->setAttr("pipeline_slot", b.getI64IntegerAttr(i));
-      transfer.slots.push_back(alloc->getResult(0));
-    }
-}
+
 
 void LoopBufferPlan::protectReaders(OpBuilder &b) {
   // Both schedules retain collective reader release. Versioning alone does
@@ -380,41 +299,12 @@ void LoopBufferPlan::protectReaders(OpBuilder &b) {
   b.create<frisk::SyncThreadsInBlockOp>(loop.getLoc());
 }
 
-void LoopBufferPlan::buildVersionedLoop() {
-  OpBuilder b(loop);
-  auto loc = loop.getLoc();
-  allocateVersions(b);
-  Value lb = bound(b, true);
-  b.setInsertionPointToStart(loop.getBody());
-  Value delta = b.create<arith::SubIOp>(loc, loop.getInductionVar(), lb);
-  Value step = b.create<arith::ConstantIndexOp>(loc, loop.getStepAsInt());
-  Value ordinal = b.create<arith::DivUIOp>(loc, delta, step);
-  auto current = selectSlots(b, ordinal, 0);
-  for (auto [i, transfer] : llvm::enumerate(transfers)) {
-    transfer.buffer.replaceAllUsesWith(current[i]);
-    transfer.alloc.erase();
-  }
-  // Leave each original copy, copy-result alias and exact task wait in place.
-  // The release also closes the final reader lifetime on loop exit.
-  b.setInsertionPoint(loop.getBody()->getTerminator());
-  protectReaders(b);
-  loop->removeAttr(pipeline::loopPipelineHintAttr);
-  loop->removeAttr(pipeline::loopBufferSlotsAttr);
-  loop->setAttr(pipeline::bufferVersionedAttr, b.getUnitAttr());
-  loop->setAttr("pipeline.slots", b.getI64IntegerAttr(slots));
-  loop->setAttr("pipeline.prefetch_distance", b.getI64IntegerAttr(0));
-}
 
-void LoopBufferPlan::build() {
-  if (!distance) buildVersionedLoop();
-  else buildPrefetchLoop();
-}
 
 void LoopBufferPlan::buildPrefetchLoop() {
   OpBuilder b(loop);
   auto loc = loop.getLoc();
   Value lb = bound(b, true), ub = bound(b, false);
-  allocateVersions(b);
   // Guard every prologue tile, including tile zero: zero-trip loops issue no
   // DMA. Short and non-multiple trip counts need no special epilogue.
   Value nonempty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lb, ub);
@@ -432,8 +322,8 @@ void LoopBufferPlan::buildPrefetchLoop() {
       OpBuilder::InsertionGuard insertion(b);
       b.setInsertionPointToStart(&guard.getThenRegion().front());
       Value iv = offset(b, lb, i);
-      SmallVector<Value> slots;
-      for (auto &transfer : transfers) slots.push_back(transfer.slots[i]);
+      Value version = b.create<arith::ConstantIndexOp>(loc, i);
+      auto slots = selectVersion(b, version);
       b.create<scf::YieldOp>(loc, issue(b, iv, slots));
       b.setInsertionPointToStart(&guard.getElseRegion().front());
       b.create<scf::YieldOp>(loc, emptyTasks);
@@ -449,7 +339,8 @@ void LoopBufferPlan::buildPrefetchLoop() {
       loop.getStepAsInt(), inits);
   for (NamedAttribute attr : loop->getDiscardableAttrs())
     if (attr.getName() != pipeline::loopPipelineHintAttr &&
-        attr.getName() != pipeline::loopBufferSlotsAttr)
+        attr.getName() != pipeline::loopBufferSlotsAttr &&
+        attr.getName() != pipeline::bufferVersionedAttr)
       steady->setAttr(attr.getName(), attr.getValue());
   steady->setAttr("pipeline.scheduled", b.getUnitAttr());
   steady->setAttr("pipeline.num_stages", b.getI64IntegerAttr(distance + 1));
@@ -463,7 +354,7 @@ void LoopBufferPlan::buildPrefetchLoop() {
   Value delta = b.create<arith::SubIOp>(loc, iv, lb);
   Value step = b.create<arith::ConstantIndexOp>(loc, loop.getStepAsInt());
   Value ordinal = b.create<arith::DivUIOp>(loc, delta, step);
-  auto current = selectSlots(b, ordinal, 0);
+  auto current = selectVersion(b, ordinal);
   // Wait BEFORE issuing the future tile: backends may implement readiness as
   // wait-all. Moving these waits after the issue would serialize the prefetch.
   auto taskQueue = steady.getRegionIterArgs().drop_front(originalCarriers);
@@ -480,7 +371,12 @@ void LoopBufferPlan::buildPrefetchLoop() {
     OpBuilder::InsertionGuard insertion(b);
     b.setInsertionPointToStart(&guard.getThenRegion().front());
     Value futureIv = offset(b, iv, distance);
-    auto future = selectSlots(b, ordinal, distance);
+    Value lead = b.create<arith::ConstantIndexOp>(loc, distance);
+    // Reduce before adding to avoid overflow at extreme signed loop bounds.
+    Value capacity = b.create<arith::ConstantIndexOp>(loc, slots);
+    Value phase = b.create<arith::RemUIOp>(loc, ordinal, capacity);
+    Value futureVersion = b.create<arith::AddIOp>(loc, phase, lead);
+    auto future = selectVersion(b, futureVersion);
     b.create<scf::YieldOp>(loc, issue(b, futureIv, future));
     b.setInsertionPointToStart(&guard.getElseRegion().front());
     b.create<scf::YieldOp>(loc, emptyTasks);
@@ -492,7 +388,8 @@ void LoopBufferPlan::buildPrefetchLoop() {
     for (Value handle : transfer.handles)
       mapping.map(handle, current[i]);
   for (Operation &op : loop.getBody()->without_terminator())
-    if (!producers.contains(&op) && !allocations.contains(&op) && !waits.contains(&op))
+    if (!producers.contains(&op) && !allocations.contains(&op) && !waits.contains(&op) &&
+        !op.hasAttr(storageIndexAttr) && !op.hasAttr(storageReleaseAttr))
       b.clone(op, mapping);
   SmallVector<Value> results;
   for (Value value : loop.getBody()->getTerminator()->getOperands())
@@ -517,16 +414,17 @@ void LoopBufferPlan::buildPrefetchLoop() {
   loop.erase();
 }
 
-} // namespace
-
-LogicalResult mlir::pipeline::applyLoopBufferPlans(
-    func::FuncOp function, const LoopBufferOptions &options) {
-  if (options.slots < 0 || options.prefetchDistance < -1)
+static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlots,
+                                    int64_t requestedDistance, bool schedule) {
+  using namespace mlir::pipeline;
+  if (requestedSlots < 0 || requestedDistance < -1)
     return function.emitError("buffer-slots must be nonnegative and prefetch-distance must be at least -1");
   struct Candidate { Operation *op; int64_t slots, distance; };
   SmallVector<Candidate> candidates;
   bool invalid = false;
   function.walk<WalkOrder::PostOrder>([&](Operation *op) {
+    if (op->hasAttr("pipeline.scheduled") ||
+        (!schedule && op->hasAttr(bufferVersionedAttr))) return;
     auto hint = op->getAttr(loopPipelineHintAttr);
     auto storage = op->getAttr(loopBufferSlotsAttr);
     if (!hint && !storage) return;
@@ -555,9 +453,20 @@ LogicalResult mlir::pipeline::applyLoopBufferPlans(
     slots = stages;
     if (storage && !positive(storage, loopBufferSlotsAttr, slots, false)) return;
     if (stages == 1 && !storage) return; // Legacy hint=1 remains disabled.
-    if (options.slots) slots = options.slots;
-    int64_t distance = options.prefetchDistance < 0
-                           ? stages - 1 : options.prefetchDistance;
+    if (requestedSlots) slots = requestedSlots;
+    int64_t distance = schedule ? (requestedDistance < 0 ? stages - 1 : requestedDistance) : 0;
+    if (schedule) {
+      if (!distance) return;
+      if (!op->hasAttr(bufferVersionedAttr)) {
+        op->emitRemark("automatic pipeline skipped: run frisk-multiversion-buffer before scheduling");
+        return;
+      }
+      auto capacity = op->getAttrOfType<IntegerAttr>("pipeline.slots");
+      if (!capacity || capacity.getInt() < 1) {
+        op->emitError("missing or invalid storage capacity"); invalid = true; return;
+      }
+      slots = capacity.getInt();
+    }
     candidates.push_back({op, slots, distance});
   });
   if (invalid) return failure();
@@ -572,21 +481,15 @@ LogicalResult mlir::pipeline::applyLoopBufferPlans(
       loop.emitRemark() << "automatic pipeline skipped: " << plan.reason;
       continue;
     }
-    plan.build();
+    if (schedule) plan.buildPrefetchLoop();
+    else plan.buildVersionedLoop();
   }
   return success();
 }
 
-namespace {
-struct MultiVersionBufferPass
-    : pipeline::impl::MultiVersionBufferBase<MultiVersionBufferPass> {
-  void runOnOperation() override {
-    if (failed(pipeline::applyLoopBufferPlans(getOperation(), {slots, 0})))
-      signalPassFailure();
-  }
-};
-} // namespace
-
-std::unique_ptr<Pass> mlir::pipeline::createMultiVersionBufferPass() {
-  return std::make_unique<MultiVersionBufferPass>();
+LogicalResult mlir::pipeline::applyLoopBufferStorage(func::FuncOp function, int64_t slots) {
+  return applyLoopPlans(function, slots, 0, false);
+}
+LogicalResult mlir::pipeline::applyLoopPrefetchSchedule(func::FuncOp function, int64_t distance) {
+  return applyLoopPlans(function, 0, distance, true);
 }

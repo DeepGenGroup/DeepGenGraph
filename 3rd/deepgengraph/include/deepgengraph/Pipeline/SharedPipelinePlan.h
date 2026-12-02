@@ -5,11 +5,16 @@
 
 namespace mlir::pipeline {
 // AutoPipeline's provisional straight-line schedule, carried by each DMA:
-// [stage, stage count, logical slot, issue-after stage (-1 = ordinary safe
+// [stage, stage count, issue-after stage (-1 = ordinary safe
 // hoisting, with no preceding stream readiness constraining the first issue)].
 // Stage IDs are local to a block. Completion is identified by the DMA's task
 // SSA, not by proximity to an unrelated wait. Keep the serial IR until physical
 // validation succeeds, so rejecting a candidate needs no speculative rollback.
+// Storage-only contracts, independent of issue order. Shared streams carry
+// [member, member count, slot count, slot]. Cross-iteration storage carries
+// [slot count, slot]; its current one-slot policy requires last-reader release.
+inline constexpr StringLiteral sharedBufferPlanAttr = "frisk.shared_buffer_plan";
+inline constexpr StringLiteral crossIterationBufferAttr = "frisk.cross_iteration_buffer";
 inline constexpr StringLiteral sharedPipelinePlanAttr = "frisk.shared_pipeline_plan";
 // Provisional cross-iteration contract, scoped to one outer loop. The loop,
 // opening DMA and overlap-anchor DMA each carry one unit attribute. Readiness

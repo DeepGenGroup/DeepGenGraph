@@ -250,10 +250,13 @@ static bool collectPipeline(func::FuncOp f, Block &block,
     auto logical = op.getAttrOfType<DenseI64ArrayAttr>(sharedPipelinePlanAttr);
     auto issue = dyn_cast<AsyncCopyGmToShmOp>(op);
     unsigned index = pipeline.stages.size();
-    if (!logical || logical.size() != 4 || logical[0] != index ||
-        logical[1] < 2 || logical[1] > 32 || logical[2] != int64_t(index % 2) ||
-        logical[3] != int64_t(index) - 1)
-      return fail("invalid AutoPipeline stage/slot/issue-after contract");
+    auto storage = op.getAttrOfType<DenseI64ArrayAttr>(pipeline::sharedBufferPlanAttr);
+    if (!logical || logical.size() != 3 || logical[0] != index ||
+        logical[1] < 2 || logical[1] > 32 || logical[2] != int64_t(index) - 1)
+      return fail("invalid AutoPipeline stage/issue-after contract");
+    if (!storage || storage.size() != 4 || storage[0] != index ||
+        storage[1] != logical[1] || storage[2] != 2 || storage[3] != int64_t(index % 2))
+      return fail("invalid MultiVersionBuffer stream storage contract");
     if (!issue || issue->hasAttr(marker) || !issue.getToken().hasOneUse() ||
         !buffers.count(issue.getDst()))
       return fail("already planned, incomplete task or unsupported logical allocation");
@@ -264,8 +267,8 @@ static bool collectPipeline(func::FuncOp f, Block &block,
     stage.issue = issue;
     stage.ready = ready;
     stage.bufferIndex = buffers.lookup(issue.getDst());
-    stage.slot = logical[2];
-    if (logical[3] >= 0) stage.issueAfter = pipeline.stages[logical[3]].ready;
+    stage.slot = storage[3];
+    if (logical[2] >= 0) stage.issueAfter = pipeline.stages[logical[2]].ready;
     // Reader footprints are available only after physical lowering. Recover
     // them from this declared buffer's uses, never from the nearest wait.
     for (Operation *access : live.buffers[stage.bufferIndex].accesses)
@@ -409,7 +412,12 @@ static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     auto ready = dyn_cast<WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
     if (!ready || ready->getBlock() != body || !copy->isBeforeInBlock(ready))
       return fail("AutoPipeline cross-iteration task lost local readiness");
-    if (first) { plan.issue = copy; plan.ready = ready; }
+    if (first) {
+      auto storage = op.getAttrOfType<DenseI64ArrayAttr>(pipeline::crossIterationBufferAttr);
+      if (!storage || storage.size() != 2 || storage[0] != 1 || storage[1] != 0)
+        return fail("invalid MultiVersionBuffer cross-iteration storage contract");
+      plan.issue = copy; plan.ready = ready;
+    }
     if (last) { anchor = copy; plan.issueAfter = ready; }
   }
   if (!plan.ready || !plan.issueAfter || plan.ready == plan.issueAfter ||

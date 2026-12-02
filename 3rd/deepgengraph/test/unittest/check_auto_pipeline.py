@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent / "build/test/ThreadTilingTest"
+TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent.parent / "build/test/ThreadTilingTest"
 LLVM = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/data2/xsl/install/bin")
 PASS = "--frisk-auto-pipeline"
 
@@ -177,21 +177,21 @@ def main():
         work = Path(directory)
         for hint, stages in [("unit", 2), ("2 : i64", 2), ("3 : i64", 3), ("4 : i64", 4)]:
             source = fixture(hint) + fixture(None, "reference") + main_ir()
-            out, err = run([TOOL, PASS, "--verify-each"], source)
+            out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source)
             assert "skipped" not in err, err
             assert out.count("pipeline.scheduled") == 1
             assert f"pipeline.num_stages = {stages} : i64" in out
             # N slots per input plus two untouched reference allocations.
             assert out.count("frisk.alloc_buffer") == 2 * stages + 2
-            assert run([TOOL, PASS], out)[0] == out, "not idempotent"
+            assert run([TOOL, "--frisk-multiversion-buffer", PASS], out)[0] == out, "not idempotent"
             execute_cpu(out, work, f"stages{stages}-{hint == 'unit'}")
             print(f"PASS stages={stages}: guards, negative/nonzero/extreme bounds, step=3, short loops, ring wraps, two recurrences")
 
         # Both synchronous copy handles and explicit async transfers are accepted.
-        out, err = run([TOOL, PASS, "--verify-each"], fixture(asynchronous=False))
+        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], fixture(asynchronous=False))
         assert "pipeline.scheduled" in out and "skipped" not in err
         assert "frisk.copy " not in out
-        multi, _ = run([TOOL, PASS], fixture() + fixture("3 : i64", "other"))
+        multi, _ = run([TOOL, "--frisk-multiversion-buffer", PASS], fixture() + fixture("3 : i64", "other"))
         assert multi.count("pipeline.scheduled") == 2
         no_carriers = fixture().replace(" -> (f32, f32)", "", 1)
         no_carriers = no_carriers.replace("%r:2 = affine.for", "affine.for")
@@ -201,7 +201,7 @@ def main():
         no_carriers = no_carriers.replace("affine.yield %next, %sum_next : f32, f32",
                                           "affine.yield")
         no_carriers = no_carriers.replace("return %r#0, %r#1 : f32, f32", "return")
-        out, _ = run([TOOL, PASS, "--verify-each"], no_carriers)
+        out, _ = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], no_carriers)
         assert "pipeline.scheduled" in out
         print("PASS synchronous result aliases, multiple hinted loops, no iter_args, idempotence")
 
@@ -217,24 +217,24 @@ def main():
     } : (index, index) -> memref<1x1xf32>
 """
         masked = fixture().replace("    %p = arith.mulf", mask + "    %p = arith.mulf")
-        out, err = run([TOOL, PASS, "--verify-each"], masked)
+        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], masked)
         assert "pipeline.scheduled" in out and "skipped" not in err, err
         assert out.count("frisk.mask starts") == 1, "mask must stay in the consumer loop"
         effectful_mask = masked.replace(
             "        scf.yield %zero : f32",
             "        memref.store %zero, %srca[%c0] : memref<64xf32, 1>\n"
             "        scf.yield %zero : f32")
-        out, err = run([TOOL, PASS, "--verify-each"], effectful_mask)
+        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], effectful_mask)
         assert "automatic pipeline skipped" in err, err
         assert out == run([TOOL], effectful_mask)[0]
         print("PASS pure causal mask accepted, nested effectful mask rejected unchanged")
 
         plain = fixture(None)
-        assert run([TOOL], plain)[0] == run([TOOL, PASS], plain)[0]
+        assert run([TOOL], plain)[0] == run([TOOL, "--frisk-multiversion-buffer", PASS], plain)[0]
         disabled = fixture("1 : i64")
-        assert run([TOOL], disabled)[0] == run([TOOL, PASS], disabled)[0]
+        assert run([TOOL], disabled)[0] == run([TOOL, "--frisk-multiversion-buffer", PASS], disabled)[0]
         for hint in ["0 : i64", "-2 : i64", '"two"', "2.0 : f32"]:
-            _, err = run([TOOL, PASS], fixture(hint), ok=False)
+            _, err = run([TOOL, "--frisk-multiversion-buffer", PASS], fixture(hint), ok=False)
             assert "frisk.pipeline_hint" in err
 
         bad = {
@@ -263,9 +263,10 @@ def main():
                 "{frisk.pipeline_hint = 2 : i64, pipeline.stage = array<i64: 0>}"),
         }
         for name, source in bad.items():
-            out, err = run([TOOL, PASS, "--verify-each"], source)
+            out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source)
             assert "automatic pipeline skipped" in err, (name, err)
-            assert out == run([TOOL], source)[0], name
+            expected = run([TOOL, "--frisk-multiversion-buffer"], source)[0]
+            assert out == expected, name
             print("PASS unchanged rejection:", name)
         print("PASS unmarked/disabled no-op and invalid attribute diagnostics")
 

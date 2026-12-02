@@ -31,6 +31,7 @@ def fixture(stages=4):
 
 def run(source, enabled=True):
     result = subprocess.run([str(TOOL), '-', '--allow-unregistered-dialect',
+                             '--frisk-multiversion-buffer=double-buffer=true',
                              '--frisk-auto-pipeline=double-buffer=' + str(enabled).lower(),
                              '--verify-each'], input=source, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
@@ -48,7 +49,7 @@ def main():
         serial = re.sub(', ' + PLAN + r' = array<i64: [^>]+>', '', out)
         assert serial == run(source, False), 'provisional plan changed serial fallback'
         for i, contract in enumerate(contracts):
-            assert list(map(int, contract.split(', '))) == [i, accepted, i % 2, i - 1]
+            assert list(map(int, contract.split(', '))) == [i, accepted, i - 1]
         count += 1
 
     for stages in (2, 3, 4):

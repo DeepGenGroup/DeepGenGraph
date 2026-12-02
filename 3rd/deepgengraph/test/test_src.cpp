@@ -1197,11 +1197,29 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   // A hint is the opt-in switch, independently of the older manual schedule.
   if (!cpsat.enabled()) {
     PassManager pipelinePM(ctx.get());
+    if (vDoubleBuffer || crossBNK0) {
+      pipelinePM.addNestedPass<func::FuncOp>(mlir::pipeline::createPreparePipelinePass());
+      if (failed(pipelinePM.run(*src))) return 1;
+      pipelinePM.clear();
+      llvm::outs() << "\n---------- after frisk-prepare-pipeline ---------\n";
+      llvm::outs().flush(); src->dump();
+    }
+    auto storage = mlir::pipeline::createMultiVersionBufferPass();
+    if (failed(storage->initializeOptions(
+            std::string("slots=") + std::to_string(autoPipelineSlots) +
+                " double-buffer=" + (vDoubleBuffer ? "true" : "false") +
+                " cross-iteration=" + (crossBNK0 ? "true" : "false"),
+            [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
+      return 1;
+    pipelinePM.addNestedPass<func::FuncOp>(std::move(storage));
+    if (failed(pipelinePM.run(*src))) return 1;
+    pipelinePM.clear();
+    llvm::outs() << "\n---------- after frisk-multiversion-buffer ---------\n";
+    llvm::outs().flush(); src->dump();
     auto autoPipeline = mlir::pipeline::createAutoPipelinePass();
     if (failed(autoPipeline->initializeOptions(
             std::string("double-buffer=") + (vDoubleBuffer ? "true" : "false") +
                 " cross-iteration=" + (crossBNK0 ? "true" : "false") +
-                " buffer-slots=" + std::to_string(autoPipelineSlots) +
                 " prefetch-distance=" + std::to_string(autoPipelineDistance),
             [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
       return 1;

@@ -29,227 +29,74 @@ using namespace mlir;
 
 namespace {
 constexpr StringLiteral hintName = "frisk.pipeline_hint";
-// Logical scheduling belongs here, before matrix/fragment lowering. Keep each
-// slice's independent allocation and serial stream order as a fallback until
-// SharedMemoryPlan has proved the physical packet, reader and storage contract.
-// The first issue has no stream anchor and retains ordinary safe DMA hoisting
-// across preceding compute; later issues are anchored to earlier readiness.
-static Value sharedSource(Value value) {
-  for (unsigned depth = 0; depth < 32; ++depth) {
-    Operation *def = value.getDefiningOp();
-    if (auto view = dyn_cast_or_null<frisk::BufferViewOp>(def)) value = view.getSource();
-    else if (auto view = dyn_cast_or_null<ViewLikeOpInterface>(def)) value = view.getViewSource();
-    else if (auto cast = dyn_cast_or_null<memref::CastOp>(def)) value = cast.getSource();
-    else return value;
-  }
-  return {};
-}
-
-static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream) {
+// Consume storage declarations without allocating or assigning slots.
+static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
   using namespace frisk;
-  using pipeline::sharedPipelinePlanAttr;
-  if (!isInBlockUniformControlFlow(block.getTerminator())) return;
-  for (Operation *p = block.getParentOp(); p; p = p->getParentOp())
-    if (hasAnyScheduleAttr(p)) return;
-  struct Stage {
-    AsyncCopyGmToShmOp issue;
-    WaitBufferReadyOp ready;
-    SmallVector<Operation *> readers;
-  };
-  SmallVector<Stage> stages;
-  Value resource;
-  MemRefType shape;
-  auto origin = [](Value value) {
-    for (unsigned depth = 0; depth < 32; ++depth) {
-      Operation *def = value.getDefiningOp();
-      if (auto view = dyn_cast_or_null<BufferViewOp>(def)) value = view.getSource();
-      else if (auto view = dyn_cast_or_null<ViewLikeOpInterface>(def)) value = view.getViewSource();
-      else if (auto cast = dyn_cast_or_null<memref::CastOp>(def)) value = cast.getSource();
-      else return value;
-    }
-    return Value{};
-  };
+  using namespace pipeline;
+  for (Operation *owner = block.getParentOp(); owner; owner = owner->getParentOp())
+    if (hasAnyScheduleAttr(owner)) return;
+  SmallVector<AsyncCopyGmToShmOp> copies;
   for (Operation &op : block) {
+    if (op.hasAttr(sharedPipelinePlanAttr)) return;
+    auto storage = op.getAttrOfType<DenseI64ArrayAttr>(sharedBufferPlanAttr);
+    if (!storage) continue;
     auto copy = dyn_cast<AsyncCopyGmToShmOp>(op);
-    if (!copy) continue;
-    if (sharedSource(copy.getSrc()) != stream) continue;
-    // A committed or existing provisional schedule must never be rediscovered.
-    if (copy->hasAttr(sharedPipelinePlanAttr) || hasAnyScheduleAttr(copy)) return;
-    auto alloc = copy.getDst().getDefiningOp<AllocBufferOp>();
-    auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
-    auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
-    if (!alloc || alloc->getBlock() != &block || !src || !dst ||
-        src.getMemorySpaceAsInt() != 1 || dst.getMemorySpaceAsInt() != 3 ||
-        !dst.hasStaticShape() || src.getShape() != dst.getShape() ||
-        src.getElementType() != dst.getElementType()) continue;
-    if (!copy.getToken().hasOneUse()) return;
+    if (!copy || storage.size() != 4 || storage[0] != int64_t(copies.size()) ||
+        !copy.getToken().hasOneUse() || hasAnyScheduleAttr(copy)) return;
     auto ready = dyn_cast<WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
     if (!ready || ready->getBlock() != &block || !copy->isBeforeInBlock(ready)) return;
-    bool matrixB = llvm::any_of(copy.getDst().getUses(), [](OpOperand &use) {
-      return isa<GemmOp>(use.getOwner()) && use.getOperandNumber() == 1;
-    });
-    if (!matrixB) continue;
-    Stage stage{copy, ready, {}};
-    for (OpOperand &use : copy.getDst().getUses()) {
-      Operation *user = use.getOwner();
-      if (user == copy) continue;
-      // Only direct matrix B readers establish this stream. Aliases, mutation,
-      // extra readers and nested consumers need a richer logical contract.
-      auto gemm = dyn_cast<GemmOp>(user);
-      if (!gemm || use.getOperandNumber() != 1 || user->getBlock() != &block ||
-          !ready->isBeforeInBlock(user) || hasAnyScheduleAttr(user)) return;
-      stage.readers.push_back(user);
-    }
-    if (stage.readers.empty()) continue;
-    Value root = origin(copy.getSrc());
-    if (!root) return;
-    if (stages.empty()) { resource = root; shape = dst; }
-    if (root != resource || dst != shape) return;
-    if (!stages.empty())
-      for (Operation *reader : stages.back().readers)
-        if (!reader->isBeforeInBlock(copy)) return;
-    stages.push_back(std::move(stage));
+    copies.push_back(copy);
   }
-  if (stages.size() < 2 || stages.size() > 32) return;
+  if (copies.size() < 2) return;
+  for (auto copy : copies)
+    if (copy->getAttrOfType<DenseI64ArrayAttr>(sharedBufferPlanAttr)[1] != int64_t(copies.size())) return;
+  if (!isInBlockUniformControlFlow(block.getTerminator())) return;
   DenseSet<Operation *> allowed;
-  for (auto &stage : stages) {
-    allowed.insert(stage.issue);
-    allowed.insert(stage.ready);
-    allowed.insert(stage.issue.getDst().getDefiningOp());
-    for (Operation *reader : stage.readers) allowed.insert(reader);
+  SmallVector<WaitBufferReadyOp> readiness;
+  Operation *last = nullptr;
+  for (auto copy : copies) {
+    auto ready = cast<WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
+    auto alloc = copy.getDst().getDefiningOp<AllocBufferOp>();
+    if (!alloc || alloc->getBlock() != &block) return;
+    allowed.insert(alloc); allowed.insert(copy); allowed.insert(ready);
+    bool hasReader = false;
+    for (OpOperand &use : copy.getDst().getUses()) {
+      Operation *reader = use.getOwner();
+      if (reader == copy) continue;
+      if (!isa<GemmOp>(reader) || use.getOperandNumber() != 1 ||
+          reader->getBlock() != &block || !ready->isBeforeInBlock(reader) ||
+          hasAnyScheduleAttr(reader)) return;
+      allowed.insert(reader); hasReader = true;
+      if (!last || last->isBeforeInBlock(reader)) last = reader;
+    }
+    if (!hasReader) return;
+    readiness.push_back(ready);
   }
-  Operation *last = stages.back().ready;
-  for (Operation *reader : stages.back().readers)
-    if (last->isBeforeInBlock(reader)) last = reader;
-  for (Operation *op = stages.front().ready; ; op = op->getNextNode()) {
+  for (Operation *op = readiness.front(); op; op = op->getNextNode()) {
     if (hasAnyScheduleAttr(op) || op->getNumRegions() ||
         (!allowed.contains(op) && !isPure(op))) return;
     if (op == last) break;
   }
   DominanceInfo dominance(kernel);
-  for (unsigned i = 1; i < stages.size(); ++i) {
+  for (unsigned i = 1; i < copies.size(); ++i) {
+    for (Operation *reader : copies[i - 1].getDst().getUsers())
+      if (reader != copies[i - 1] && !reader->isBeforeInBlock(copies[i])) return;
     DenseSet<Operation *> visited;
     std::function<bool(Value)> available = [&](Value value) {
-      if (dominance.dominates(value, stages[i - 1].ready)) return true;
+      if (dominance.dominates(value, readiness[i - 1])) return true;
       Operation *def = value.getDefiningOp();
       if (!def || def->getBlock() != &block || def->getNumRegions() || !isPure(def)) return false;
       if (!visited.insert(def).second) return true;
       return llvm::all_of(def->getOperands(), available);
     };
-    if (!available(stages[i].issue.getSrc())) return;
+    if (!available(copies[i].getSrc())) return;
   }
   OpBuilder b(kernel.getContext());
-  for (auto [i, stage] : llvm::enumerate(stages))
-    stage.issue->setAttr(sharedPipelinePlanAttr, b.getDenseI64ArrayAttr(
-        {int64_t(i), int64_t(stages.size()), int64_t(i % 2), int64_t(i) - 1}));
-  llvm::errs() << "AutoPipeline shared-copy plan: stages=" << stages.size()
-               << ", slots=2, issue=after-previous-ready, function="
-               << kernel.getSymName() << '\n';
-}
-
-static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
-  // Expanded QK and PV now share a block. Analyze source streams separately;
-  // effects between stages still prevent an unsafe partial/interleaved stream.
-  // The current physical two-slot contract owns one stream per block. Prefer
-  // the tail stream and leave other streams to ordinary dependency scheduling.
-  SmallVector<Value> sources;
-  for (Operation &op : block) {
-    if (op.hasAttr(pipeline::sharedPipelinePlanAttr)) return;
-    if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
-      Value source = sharedSource(copy.getSrc());
-      if (source && !llvm::is_contained(sources, source)) sources.push_back(source);
-    }
-  }
-  for (Value source : llvm::reverse(sources)) {
-    planSharedCopyStream(kernel, block, source);
-    if (llvm::any_of(block, [](Operation &op) {
-          return op.hasAttr(pipeline::sharedPipelinePlanAttr);
-        })) break;
-  }
-}
-
-static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
-  SmallVector<affine::AffineForOp> loops;
-  kernel.walk<WalkOrder::PostOrder>([&](affine::AffineForOp loop) {
-    auto full = loop->getAttrOfType<BoolAttr>("frisk.loopUnrollFull");
-    if (!full || !full.getValue()) return;
-    bool inner = false;
-    for (Operation *p = loop; p && p != kernel; p = p->getParentOp()) {
-      if (p->hasAttr(hintName) || p->hasAttr(pipeline::loopBufferSlotsAttr) ||
-          frisk::hasAnyScheduleAttr(p) ||
-          p->hasAttr(pipeline::crossIterationPlanAttr)) return;
-      if (p != loop && isa<affine::AffineForOp, scf::ForOp>(p)) inner = true;
-    }
-    if (inner) loops.push_back(loop);
-  });
-  uint64_t remaining = 65536;
-  bool expanded = false;
-  for (auto loop : loops) {
-    auto count = affine::getConstantTripCount(loop);
-    if (!count || !*count || *count > 64) continue;
-    uint64_t size = 0;
-    loop.getBody()->walk([&](Operation *) { ++size; });
-    uint64_t cost = size * (*count - 1);
-    if (cost > remaining) continue;
-    // Frisk Base's legacy vector copy mutates subsequent uses of an iter_arg.
-    // MLIR's generic unroller only understands SSA yields. Restore that SSA
-    // recurrence first, or all clones would write/read the initial carrier.
-    SmallVector<frisk::CopyOp> updates;
-    DenseSet<Value> destinations;
-    bool valid = true;
-    loop.walk([&](frisk::CopyOp copy) {
-      auto dst = dyn_cast<VectorType>(copy.getDst().getType());
-      if (!dst || copy.hasValueResult()) return;
-      auto arg = dyn_cast<BlockArgument>(copy.getDst());
-      auto src = dyn_cast<ShapedType>(copy.getSrc().getType());
-      auto map = copy.getOffsetMap();
-      auto rank = map.getNumResults() == 1
-                      ? dyn_cast<AffineConstantExpr>(map.getResult(0)) : AffineConstantExpr{};
-      if (copy->getBlock() != loop.getBody() || !arg || arg.getOwner() != loop.getBody() ||
-          arg.getArgNumber() == 0 || !src || src.getShape() != dst.getShape() ||
-          src.getElementType() != dst.getElementType() || map.getNumInputs() != 0 ||
-          !rank || rank.getValue() != dst.getRank() || !destinations.insert(arg).second) {
-        valid = false;
-        return;
-      }
-      for (Operation *user : arg.getUsers())
-        if (user->getBlock() != loop.getBody()) valid = false;
-      updates.push_back(copy);
-    });
-    if (!valid) continue;
-    for (auto copy : updates) {
-      OpBuilder b(copy);
-      Value next = b.create<frisk::CastOp>(copy.getLoc(), copy.getDst().getType(), copy.getSrc());
-      for (OpOperand &use : llvm::make_early_inc_range(copy.getDst().getUses()))
-        if (use.getOwner() != copy && copy->isBeforeInBlock(use.getOwner())) use.set(next);
-      copy.erase();
-    }
-    if (failed(affine::loopUnrollFull(loop))) return failure();
-    remaining -= cost;
-    expanded = true;
-  }
-  if (!expanded) return success();
-  // Unrolling makes the temporary vector carriers redundant. Keep the direct
-  // computed-tile edges visible to layout inference: otherwise an artificial
-  // memref/vector boundary can materialize the QK accumulator in shared memory.
-  SmallVector<frisk::CastOp> casts;
-  kernel.walk([&](frisk::CastOp cast) { casts.push_back(cast); });
-  for (auto outer : casts) {
-    auto inner = outer->getOperand(0).getDefiningOp<frisk::CastOp>();
-    if (!inner || !isa<VectorType>(inner->getResult(0).getType())) continue;
-    Value original = inner->getOperand(0);
-    if (original.getType() != outer->getResult(0).getType() ||
-        !isa_and_nonnull<frisk::GemmOp, frisk::ZeroOp>(original.getDefiningOp())) continue;
-    outer->getResult(0).replaceAllUsesWith(original);
-    outer.erase();
-    // Do not erase inner until after the traversal: it may be in casts too.
-  }
-  SmallVector<frisk::CastOp> dead;
-  kernel.walk([&](frisk::CastOp cast) {
-    if (cast->use_empty()) dead.push_back(cast);
-  });
-  for (auto cast : llvm::reverse(dead)) cast.erase();
-  return success();
+  for (auto [i, copy] : llvm::enumerate(copies))
+    copy->setAttr(sharedPipelinePlanAttr,
+        b.getDenseI64ArrayAttr({int64_t(i), int64_t(copies.size()), int64_t(i) - 1}));
+  llvm::errs() << "AutoPipeline shared-copy plan: stages=" << copies.size()
+               << ", issue=after-previous-ready, function=" << kernel.getSymName() << '\n';
 }
 
 // Block lazy rebasing introduces register-tile conditionals before this plan.
@@ -362,7 +209,8 @@ static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
     }
     if (!isPure(&op)) return;
   }
-  if (!opening || opening == tail || !openingReady->isBeforeInBlock(tailReady)) return;
+  if (!opening || !opening->hasAttr(crossIterationBufferAttr) ||
+      opening == tail || !openingReady->isBeforeInBlock(tailReady)) return;
   // The opening buffer must be dead before the anchor; the tail must still
   // have matrix work afterwards. Physical readers/aliases are revalidated late.
   for (OpOperand &use : opening.getDst().getUses()) {
@@ -390,12 +238,7 @@ static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
 
 struct AutoPipelinePass : pipeline::impl::AutoPipelineBase<AutoPipelinePass> {
   void runOnOperation() override {
-    if ((doubleBuffer || crossIteration) && failed(exposeMarkedInnerLoops(getOperation()))) {
-      signalPassFailure();
-      return;
-    }
-    if (failed(pipeline::applyLoopBufferPlans(getOperation(),
-                                            {bufferSlots, prefetchDistance}))) {
+    if (failed(pipeline::applyLoopPrefetchSchedule(getOperation(), prefetchDistance))) {
       signalPassFailure();
       return;
     }
