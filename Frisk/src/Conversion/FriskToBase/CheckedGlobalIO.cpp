@@ -85,12 +85,35 @@ public:
       if (auto range = id->getAttrOfType<IntegerAttr>("range");
           range && range.getInt() > 0)
         result = IndexInterval{0, range.getInt() - 1};
-    } else if (auto loop = affine::getForInductionVarOwner(v);
-               loop && loop.hasConstantBounds()) {
-      int64_t low = loop.getConstantLowerBound(), end = loop.getConstantUpperBound();
+    } else if (auto loop = affine::getForInductionVarOwner(v)) {
+      // Affine lower/upper bounds select the max/min of their map results.
+      // Bound their operands too: causal attention uses a block-dependent end.
+      auto bound = [&](AffineMap map, ValueRange operands, bool lower) -> Interval {
+        Interval combined;
+        for (AffineExpr expr : map.getResults()) {
+          auto next = expression(expr, operands, map.getNumDims(), depth + 1);
+          if (!next) return std::nullopt;
+          if (!combined) combined = next;
+          else if (lower)
+            combined = IndexInterval{std::max(combined->low, next->low),
+                                     std::max(combined->high, next->high)};
+          else
+            combined = IndexInterval{std::min(combined->low, next->low),
+                                     std::min(combined->high, next->high)};
+        }
+        return combined;
+      };
+      auto low = bound(loop.getLowerBoundMap(), loop.getLowerBoundOperands(), true);
+      auto end = bound(loop.getUpperBoundMap(), loop.getUpperBoundOperands(), false);
       int64_t span, step = loop.getStepAsInt();
-      if (end > low && step > 0 && !llvm::SubOverflow(end, low, span))
-        result = IndexInterval{low, end - 1 - (span - 1) % step};
+      if (low && end && end->high > low->low && step > 0 &&
+          !llvm::SubOverflow(end->high, low->low, span)) {
+        int64_t last = end->high - 1;
+        // Only a fixed lower bound gives every invocation the same IV residue.
+        // Rounding from low->low for a varying lower bound could hide a tail.
+        if (low->low == low->high) last -= (span - 1) % step;
+        result = IndexInterval{low->low, last};
+      }
     } else if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
       auto map = apply.getAffineMap();
       result = expression(map.getResult(0), apply.getMapOperands(),

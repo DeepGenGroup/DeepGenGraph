@@ -34,6 +34,15 @@ def loop_fixture(end=32, limit=32, capacity=32, step=8):
     }}'''
 
 
+def dynamic_loop_fixture(end='(s0 * 8 + 8)', lower='0', **kwargs):
+    source = loop_fixture(**kwargs)
+    source = source.replace('        affine.for %iv = 0 to 32',
+        '        %block = gpu.block_id x {range = 4 : index}\n'
+        f'        affine.for %iv = {lower} to '
+        f'affine_map<()[s0] -> {end}>()[%block]')
+    return source
+
+
 def main():
     # The nonzero fallback is irrelevant only if every lane is proven valid.
     full = fixture(limit=8).replace('memref<1x5xf16, 1>', 'memref<1x8xf16, 1>')
@@ -50,11 +59,42 @@ def main():
     check(loop_fixture(limit=31), 0)
     check(loop_fixture(capacity=31), 0)
     check(loop_fixture(step=7), 0)
+    # Causal loops have a bounded symbolic upper limit, even after workgroup
+    # reordering. The fixed lower bound preserves the step's IV residue.
+    dynamic_loop = dynamic_loop_fixture()
+    check(dynamic_loop, 1)
+    check(dynamic_loop_fixture(end='(s0 * 8 + 7)'), 1)
+    check(dynamic_loop_fixture(end='(s0 * 8 + 9)', limit=33, capacity=33), 0)
+    check(dynamic_loop_fixture(limit=31), 0)
+    check(dynamic_loop_fixture(capacity=31), 0)
+    check(dynamic_loop.replace('range = 4 : index', ''), 0)
+    check(dynamic_loop_fixture(end='(s0 * 8 + 9223372036854775807)'), 0)
+    # Multiple bound results mean min for upper and max for lower bounds.
+    check(dynamic_loop_fixture(end='(s0 * 8 + 9, 32)').replace(' to affine_map',
+                                                              ' to min affine_map'), 1)
+    check(dynamic_loop_fixture(lower='max affine_map<()[s0] -> (0, -s0)>()[%block]'), 1)
+    # Different lower bounds have different residues: block=3 executes IV=27,
+    # whose eight-element tile crosses 32. Do not round as if every IV starts at 0.
+    check(dynamic_loop_fixture(end='(32)', lower='%block'), 0)
+    check(dynamic_loop_fixture(lower='affine_map<()[s0] -> (-s0)>()[%block]'), 0)
+    specialized_loop = run(dynamic_loop, '--frisk-specialize-block-io')
+    assert ' mask %' not in specialized_loop and 'frisk.full_tile_io' not in specialized_loop
     # Large expression arithmetic must not wrap into a bogus proof.
     overflow = full.replace('%limit = arith.addi %base_limit, %block : index',
         '%huge = arith.constant 9223372036854775807 : index\n'
         '        %limit = arith.addi %huge, %block : index')
     check(overflow, 0)
+
+    causal = (ROOT / 'blockIR_causal.mlir').read_text()
+    check(causal, 3)
+    causal_tiled = run(causal,
+        '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
+        '--frisk-reorder-workgroups=group-size=4 reverse=true query-axis=x head-axis=y',
+        '--frisk-specialize-block-io',
+        '--frisk-promote-gm-to-shm-async=assume-alignment=16')
+    assert causal_tiled.count('frisk.async_copy_gm_to_shm') == 6, causal_tiled
+    assert ' mask %' not in causal_tiled and 'frisk.full_tile_io' not in causal_tiled
+    assert 'frisk.mask starts' in causal_tiled  # Preserve the causal score mask.
 
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()
     promoted = check(source, 3)
@@ -111,7 +151,7 @@ def main():
         expected[8] = 14
         np.testing.assert_array_equal(model.run(), expected)
     print('PASS masked DMA: complete tiles, dynamic/partial/physical bounds, '
-          'loop steps, overflow, transposed K, tiled/reordered attention, '
+          'symbolic loop bounds/steps, overflow, transposed K, tiled/reordered causal attention, '
           'early load/store elimination, tail branch idempotence and LLVM numerics')
     print('PASS zero score-add bypass: explicit approximate mode, strict FP protection, '
           'nonzero biases and partial key masks')
