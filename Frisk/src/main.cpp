@@ -512,6 +512,9 @@ void frisk::AppendNameToLoc(mlir::Operation* targetOp){
 }
 
 int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
+
+  StringRef inputIR = "frisk.graph_ir";
+  bool inputIRSpecified = false;
   pipeline::ScheduleJSONOptions cpsat;
   bool cpsatStopAfter = false;
   // Named tuning options do not shift the historical positional interface.
@@ -575,6 +578,21 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
       }
     }
     if (namedArgument) continue;
+    if (option.split('=').first == "--input_ir" ||
+        option.split('=').first == "--input-ir") {
+      if (inputIRSpecified) {
+        llvm::errs() << "duplicate option --input_ir\n";
+        return 1;
+      }
+      inputIR = option.split('=').second;
+      if (inputIR != "frisk.graph_ir" && inputIR != "frisk.block_ir") {
+        llvm::errs() << "use --input_ir=frisk.graph_ir|frisk.block_ir "
+                        "(default: frisk.graph_ir)\n";
+        return 1;
+      }
+      inputIRSpecified = true;
+      continue;
+    }
     if (option.consume_front("--llvm-cleanup=")) {
       if (option != "both" && option != "early" && option != "late" && option != "none") {
         llvm::errs() << "use --llvm-cleanup=both|early|late|none (default: both)\n";
@@ -980,14 +998,37 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     for (Type arg : function.getArgumentTypes().take_front(3)) {
       auto tensor = dyn_cast<ShapedType>(arg);
       if (!tensor || !tensor.hasStaticShape() || !tensor.getElementType().isF16()) return 1;
-      if (auto memref = dyn_cast<MemRefType>(arg); memref && !memref.getLayout().isIdentity()) {
-        llvm::errs() << "asm128 requires dense input allocation bounds\n";
-        return 1;
-      }
       uint64_t bytes = uint64_t(tensor.getNumElements()) * 2;
       if (!bytes || bytes > UINT32_MAX || (asmSourceBytes && asmSourceBytes != bytes)) {
         llvm::errs() << "asm128 requires equal-size FP16 inputs smaller than 4GiB\n";
         return 1;
+      }
+      if (auto memref = dyn_cast<MemRefType>(arg); memref && !memref.getLayout().isIdentity()) {
+        // Block IR retains explicit strides, including K's logical transpose.
+        // The buffer descriptor bounds cover the whole allocation only when
+        // these strides describe a dense permutation with zero base offset.
+        SmallVector<int64_t> strides;
+        int64_t offset;
+        bool dense = succeeded(memref.getStridesAndOffset(strides, offset)) &&
+                     offset == 0;
+        if (dense) {
+          SmallVector<std::pair<int64_t, int64_t>> dimensions;
+          for (auto [stride, size] : llvm::zip(strides, memref.getShape()))
+            if (size > 1) dimensions.emplace_back(stride, size);
+          llvm::sort(dimensions);
+          uint64_t expectedStride = 1;
+          for (auto [stride, size] : dimensions) {
+            if (stride <= 0 || uint64_t(stride) != expectedStride) {
+              dense = false;
+              break;
+            }
+            expectedStride *= size;
+          }
+        }
+        if (!dense) {
+          llvm::errs() << "asm128 requires dense input allocation bounds\n";
+          return 1;
+        }
       }
       asmSourceBytes = bytes;
     }
@@ -997,7 +1038,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   DenseI64ArrayAttr attentionTiles;
   Attribute qkPipelineHint;
   Attribute qkSimplifyLoop;
-  if (auto attention = src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2")) {
+  Operation *attention = inputIR == "frisk.graph_ir"
+      ? src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation()
+      : src->lookupSymbol<func::FuncOp>("Attn_p2").getOperation();
+  if (attention) {
     attentionTiles = attention->getAttrOfType<DenseI64ArrayAttr>("frisk.attention_tiles");
     qkPipelineHint = attention->getAttr("frisk.qk_pipeline_hint");
     qkSimplifyLoop = attention->getAttr("frisk.qk_simplify_loop");
@@ -1035,32 +1079,36 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     }
   };
 
-  #if 1
-  pm.addNestedPass<deepgengraph::KernelOp>(frisk::createDeepgenGraphSimplifyPass());
-  pm.addPass(frisk::createAddKernelargPermuteInfoPass());
-  if (failed(pm.run(src->getOperation()))) return 1;
-  pm.clear();
+  if (inputIR == "frisk.graph_ir") {
+    pm.addNestedPass<deepgengraph::KernelOp>(frisk::createDeepgenGraphSimplifyPass());
+    pm.addPass(frisk::createAddKernelargPermuteInfoPass());
+    if (failed(pm.run(src->getOperation()))) return 1;
+    pm.clear();
 
-  llvm::outs() << "\n---------- after simplifyPass ---------\n"; llvm::outs().flush();src->dump();
-  pm.addNestedPass<deepgengraph::KernelOp>(frisk::createConvertScfForOpPass());
-  if (failed(pm.run(src->getOperation())))
-    return 1;
-  pm.clear();
-  pm.addNestedPass<deepgengraph::KernelOp>(frisk::createMemspaceAnalyzePass());
-  if (failed(pm.run(src->getOperation()))) return 1;
-  llvm::outs() << "\n---------- after scfForConversion ---------\n"; llvm::outs().flush();src->dump();
+    llvm::outs() << "\n---------- after simplifyPass ---------\n"; llvm::outs().flush();src->dump();
+    pm.addNestedPass<deepgengraph::KernelOp>(frisk::createConvertScfForOpPass());
+    if (failed(pm.run(src->getOperation())))
+      return 1;
+    pm.clear();
+    pm.addNestedPass<deepgengraph::KernelOp>(frisk::createMemspaceAnalyzePass());
+    if (failed(pm.run(src->getOperation()))) return 1;
+    llvm::outs() << "\n---------- after scfForConversion ---------\n"; llvm::outs().flush();src->dump();
 
-  AddPass(frisk::createConvertKernelOpToFriskPass());
-  llvm::outs() << "\n---------- after createConvertKernelOpToFriskPass ---------\n"; llvm::outs().flush();src->dump();
-  
-  AddKernelPass(frisk::createConvertMemAndCalcOpPass());
-  AddPass(mlir::createReconcileUnrealizedCastsPass());
-  llvm::outs() << "\n---------- after createConvertMemAndCalcOpPass ---------\n"; llvm::outs().flush();src->dump();
-  
-  AddKernelPass(frisk::createFriskFuseBlockOpsPass());
-  llvm::outs() << "\n---------- after createFriskFuseBlockOpsPass ---------\n"; llvm::outs().flush();src->dump();
+    AddPass(frisk::createConvertKernelOpToFriskPass());
+    llvm::outs() << "\n---------- after createConvertKernelOpToFriskPass ---------\n"; llvm::outs().flush();src->dump();
 
-  AddPass(frisk::createConvertFriskToBasePass());
+    AddKernelPass(frisk::createConvertMemAndCalcOpPass());
+    AddPass(mlir::createReconcileUnrealizedCastsPass());
+    llvm::outs() << "\n---------- after createConvertMemAndCalcOpPass ---------\n"; llvm::outs().flush();src->dump();
+
+    AddKernelPass(frisk::createFriskFuseBlockOpsPass());
+    llvm::outs() << "\n---------- after createFriskFuseBlockOpsPass ---------\n"; llvm::outs().flush();src->dump();
+
+    AddPass(frisk::createConvertFriskToBasePass());
+  }
+
+  // Apply explicit overrides at the common block-IR entry point. Otherwise
+  // preserve the thread/layout attributes already present in block input.
   src->walk([&](func::FuncOp function) {
     if (!function->hasAttr("thread_num")) return;
     OpBuilder builder(function);
@@ -1080,8 +1128,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     if (qkSimplifyLoop)
       function->setAttr("frisk.qk_simplify_loop", qkSimplifyLoop);
   });
-  llvm::outs() << "\n---------- after createConvertFriskToBasePass ---------\n"; llvm::outs().flush();src->dump();
-#endif
+  if (inputIR == "frisk.graph_ir") {
+    llvm::outs() << "\n---------- after createConvertFriskToBasePass ---------\n"; llvm::outs().flush();src->dump();
+  }
+  // frisk.block_ir 的切入点
 
   // Fuse the full-width PV recurrence before output tiling interleaves each
   // GEMM with the next V slice's allocation/copy. The tiler then slices the
@@ -1168,10 +1218,12 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     AddFuncPass(std::move(reorder));
     llvm::outs() << "\n---------- after reorder-workgroups ---------\n"; llvm::outs().flush();src->dump();
   }
-  // Older tensor fixtures leave launch storage unspecified. Explicit layouts
-  // already encode the logical K transpose and need no ABI normalization.
+  // Block input types already define the launch ABI, including K's logical
+  // transpose; frontend layout/permutation metadata is not needed there.
+  // Only older graph fixtures leave launch storage unspecified.
   auto attentionWithLayout = src->lookupSymbol<func::FuncOp>("Attn_p2");
-  if (!attentionWithLayout || !attentionWithLayout->hasAttr("frisk.arg_layouts")) {
+  if (inputIR == "frisk.graph_ir" &&
+      (!attentionWithLayout || !attentionWithLayout->hasAttr("frisk.arg_layouts"))) {
     AddPass(frisk::createNormalizeAttentionKLayoutPass());
     llvm::outs() << "\n---------- after createNormalizeAttentionKLayoutPass ---------\n";
     llvm::outs().flush(); src->dump();
@@ -1585,279 +1637,11 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 }
 
 
-// 结论：不能直接逆map，得手动写affineMap的逆。
-int testAffineMapCaluclate(){
-  MLIRContext ctx;
-  ctx.loadDialect<affine::AffineDialect>();
-  OpBuilder builder(&ctx);
-
-  auto x = builder.getAffineDimExpr(0);
-  auto y = builder.getAffineDimExpr(1);
-  auto affineMap = AffineMap::get(2, 0, ArrayRef<AffineExpr>{x * 10 + y}, &ctx);
-
-  constexpr int64_t xValue = 3;
-  constexpr int64_t yValue = 7;
-  constexpr int64_t expected = xValue * 10 + yValue;
-
-  SmallVector<Attribute, 2> operands = {
-      builder.getIndexAttr(xValue),
-      builder.getIndexAttr(yValue),
-  };
-  SmallVector<Attribute, 1> results;
-  if (failed(affineMap.constantFold(operands, results)) || results.size() != 1) {
-    llvm::errs() << "failed to calculate affine map\n";
-    return 1;
-  }
-
-  auto result = cast<IntegerAttr>(results.front()).getInt();
-  llvm::outs() << "affine map: " << affineMap << "\n";
-  llvm::outs() << "x = " << xValue << ", y = " << yValue << ", z = " << result << "\n";
-
-  if (result != expected) {
-    llvm::errs() << "unexpected result, expected " << expected << "\n";
-    return 1;
-  }
-
-  if (!affineMap.isPermutation())
-    llvm::outs() << "forward map is not a permutation, skip inversePermutation\n";
-
-  auto z = builder.getAffineDimExpr(0);
-  auto inverseMap =
-      AffineMap::get(1, 0, ArrayRef<AffineExpr>{z.floorDiv(10), z % 10}, &ctx);
-  SmallVector<OpFoldResult, 1> zOperands = {builder.getIndexAttr(result)};
-  SmallVector<OpFoldResult> inverseResults =
-      affine::makeComposedFoldedMultiResultAffineApply(
-          builder, builder.getUnknownLoc(), inverseMap, zOperands);
-
-  auto inverseValues = getConstantIntValues(inverseResults);
-  if (!inverseValues || inverseValues->size() != 2) {
-    llvm::errs() << "failed to calculate inverse affine map\n";
-    return 1;
-  }
-
-  int64_t recoveredX = (*inverseValues)[0];
-  int64_t recoveredY = (*inverseValues)[1];
-  llvm::outs() << "inverse affine map: " << inverseMap << "\n";
-  llvm::outs() << "z = " << result << ", x = " << recoveredX
-               << ", y = " << recoveredY << "\n";
-
-  if (recoveredX != xValue || recoveredY != yValue) {
-    llvm::errs() << "unexpected inverse result\n";
-    return 1;
-  }
-  return 0;
-}
-
-void testGPULayout(){
-  MLIRContext ctx;
-  ctx.loadDialect<
-    func::FuncDialect,
-    arith::ArithDialect,
-    tensor::TensorDialect,
-    linalg::LinalgDialect,
-    memref::MemRefDialect,
-    scf::SCFDialect,
-    affine::AffineDialect,
-    math::MathDialect,
-    deepgengraph::DeepgengraphDialect,
-    deepgengraph::triton::DeepgengraphTritonDialect,
-    frisk::FriskDialect
-  >();
-
-  OpBuilder builder(&ctx);
-  auto loc = builder.getUnknownLoc();
-  auto mod = builder.create<ModuleOp>(loc);
-  builder.setInsertionPointToStart(mod.getBody());
-
-  auto funcType = builder.getFunctionType(TypeRange{}, TypeRange{});
-  auto func = builder.create<func::FuncOp>(loc, "gpu_layout_memref_test", funcType);
-  Block *entry = func.addEntryBlock();
-  builder.setInsertionPointToStart(entry);
-
-  constexpr int64_t kRows = 128;
-  constexpr int64_t kCols = 32;
-  constexpr int64_t kPaddedCols = 64;
-
-  auto shapeAttr = builder.getDenseI64ArrayAttr({kRows, kCols});
-  auto paddedShapeAttr = builder.getDenseI64ArrayAttr({kRows, kPaddedCols});
-  auto paddingOffsets = builder.getDenseI64ArrayAttr({0, 0});
-  auto row = builder.getAffineDimExpr(0);
-  auto col = builder.getAffineDimExpr(1);
-  auto baseMap = AffineMapAttr::get(
-      AffineMap::get(2, 0, ArrayRef<AffineExpr>{row * kPaddedCols + col}, &ctx));
-  auto swizzle = frisk::GPUSwizzleAttr::get(&ctx, 3, 4, 5);
-  auto gpuLayout = frisk::GPULayoutAttr::get(
-      &ctx, shapeAttr, paddedShapeAttr, paddingOffsets,
-      frisk::attr::GPUTargetSpace::SHM, baseMap, swizzle);
-
-  if (!isa<MemRefLayoutAttrInterface>(gpuLayout)) {
-    llvm::errs() << "GPULayoutAttr does not implement MemRefLayoutAttrInterface\n";
-    return;
-  }
-
-  auto gpuMemrefType = MemRefType::get(
-      {kRows, kCols}, builder.getF32Type(),
-      cast<MemRefLayoutAttrInterface>(gpuLayout),
-      builder.getI64IntegerAttr(
-          static_cast<int64_t>(frisk::attr::MemorySpace::Shared)));
-  auto alloc = builder.create<memref::AllocaOp>(loc, gpuMemrefType);
-  (void)alloc;
-  builder.create<func::ReturnOp>(loc);
-
-  llvm::outs() << "gpu memref type: " << gpuMemrefType << "\n";
-  llvm::outs() << "layout affine map: " << gpuMemrefType.getLayout().getAffineMap()
-               << "\n";
-  mod.dump();
-}
-
-
-void testCompareAffinemap() {
-  MLIRContext ctx;
-  OpBuilder builder(&ctx);
-  auto d0 = builder.getAffineDimExpr(0);
-  auto d1 = builder.getAffineDimExpr(1);
-  auto map1 =
-      AffineMap::get(2, 0, ArrayRef<AffineExpr>{(d0 + d1 * 2) * 3,  (d0 + d1 * 2) % 3}, &ctx);
-  auto map2 =
-      AffineMap::get(2, 0, ArrayRef<AffineExpr>{d0 * 3 + d1 * 6,  (d0 - d1) % 3}, &ctx);
-  
-  mlir::FlatLinearValueConstraints(2,0);
-
-  if(simplifyAffineMap(map1) == simplifyAffineMap(map2)){
-    llvm::outs() << "ok\n";
-  }
-  else{
-    llvm::outs() << "error\n";
-  }
-}
-
-// TODO : 实现linalg.copy 实现两个 memref<4x3xf32> 之间的copy
-void testLinalgCopy() {
-  MLIRContext ctx;
-  ctx.loadDialect<affine::AffineDialect, arith::ArithDialect,
-                  func::FuncDialect, gpu::GPUDialect, linalg::LinalgDialect,
-                  memref::MemRefDialect, scf::SCFDialect>();
-
-  OpBuilder builder(&ctx);
-  auto loc = builder.getUnknownLoc();
-  auto mod = builder.create<ModuleOp>(loc);
-  builder.setInsertionPointToStart(mod.getBody());
-
-  constexpr int64_t kRows = 64;
-  constexpr int64_t kCols = 32;
-  constexpr int64_t kThreads = 32;
-  constexpr int64_t kElements = kRows * kCols;
-  auto memrefType = MemRefType::get({64, 32}, builder.getF32Type());
-  auto funcType =
-      builder.getFunctionType(TypeRange{memrefType, memrefType}, TypeRange{});
-  auto func = builder.create<func::FuncOp>(loc, "linalg_copy_memref_test",
-                                           funcType);
-  Block *entry = func.addEntryBlock();
-  builder.setInsertionPointToStart(entry);
-
-  SmallVector<Value, 1> inputs{entry->getArgument(0)};
-  SmallVector<Value, 1> outputs{entry->getArgument(1)};
-  builder.create<linalg::CopyOp>(loc, inputs, outputs);
-  builder.create<func::ReturnOp>(loc);
-
-  if (failed(verify(mod))) {
-    llvm::errs() << "failed to verify linalg.copy test module before pass\n";
-    mod.print(llvm::errs());
-    llvm::errs() << "\n";
-    return;
-  }
-
-  llvm::outs() << "\n---------- before convert-linalg-to-parallel-loops "
-                  "---------\n";
-  mod.print(llvm::outs());
-  llvm::outs() << "\n";
-  llvm::outs().flush();
-
-  // MLIR 自带的 linalg pass 可以把 buffer 语义的 linalg op 降成
-  // scf.parallel。对 linalg.copy 来说，效果就是把三维 copy 切成
-  // parallel loop nest，loop body 里变成一次 load + store。
-  //
-  // 注意：scf.parallel 只是目标无关的并行循环，还没有绑定到具体
-  // gpu.thread_id / threadIdx.x。如果要降到真实线程，后面还需要接
-  // gpu-map-parallel-loops、gpu.launch lowering，或者接入 Frisk 自己的
-  // thread-level lowering 规则。
-  PassManager pm(&ctx);
-  pm.addPass(mlir::createConvertLinalgToParallelLoopsPass());
-  if (failed(pm.run(mod))) {
-    llvm::errs() << "failed to run convert-linalg-to-parallel-loops\n";
-    mod.print(llvm::errs());
-    llvm::errs() << "\n";
-    return;
-  }
-
-  if (failed(verify(mod))) {
-    llvm::errs() << "failed to verify linalg.copy test module after pass\n";
-    mod.print(llvm::errs());
-    llvm::errs() << "\n";
-    return;
-  }
-
-  llvm::outs() << "\n---------- after convert-linalg-to-parallel-loops "
-                  "----------\n";
-  mod.print(llvm::outs());
-  llvm::outs() << "\n";
-  llvm::outs().flush();
-
-  // 具体切到 32 个线程的一种直接方案：
-  //   linear = threadIdx.x; linear < 64 * 32; linear += 32
-  //   row = linear / 32
-  //   col = linear % 32
-  // 也就是第 tid 个线程负责线性下标 tid, tid + 32, tid + 64, ...
-  // 每个线程处理 (64 * 32) / 32 = 64 个元素。
-  //
-  // 这里没有再从 scf.parallel 自动 lower，而是手工构造目标形态，
-  // 方便观察后续 Frisk pass 可以生成什么 IR。
-  builder.setInsertionPointToEnd(mod.getBody());
-  auto threadFunc = builder.create<func::FuncOp>(
-      loc, "thread_mapped_copy_32_threads", funcType);
-  Block *threadEntry = threadFunc.addEntryBlock();
-  builder.setInsertionPointToStart(threadEntry);
-
-  auto cElements = builder.create<arith::ConstantIndexOp>(loc, kElements);
-  auto cThreads = builder.create<arith::ConstantIndexOp>(loc, kThreads);
-  auto tidx = builder.create<gpu::ThreadIdOp>(
-      loc, gpu::Dimension::x, builder.getIndexAttr(kThreads));
-  auto forOp = builder.create<scf::ForOp>(loc, tidx.getResult(), cElements,
-                                          cThreads);
-
-  builder.setInsertionPointToStart(forOp.getBody());
-  Value linear = forOp.getInductionVar();
-  auto d0 = builder.getAffineDimExpr(0);
-  auto rowMap = AffineMap::get(1, 0, d0.floorDiv(kCols), &ctx);
-  auto colMap = AffineMap::get(1, 0, d0 % kCols, &ctx);
-  Value row = builder.create<affine::AffineApplyOp>(loc, rowMap, linear);
-  Value col = builder.create<affine::AffineApplyOp>(loc, colMap, linear);
-  Value value = builder.create<memref::LoadOp>(
-      loc, threadEntry->getArgument(0), ValueRange{row, col});
-  builder.create<memref::StoreOp>(loc, value, threadEntry->getArgument(1),
-                                  ValueRange{row, col});
-
-  builder.setInsertionPointAfter(forOp);
-  builder.create<func::ReturnOp>(loc);
-
-  if (failed(verify(mod))) {
-    llvm::errs() << "failed to verify thread mapped copy example\n";
-    mod.print(llvm::errs());
-    llvm::errs() << "\n";
-    return;
-  }
-
-  llvm::outs() << "\n---------- explicit thread mapping, 32 threads "
-                  "----------\n";
-  threadFunc.print(llvm::outs());
-  llvm::outs() << "\n";
-  llvm::outs().flush();
-
-}
-
 int main(int argc, char** argv) {
   bool help = argc == 2 && StringRef(argv[1]) == "--help";
   if (argc < 2 || help) {
+    llvm::errs() << "Input IR: --input_ir=frisk.graph_ir|frisk.block_ir "
+                    "(default: frisk.graph_ir; alias: --input-ir)\n";
     llvm::errs() << "MMA scheduling: --qk-interleave=0|1|2|4 (default 0), "
                  << "--pv-guard-group=-1|0..32 (default -1), "
                  << "--qk-guard-group=-1|0..32 (default 2), "

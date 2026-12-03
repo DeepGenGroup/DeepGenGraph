@@ -1,29 +1,12 @@
 #ifndef FRISK_GRAPH_OPS
 #define FRISK_GRAPH_OPS
 
-include "Dialect/Frisk/IR/FriskDialect.td"
-include "Dialect/Frisk/IR/FriskEnums.td"
-include "Dialect/Frisk/IR/FriskAttributes.td"
-include "Dialect/Frisk/IR/FriskTypes.td"
-include "Dialect/Frisk/IR/FriskInterfaces.td"
-
-include "mlir/IR/OpBase.td"
-// include "mlir/IR/AttrTypeBase.td"
-// include "mlir/IR/EnumAttr.td"
-include "mlir/IR/BuiltinAttributeInterfaces.td"
-include "mlir/IR/SymbolInterfaces.td" // SymbolUserOpInterface
-include "mlir/Interfaces/CallInterfaces.td" // CallOpInterface
-include "mlir/IR/OpAsmInterface.td" // OpAsmOpInterface
-include "mlir/Interfaces/FunctionInterfaces.td" // FunctionOpInterface
-include "mlir/Interfaces/SideEffectInterfaces.td" // Pure
-include "mlir/Interfaces/ControlFlowInterfaces.td" // ReturnLike
-
-include "mlir/Interfaces/InferTypeOpInterface.td" // SameOperandsAndResultRank
-
+include "Dialect/FriskGraph/IR/FriskGraphDialect.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 // Op Base
 class FriskGraph_Op<string mnemonic, list<Trait> traits = []> :
-  Op<Frisk_Dialect, mnemonic, !listconcat(traits, [Frisk_ExecutionOpInterface])>;
+  Op<FriskGraph_Dialect, mnemonic, traits>;
 
 def FriskGraph_MatmulOp : FriskGraph_Op<"matmul", [Pure]> {
   let summary = "Matrix multiplication with result-typed accumulation";
@@ -112,6 +95,85 @@ def FriskGraph_OnlineSoftmaxOp
   let assemblyFormat =
       "operands attr-dict `:` "
       "functional-type(operands, results)";
+}
+
+def FriskGraph_LoadOp : FriskGraph_Op<"load", [
+    AllShapesMatch<["source", "result"]>,
+    AllElementTypesMatch<["source", "result"]>]> {
+  let summary = "Read a memref view into an immutable tensor value";
+  let description = [{
+    Reads every logical element of source, respecting its offset and strides.
+    Use memref.subview to select a tile (and drop unit dimensions) before load;
+    load itself does not slice, transpose, broadcast or convert element types.
+    Source and result must have identical ranked shapes and element types.
+    Dynamic dimensions in the result take their extents from source.
+
+    The result is a snapshot at this point in program order: subsequent stores
+    to source or an alias do not change it. Its physical storage is unspecified;
+    lowering may eliminate materialization only if snapshot semantics survive.
+    This is a memory read, not a pure operation or a bufferization.to_tensor
+    alias. All source elements must be in bounds and initialized. There is no
+    implicit masking, padding or out-of-bounds handling.
+  }];
+  let arguments = (ins Arg<AnyMemRef, "storage to read", [MemRead]>:$source);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+}
+
+def FriskGraph_StoreOp : FriskGraph_Op<"store", [
+    AllShapesMatch<["value", "destination"]>,
+    AllElementTypesMatch<["value", "destination"]>]> {
+  let summary = "Write a tensor value to a memref view";
+  let description = [{
+    Writes every logical element of value to destination, respecting the
+    destination offset and strides. Other elements of the underlying allocation
+    are untouched. Destination must be writable and in bounds; its logical
+    elements must not overlap each other. Aliases observe the write, but
+    previously loaded tensor values remain unchanged.
+
+    Value and destination must have identical ranked shapes and element types;
+    corresponding dynamic extents must also be equal at runtime. No implicit
+    cast, broadcast, masking or allocation occurs. Use memref.subview to select
+    the destination tile. The operation returns no value: memory effects carry
+    the mutation, while tensor SSA values continue to describe computation.
+  }];
+  let arguments = (ins AnyRankedTensor:$value,
+      Arg<AnyMemRef, "storage to write", [MemWrite]>:$destination);
+  let assemblyFormat =
+      "$value `,` $destination attr-dict `:` type($value) `,` type($destination)";
+}
+
+// Start with static, contiguous allocations. Views may have arbitrary strides;
+// dynamic shared-memory sizing and custom allocation layouts are not modeled.
+def FriskGraph_SharedMemRef : ConfinedType<AnyStaticShapeMemRef, [
+    CPred<"::llvm::cast<::mlir::MemRefType>($_self).getLayout().isIdentity()">,
+    CPred<"::llvm::isa_and_nonnull<::mlir::IntegerAttr>("
+          "::llvm::cast<::mlir::MemRefType>($_self).getMemorySpace()) && "
+          "::llvm::cast<::mlir::IntegerAttr>("
+          "::llvm::cast<::mlir::MemRefType>($_self).getMemorySpace()).getInt() == 3">
+  ], "static identity-layout memref in shared memory space 3">;
+
+def FriskGraph_AllocShmOp : FriskGraph_Op<"alloc_shm"> {
+  let summary = "Allocate uninitialized storage private to one GPU block";
+  let description = [{
+    Allocates fresh shared storage with the shape and element type specified by
+    the result memref. The initial contents are undefined: each element must be
+    written before being loaded. The result has a static shape, identity layout
+    and integer memory space 3. Use memref.subview for slices of the allocation.
+
+    The allocation belongs to the enclosing logical GPU block invocation and
+    is implicitly reclaimed when that invocation ends. It must not escape that
+    invocation or be explicitly freed with memref.dealloc. Each execution of
+    alloc_shm produces a distinct allocation; place it outside a loop to reuse
+    one buffer across iterations. Lowering may reuse physical storage only
+    when doing so preserves lifetimes, aliasing and snapshot semantics.
+
+    This is an allocation effect on the result, not a pure tensor constructor.
+    It does not initialize memory, synchronize threads or transfer data.
+  }];
+  let results = (outs Res<FriskGraph_SharedMemRef,
+      "new block-local shared storage", [MemAlloc]>:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
 }
 
 #endif // FRISK_GRAPH_OPS
