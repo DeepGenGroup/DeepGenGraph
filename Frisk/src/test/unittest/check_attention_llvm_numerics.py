@@ -28,13 +28,13 @@ class LLVMWorkgroupModel:
         for i, x in enumerate([q, k, v, np.full_like(q, np.nan)]):
             self.mem[i + 1 << 32] = x.ravel()
             self.values['%' + str(i)] = np.full(threads, i + 1 << 32, dtype=np.int64)
-        storages = re.findall(r'^(@[\w.]+) = .*addrspace\(3\) global \[(\d+) x (i8|half|float)\]', text, re.M)
+        storages = re.findall(r'^(@[\w.]+) = .*addrspace\(3\) global (\[.*\]) (?:undef|zeroinitializer)', text, re.M)
         assert storages, 'expected explicit shared storage'
         shared_bytes = 0
-        for name, count, element in storages:
+        for name, storage_type in storages:
             shared_bytes = (shared_bytes + 15) // 16 * 16
             self.values[name] = np.full(threads, shared_bytes, dtype=np.int64)
-            shared_bytes += int(count) * {'i8': 1, 'half': 2, 'float': 4}[element]
+            shared_bytes += self.size(storage_type)
         self.mem[0] = np.full(shared_bytes // 2, np.nan, dtype=np.float16)
         self.blocks = {}
         current = '4'

@@ -491,8 +491,37 @@ def Frisk_AllocBufferOp: Frisk_Op<"alloc_buffer", [MemoryEffects<[MemAlloc]>]> {
   let hasCustomAssemblyFormat = 1;
 }
 
+def Frisk_MemMaskOp : Frisk_Op<"mem_mask", [Pure]> {
+  let summary = "Build a rectangular memory-validity mask without accessing memory";
+  let description = [{
+    mask[i,j] = (0 <= row_origin+i < row_limit &&
+                 0 <= col_origin+j < col_limit).
+    The result is a static rank-two tensor of i1. Origins and limits can be
+    runtime index values; limits describe valid data, not allocation capacity.
+    A masked copy reads only true lanes, returning other for false lanes, or
+    writes only true lanes. The mask has no memory effects. Lowering evaluates
+    it at each thread's logical coordinates without allocating a boolean tile.
+  }];
+  let arguments = (ins Index:$row_origin, Index:$col_origin,
+                       Index:$row_limit, Index:$col_limit);
+  let results = (outs RankedTensorOf<[I1]>:$result);
+  let assemblyFormat = "`(` $row_origin `,` $col_origin `,` $row_limit `,` $col_limit `)` attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
+// Internal lowering boundary: retain a copy's mask and root-relative tile
+// origin until all fragment accesses and buffer views have been resolved.
+def Frisk_MaskedIOScopeOp : Frisk_Op<"masked_io", [
+    RecursiveMemoryEffects, SingleBlockImplicitTerminator<"EndOp">]> {
+  let arguments = (ins AnyMemRef:$buffer, RankedTensorOf<[I1]>:$mask,
+                       Index:$row_base, Index:$col_base, Optional<AnyType>:$other);
+  let regions = (region AnyRegion:$body);
+  let assemblyFormat = "`(` $buffer `,` $mask `,` $row_base `,` $col_base (`other` $other^)? `)` attr-dict `:` functional-type(operands, results) $body";
+}
+
 // copy
 def Frisk_CopyOp : Frisk_Op<"copy", [
+    AttrSizedOperandSegments,
     MemoryEffects<[MemRead, MemWrite]>,
     DeclareOpInterfaceMethods<OpAsmOpInterface>
 ]> {
@@ -501,6 +530,14 @@ def Frisk_CopyOp : Frisk_Op<"copy", [
     The `copy` operation performs a memory copy from a source memref to a destination memref.
     The destination address is calculated using an affine map applied to the provided
     map_operands.
+
+    Optional `mask %m : tensor<MxNxi1>` applies to this copy only. A global
+    read also requires `other %value`; false lanes fill the shared tile with
+    this scalar. A global write skips false lanes and has no other operand.
+    The mask shape matches the logical 2D copy tile. Currently masked copies
+    support global-to-shared reads and shared/register-to-global writes and
+    require a direct frisk.mem_mask producer. Allocation bounds are checked
+    in addition to data-validity bounds, before issuing any memory access.
 
     For a memref destination, an optional result aliases the complete destination
     buffer, including when only a slice is copied. It is not a snapshot of the
@@ -516,7 +553,9 @@ def Frisk_CopyOp : Frisk_Op<"copy", [
     Arg<Frisk_MemRefOrVector>:$src,
     Arg<Frisk_MemRefOrVector>:$dst,
     Variadic<Index>:$map_operands,
-    AffineMapAttr:$offset_map
+    AffineMapAttr:$offset_map,
+    Optional<RankedTensorOf<[I1]>>:$mask,
+    Optional<AnyType>:$other
   );
 
   let results = (outs
@@ -529,12 +568,14 @@ def Frisk_CopyOp : Frisk_Op<"copy", [
       auto dstType = cast<ShapedType>(dst.getType());
       auto offsetMap = AffineMap::getConstantMap(dstType.getRank(), $_builder.getContext());
       $_state.addOperands({src, dst});
+      $_state.addAttribute("operandSegmentSizes", $_builder.getDenseI32ArrayAttr({1, 1, 0, 0, 0}));
       $_state.addAttribute("offset_map", AffineMapAttr::get(offsetMap));
     }]>,
     // 构造器 2: 旧代码路径默认不产生 SSA result
     OpBuilder<(ins "Value":$src, "Value":$dst, "ValueRange":$map_operands, "AffineMap":$offset_map), [{
       $_state.addOperands({src, dst});
       $_state.addOperands(map_operands);
+      $_state.addAttribute("operandSegmentSizes", $_builder.getDenseI32ArrayAttr({1, 1, static_cast<int32_t>(map_operands.size()), 0, 0}));
       $_state.addAttribute("offset_map", AffineMapAttr::get(offset_map));
     }]>
   ];

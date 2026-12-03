@@ -47,6 +47,14 @@ LogicalResult SchedBarrierOp::verify() {
   return success();
 }
 
+LogicalResult MemMaskOp::verify() {
+  auto type = cast<RankedTensorType>(getResult().getType());
+  if (type.getRank() != 2 || !type.hasStaticShape() ||
+      llvm::any_of(type.getShape(), [](int64_t dim) { return dim <= 0; }))
+    return emitOpError("requires a positive static rank-two i1 tensor");
+  return success();
+}
+
 LogicalResult ConvertPackOp::verify() {
   if (getInput().getType() != VectorType::get({4}, Float32Type::get(getContext())) ||
       getResult().getType() != VectorType::get({4}, Float16Type::get(getContext())))
@@ -2234,6 +2242,9 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
   Attribute offsetMapAttr;
   Type srcType;
   Type dstType;
+  Type maskType;
+  OpAsmParser::UnresolvedOperand mask, other;
+  bool hasMask = false, hasOther = false;
 
   if (parser.parseOperand(src) || parser.parseKeyword("to") ||
       parser.parseOperand(dst)) {
@@ -2249,7 +2260,16 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
 
   if (parser.parseLSquare() ||
       parser.parseAttribute(offsetMapAttr, "offset_map", result.attributes) ||
-      parser.parseRSquare() || parser.parseOptionalAttrDict(result.attributes) ||
+      parser.parseRSquare()) return failure();
+  if (succeeded(parser.parseOptionalKeyword("mask"))) {
+    hasMask = true;
+    if (parser.parseOperand(mask) || parser.parseColonType(maskType)) return failure();
+    if (succeeded(parser.parseOptionalKeyword("other"))) {
+      hasOther = true;
+      if (parser.parseOperand(other)) return failure();
+    }
+  }
+  if (parser.parseOptionalAttrDict(result.attributes) ||
       parser.parseColonType(srcType) || parser.parseComma() ||
       parser.parseType(dstType)) {
     return failure();
@@ -2270,6 +2290,11 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
     return failure();
   }
 
+  if (hasMask && parser.resolveOperand(mask, maskType, result.operands)) return failure();
+  if (hasOther && parser.resolveOperand(other, getElementTypeOrSelf(srcType), result.operands))
+    return failure();
+  result.addAttribute("operandSegmentSizes", parser.getBuilder().getDenseI32ArrayAttr(
+      {1, 1, static_cast<int32_t>(mapOperands.size()), hasMask ? 1 : 0, hasOther ? 1 : 0}));
   return success();
 }
 
@@ -2283,7 +2308,11 @@ void CopyOp::print(OpAsmPrinter &p) {
   p << " [";
   p.printAttributeWithoutType(getOffsetMapAttr());
   p << "]";
-  p.printOptionalAttrDict((*this)->getAttrs(), {"offset_map"});
+  if (getMask()) {
+    p << " mask " << getMask() << " : " << getMask().getType();
+    if (getOther()) p << " other " << getOther();
+  }
+  p.printOptionalAttrDict((*this)->getAttrs(), {"offset_map", "operandSegmentSizes"});
   p << " : " << getSrc().getType() << ", " << getDst().getType();
   if (getNumResults() != 0) {
     p << " -> " << getOperation()->getResult(0).getType();
@@ -2291,18 +2320,34 @@ void CopyOp::print(OpAsmPrinter &p) {
 }
 
 LogicalResult CopyOp::verify() {
-  // AffineMap srcMap = getSrcSliceAttr().getMap();
-  // AffineMap dstMap = getDstSliceAttr().getMap();
-  // // 正确：srcIndices 长度必须等于 srcMap 输入维度
-  // if (getSrcIndices().size() != srcMap.getNumInputs()) {
-  //   return emitOpError("expected ") << srcMap.getNumInputs()
-  //          << " source indices, but got " << getSrcIndices().size();
-  // }
-  // // 正确：dstIndices 长度必须等于 dstMap 输入维度
-  // if (getDstIndices().size() != dstMap.getNumInputs()) {
-  //   return emitOpError("expected ") << dstMap.getNumInputs()
-  //          << " destination indices, but got " << getDstIndices().size();
-  // }
+  if (getOther() && !getMask()) return emitOpError("other requires a mask");
+  if (getMask()) {
+    auto mask = getMask().getDefiningOp<MemMaskOp>();
+    if (!mask) return emitOpError("mask must be produced by frisk.mem_mask");
+    auto src = cast<ShapedType>(getSrc().getType());
+    auto dst = cast<ShapedType>(getDst().getType());
+    auto global = [](Type t) {
+      auto m = dyn_cast<MemRefType>(t);
+      return m && m.getMemorySpaceAsInt() == 1;
+    };
+    bool read = global(src), write = global(dst);
+    auto shared = dyn_cast<MemRefType>(read ? dst : src);
+    if (read == write || (read && (!shared || shared.getMemorySpaceAsInt() != 3)) ||
+        (write && shared && shared.getMemorySpaceAsInt() != 3))
+      return emitOpError("masked copy requires global-to-shared or shared/register-to-global IO");
+    Value root = read ? getSrc() : getDst();
+    while (auto view = root.getDefiningOp<BufferViewOp>()) root = view.getSource();
+    auto rootType = cast<MemRefType>(root.getType());
+    if (!isa<BlockArgument>(root) || !rootType.hasStaticShape() || rootType.getRank() < 2)
+      return emitOpError("masked copy requires a static global argument or buffer_view chain");
+    auto tile = read ? dst : src;
+    auto maskType = cast<RankedTensorType>(getMask().getType());
+    if (!tile.hasStaticShape() || tile.getRank() != 2 || tile.getShape() != maskType.getShape())
+      return emitOpError("mask shape must match the rank-two copy tile");
+    if (read != bool(getOther()) ||
+        (getOther() && getOther().getType() != src.getElementType()))
+      return emitOpError("masked reads require a matching scalar other; masked writes forbid other");
+  }
   if (getNumResults() > 1)
     return emitOpError("expects at most one SSA result");
   if (getNumResults() == 1 &&

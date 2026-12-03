@@ -1211,6 +1211,17 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::outs().flush(); src->dump();
   }
 
+  // Resolve complete IO tiles and isolate checked tails while launch/loop
+  // bounds are still explicit, before any DMA storage or scheduling plan.
+  auto specializeIO = frisk::createSpecializeBlockIOPass();
+  if (failed(specializeIO->initializeOptions(
+          std::string("bypass-zero-score-add=") + (maskAddBypass == "approx" ? "true" : "false"),
+          [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
+    return 1;
+  AddFuncPass(std::move(specializeIO));
+  llvm::outs() << "\n---------- after frisk-specialize-block-io ---------\n";
+  llvm::outs().flush(); src->dump();
+
   if (!workgroupOptions.empty()) {
     auto reorder = frisk::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {

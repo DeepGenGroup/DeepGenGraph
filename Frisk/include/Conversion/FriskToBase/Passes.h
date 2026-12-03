@@ -10,6 +10,7 @@ namespace mlir::frisk {
 std::unique_ptr<mlir::Pass> createConvertFriskToBasePass();
 std::unique_ptr<mlir::Pass> createReorderWorkgroupsPass();
 std::unique_ptr<mlir::Pass> createTileAttentionPass();
+std::unique_ptr<mlir::Pass> createSpecializeBlockIOPass();
 std::unique_ptr<mlir::Pass> createBlockLazySoftmaxBasePass(float threshold = 8.0f);
 std::unique_ptr<mlir::Pass> createBlockMaskAddBypassPass();
 std::unique_ptr<mlir::Pass> createNormalizeAttentionKLayoutPass();

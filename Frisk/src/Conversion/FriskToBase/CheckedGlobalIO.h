@@ -4,9 +4,15 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace mlir::frisk {
-// Lower the opt-in frisk.checked_global_io kernel contract after buffer_view
-// composition, while the original tensor axes still exist: OOB reads return
-// zero, OOB writes do nothing. No allocation padding is required.
+class CopyOp;
+// Prove both logical validity and physical global bounds for a complete tile,
+// for reads or writes (including copy offsets and nested buffer views).
+// Unknown/partial masks must retain synchronous checked-copy lowering.
+bool canOmitCopyMask(CopyOp copy);
+// Convert the frontend's static tail-IO attribute into per-copy SSA masks.
+LogicalResult materializeCopyMasks(func::FuncOp kernel);
+// Evaluate each masked copy's predicates after buffer_view composition, before
+// flattening addresses. Legacy checked_global_io remains supported.
 LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel);
 }
 

@@ -74,6 +74,21 @@ static FailureOr<CopyOp> stagingWriter(Value buffer) {
   return writer;
 }
 
+// Slicing a data tile also slices its validity tensor. The limits stay in
+// logical data coordinates while the selected tile's origin advances.
+static Value sliceMemMask(OpBuilder &b, MemMaskOp mask, unsigned axis,
+                          Value offset, int64_t extent, IRMapping &mapping) {
+  Value row = mapping.lookupOrDefault(mask.getRowOrigin());
+  Value col = mapping.lookupOrDefault(mask.getColOrigin());
+  Value &origin = axis == 0 ? row : col;
+  origin = b.create<arith::AddIOp>(mask.getLoc(), origin, offset);
+  SmallVector<int64_t> shape(cast<RankedTensorType>(mask.getResult().getType()).getShape());
+  shape[axis] = extent;
+  return b.create<MemMaskOp>(mask.getLoc(), RankedTensorType::get(shape, b.getI1Type()),
+      row, col, mapping.lookupOrDefault(mask.getRowLimit()),
+      mapping.lookupOrDefault(mask.getColLimit()));
+}
+
 // A slice is pushed through the producer graph, including the *writer* of an
 // owned allocation. Slicing only the GEMM reader would leave full-D LDS live.
 // This helper accepts synchronous, single-writer block IR before scheduling.
@@ -130,7 +145,15 @@ public:
                                       alloc.getAlignment(), alloc.getMemorySpace());
       for (auto attr : alloc->getDiscardableAttrs())
         result.getDefiningOp()->setAttr(attr.getName(), attr.getValue());
-      b.create<CopyOp>(writer->getLoc(), *source, result);
+      auto copy = b.create<CopyOp>(writer->getLoc(), *source, result);
+      if (writer->getMask()) {
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPoint(copy);
+        auto mask = writer->getMask().getDefiningOp<MemMaskOp>();
+        if (!mask) return failure();
+        copy.getMaskMutable().assign(sliceMemMask(b, mask, axis, origin, tile, mapping));
+        copy.getOtherMutable().assign(mapping.lookupOrDefault(writer->getOther()));
+      }
     } else if (elementwise(op) || isa<ZeroOp, arith::ConstantOp>(op)) {
       IRMapping operands;
       for (Value operand : op->getOperands()) {
@@ -373,6 +396,13 @@ static LogicalResult tileOutput(func::FuncOp kernel, GemmOp pv, int64_t tile) {
         auto map = copy.getOffsetMap(); SmallVector<AffineExpr> offsets(map.getResults());
         offsets.back() = offsets.back() + i * tile;
         copy.setOffsetMap(AffineMap::get(map.getNumDims(), map.getNumSymbols(), offsets, b.getContext()));
+        if (auto oldMask = cast<CopyOp>(op).getMask()) {
+          OpBuilder::InsertionGuard guard(b);
+          b.setInsertionPoint(copy);
+          Value offset = b.create<arith::ConstantIndexOp>(copy.getLoc(), i * tile);
+          copy.getMaskMutable().assign(sliceMemMask(b, oldMask.getDefiningOp<MemMaskOp>(),
+              1, offset, tile, mappings[i]));
+        }
       }
       if (n == 1)
         for (unsigned j = 1; j < count; ++j)

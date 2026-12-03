@@ -10,6 +10,7 @@
 //   反向操作：把异步拷贝退回同步 copy + block 同步，作为对照配置。
 // ===========================================================================
 #include "Conversion/FriskToBase/Passes.h"
+#include "CheckedGlobalIO.h"
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -74,6 +75,9 @@ struct PromoteGlobalToSharedAsyncPass
     getOperation().walk([&](frisk::CopyOp op) { copies.push_back(op); });
     // 只处理 GM(addrspace 1) -> LDS(addrspace 3)、静态形状、元素类型相同的拷贝。
     for (auto copy : copies) {
+      // DMA has no per-element fill contract. It is nevertheless safe for a
+      // masked copy when every logical lane AND source address is in bounds.
+      if (copy.getMask() && !frisk::canOmitCopyMask(copy)) continue;
       auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
       auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
       if (!src || !dst || src.getMemorySpaceAsInt() != 1 ||
@@ -81,6 +85,14 @@ struct PromoteGlobalToSharedAsyncPass
           !dst.hasStaticShape() || src.getRank() == 0 || dst.getRank() == 0 ||
           src.getElementType() != dst.getElementType())
         continue;
+      // A full validity mask does not imply DMA alignment. Keep an ordinary
+      // copy when even the minimum dword packet lacks a source guarantee.
+      int64_t alignment = std::max<int64_t>(1, src.getElementTypeBitWidth() / 8);
+      if (!llvm::isPowerOf2_64(alignment)) alignment = 1;
+      if (assumeAlignment) alignment = assumeAlignment;
+      if (auto attr = copy->getAttrOfType<IntegerAttr>("alignment"))
+        alignment = attr.getInt();
+      if (alignment < 4) continue;
       OpBuilder b(copy);
       auto loc = copy.getLoc();
       Value source = copy.getSrc(), destination = copy.getDst();
@@ -113,11 +125,6 @@ struct PromoteGlobalToSharedAsyncPass
       }
       // Do not invent a stronger alignment than the original element access.
       // A caller may explicitly guarantee more via the copy's alignment attr.
-      int64_t alignment = std::max<int64_t>(1, src.getElementTypeBitWidth() / 8);
-      if (!llvm::isPowerOf2_64(alignment)) alignment = 1;
-      if (assumeAlignment) alignment = assumeAlignment;
-      if (auto attr = copy->getAttrOfType<IntegerAttr>("alignment"))
-        alignment = attr.getInt();
       auto issue = b.create<frisk::AsyncCopyGmToShmOp>(loc, source, destination,
                                                      alignment);
       auto wait = b.create<frisk::WaitBufferReadyOp>(loc, issue.getToken());

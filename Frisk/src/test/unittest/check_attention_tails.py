@@ -16,7 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
-from generate_attention_ir import TEMPLATE, generate_ir
+from Frisk.generate_attention_ir import TEMPLATE, generate_ir
 from check_attention_llvm_numerics import LLVMWorkgroupModel
 
 
@@ -32,9 +32,16 @@ class TailModel(LLVMWorkgroupModel):
         return super().call(body)
 
 
-def check(text, s, bm, d, b, h, causal):
+def check(text, s, bm, d, b, h, causal, *, zero_qk=False):
+    max_error = 0.0
     rng = np.random.default_rng(42)
     q, k, v = [rng.normal(size=(b, h, s, d)).astype(np.float16) for _ in range(3)]
+    if zero_qk:
+        # Every valid score is zero. V=1 makes the correct output exactly 1;
+        # counting padded keys in the denominator instead gives S/padded_S.
+        q.fill(0)
+        k.fill(0)
+        v.fill(1)
     cases = {(0, 0, 0), (b - 1, h - 1, (s - 1) // bm)}
     for batch, head, block in sorted(cases):
         model = TailModel(text, q, k, v, threads=128, batch=batch, head=head, block=block)
@@ -48,15 +55,47 @@ def check(text, s, bm, d, b, h, causal):
         weights /= weights.sum(axis=1, keepdims=True)
         expected = weights @ v[batch, head, :key_end].astype(np.float32)
         np.testing.assert_allclose(actual[batch, head, start:end], expected, atol=.01, rtol=.01)
+        max_error = max(max_error, float(np.max(np.abs(actual[batch, head, start:end] - expected))))
         untouched = np.ones(q.shape, dtype=bool)
         untouched[batch, head, start:end] = False
         assert np.isnan(actual[untouched]).all(), 'tail store overwrote another tile/head/batch'
+    return max_error
+
+
+def check_store_mask(tool, directory, block_ir, reference_llvm):
+    """Data validity can end before physical capacity, independently per IO."""
+    store = next(line for line in block_ir.splitlines()
+                 if 'frisk.copy' in line and 'to %arg3 ' in line)
+    mask = re.search(r' mask (%[\w]+)', store)[1]
+    pattern = rf'({re.escape(mask)} = frisk.mem_mask\([^,]+, [^,]+, )[^,]+(, [^)]+\))'
+    source, count = re.subn(pattern, r'\g<1>%store_limit\2', block_ir)
+    assert count == 1
+    source = source.replace(f'    {mask} =',
+                            f'    %store_limit = arith.constant 63 : index\n    {mask} =')
+    inp, out, log = [directory / ('store-limit-63' + suffix)
+                     for suffix in ('.mlir', '.ll', '.log')]
+    inp.write_text(source)
+    with log.open('w') as stream:
+        result = subprocess.run([str(tool.resolve()), f'--input={inp}',
+            '--input-ir=frisk.block_ir', f'--output={out}', '--math=mmac', '--llvm-opt=0',
+            '--threads=128', '--block-warps=2,1', '--wmma-layout=3.2',
+            '--fuse-mask-add=0', '--uniform-masks=0'], cwd=directory,
+            stdout=stream, stderr=subprocess.STDOUT, timeout=180)
+    assert result.returncode == 0, log.read_text()[-6000:]
+    rng = np.random.default_rng(42)
+    q, k, v = [rng.normal(size=(1, 1, 65, 64)).astype(np.float16) for _ in range(3)]
+    for block in (0, 1):
+        expected = TailModel(reference_llvm, q, k, v, threads=128, block=block).run().reshape(q.shape)
+        expected[:, :, 63:, :] = np.nan
+        actual = TailModel(out.read_text(), q, k, v, threads=128, block=block).run().reshape(q.shape)
+        np.testing.assert_allclose(actual, expected, atol=.001, rtol=.001, equal_nan=True)
+    print('PASS per-copy store limit=63 with capacity=65: partial/empty writes and unchanged reads', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mytest', nargs='?', type=Path,
-                        default=ROOT / '3rd/build/test/MyTest')
+                        default=ROOT / 'Frisk/build/src/FriskExe')
     parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='attention-tails-') as tmp:
@@ -74,8 +113,8 @@ def main():
                                         b=b, h=h, s=s, d=d, causal=causal)
                 inp, out, log = [directory / (name + suffix) for suffix in ('.mlir', '.ll', '.log')]
                 inp.write_text(source)
-                # Request async mode as well: checked kernels must safely keep
-                # synchronous copies, rather than promote them to unchecked DMA.
+                # Complete tiles may use DMA behind a workgroup-uniform guard;
+                # the tail arm must preserve checked accesses and zero fill.
                 tail = bool(s % bm or s % bn)
                 env = {**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async' if tail else 'legacy'}
                 command = [str(args.mytest.resolve()), f'--input={inp}', f'--output={out}',
@@ -88,11 +127,22 @@ def main():
                 assert result.returncode == 0, diagnostics[-6000:]
                 assert not re.search(r'error:|Assertion .*failed|LLVM ERROR', diagnostics)
                 text = out.read_text()
+                block = diagnostics.split('---------- after createConvertFriskToBasePass ---------', 1)[1]
+                block = block[:block.index('\n}\n') + 3]
+                assert block.count('frisk.mem_mask') == (4 if tail else 0), block
+                assert 'frisk.checked_global_io' not in block
+                assert block.count(' mask %') == (4 if tail else 0), block
+                assert block.count(' other %') == (3 if tail else 0), block
                 if tail:
                     assert 'frisk.checked_global_io_lowered' in diagnostics
-                    assert 'buffer_load_dword' not in text, 'tail copied by unchecked DMA'
-                check(text, s, bm, d, b, h, causal)
-                print('PASS LLVM tail bounds, numerics and untouched output:', name, flush=True)
+                error = check(text, s, bm, d, b, h, causal)
+                print('PASS LLVM tail bounds, numerics and untouched output:', name, f'max_abs_error={error:.6g}', flush=True)
+                if s in (1, 33, 65):
+                    error = check(text, s, bm, d, b, h, causal, zero_qk=True)
+                    print('PASS zero Q/K, V=1: padded keys excluded from softmax:', name,
+                          f'max_abs_error={error:.6g}', flush=True)
+                if (s, bm, bn, b, h, causal) == (65, 64, 32, 1, 1, False):
+                    check_store_mask(args.mytest, directory, block, text)
 
 
 if __name__ == '__main__':

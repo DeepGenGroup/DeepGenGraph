@@ -3158,6 +3158,7 @@ static LogicalResult lowerGlobalToSharedCopy(
   // Checked IO must retain the original multidimensional coordinates until
   // bounds guards are inserted. A linear view would hide cross-axis OOB.
   bool columnMajorSource = getPhysicalMinorCopyAxis(source) == 0 &&
+                           !op.getMask() &&
                            !kernel->hasAttr("frisk.checked_global_io");
   int64_t total = ShapedType::getNumElements(shape);
   int64_t perThread = llvm::divideCeil(total, threadsAttr.getInt());
@@ -3466,6 +3467,26 @@ public:
       else
         destination = view;
       layoutValue = sourceSlice ? op.getDst() : op.getSrc();
+    }
+    if (op.getMask()) {
+      // Keep this IO's mask attached to its emitted accesses, even while
+      // fragment lowering and view composition rewrite those accesses.
+      Value global = naiveCopy ? source : destination;
+      auto globalType = cast<MemRefType>(global.getType());
+      SmallVector<Value> origin(globalType.getRank(),
+          createIndexConstant(rewriter, loc, 0));
+      Value root = global;
+      resolveViewAccess(rewriter, loc, root, origin);
+      auto argument = dyn_cast<BlockArgument>(root);
+      auto kernel = op->getParentOfType<func::FuncOp>();
+      if (!argument || argument.getOwner() != &kernel.getBody().front() || origin.size() < 2)
+        return rewriter.notifyMatchFailure(op, "masked copy requires a resolved global argument");
+      auto scope = rewriter.create<MaskedIOScopeOp>(loc, root, adaptor.getMask(),
+          origin[origin.size() - 2], origin.back(), adaptor.getOther());
+      Block &body = scope.getBody().emplaceBlock();
+      rewriter.setInsertionPointToStart(&body);
+      auto end = rewriter.create<EndOp>(loc);
+      rewriter.setInsertionPoint(end);
     }
     if (naiveCopy)
       return lowerGlobalToSharedCopy(op, source, destination, adaptor.getDst(),

@@ -266,9 +266,14 @@ void apply(Plan &p, float threshold) {
   b.setInsertionPoint(p.qk ? p.qk.getOperation() : p.directQK.getOperation());
   Type seedType = p.qk ? p.qk.getInits()[0].getType() : p.directQK.getAcc().getType();
   // Broadcast through block arithmetic; only the first K accumulator changes.
-  Value seedZero;
-  if (isa<VectorType>(seedType)) seedZero = b.create<arith::ConstantOp>(loc, seedType, b.getZeroAttr(seedType));
-  else seedZero = b.create<ZeroOp>(loc, seedType);
+  // This approximate rewrite already permits signed-zero changes. Use the
+  // additive identity -0 so lowering can forward base without a +0 instruction
+  // per owned row at the start of every QK iteration.
+  auto seedShape = cast<ShapedType>(seedType);
+  auto seedVector = VectorType::get(seedShape.getShape(), seedShape.getElementType());
+  Value seedZero = b.create<arith::ConstantOp>(loc, DenseElementsAttr::get(
+      seedVector, b.getFloatAttr(seedShape.getElementType(), -0.0)));
+  seedZero = castTo(b, loc, seedZero, seedType);
   Value seed = b.create<AddOp>(loc, seedType, seedZero, base);
   if (p.qk) p.qk.getInitsMutable()[0].set(seed);
   else p.directQK.getAccMutable().assign(seed);

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "Analysis/LowerInfo.h"
+#include "CheckedGlobalIO.h"
 #include "Dialect/Frisk/IR/FriskEnums.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -655,6 +656,11 @@ public:
     if (failed(applyPartialConversion(mod, target, std::move(patterns)))){
       return signalPassFailure();
     }
+    auto masked = mod.walk([&](func::FuncOp kernel) {
+      return failed(materializeCopyMasks(kernel)) ? WalkResult::interrupt()
+                                                  : WalkResult::advance();
+    });
+    if (masked.wasInterrupted()) return signalPassFailure();
     // Promote inner accumulators first. Promoting an outer loop clones its
     // nested loops; doing that first loses buffers initialized inside it
     // (such as the score accumulator reset for every attention key tile).

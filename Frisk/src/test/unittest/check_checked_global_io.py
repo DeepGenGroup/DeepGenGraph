@@ -9,7 +9,7 @@ import numpy as np
 from check_attention_llvm_numerics import LLVMWorkgroupModel
 
 ROOT = Path(__file__).resolve().parents[4]
-TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / '3rd/build/test/ThreadTilingTest'
+TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'Frisk/build/src/test/ThreadTilingTest'
 TRANSLATE = Path(sys.argv[2]) if len(sys.argv) > 2 else Path('/data2/xsl/install/bin/mlir-translate')
 
 
@@ -30,10 +30,12 @@ def main():
                 return
               }}
             }}'''
-            proc = subprocess.run([str(TOOL), '--verify-each', '--finalize-thread-tiling',
+            proc = subprocess.run([str(TOOL), '--verify-each', '--canonicalize', '--cse',
+                '--finalize-thread-tiling',
                 '--canonicalize', '--cse', '--test-async-to-llvm'], input=source,
                 text=True, capture_output=True, cwd=tmp, timeout=60)
             assert proc.returncode == 0, proc.stderr
+            assert 'frisk.mem_mask' not in proc.stdout
             translated = subprocess.run([str(TRANSLATE), '--mlir-to-llvmir'], input=proc.stdout,
                 text=True, capture_output=True, timeout=30)
             assert translated.returncode == 0, translated.stderr

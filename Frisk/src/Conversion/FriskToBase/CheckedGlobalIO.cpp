@@ -1,14 +1,119 @@
 #include "CheckedGlobalIO.h"
+#include "Conversion/FriskToBase/Passes.h"
+#include "Conversion/MaskAddBypass.h"
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
+#include <optional>
 
 namespace mlir::frisk {
 namespace {
+// Inclusive index intervals. Reject overflow and unsupported expressions instead
+// of speculating about a predicate that guards a memory access.
+struct IndexInterval { int64_t low, high; };
+using Interval = std::optional<IndexInterval>;
+
+Interval combineIntervals(Interval a, Interval b, bool multiply = false) {
+  if (!a || !b) return std::nullopt;
+  int64_t low, high;
+  if (!multiply) {
+    if (llvm::AddOverflow(a->low, b->low, low) ||
+        llvm::AddOverflow(a->high, b->high, high)) return std::nullopt;
+  } else {
+    int64_t products[4];
+    if (llvm::MulOverflow(a->low, b->low, products[0]) ||
+        llvm::MulOverflow(a->low, b->high, products[1]) ||
+        llvm::MulOverflow(a->high, b->low, products[2]) ||
+        llvm::MulOverflow(a->high, b->high, products[3])) return std::nullopt;
+    low = *std::min_element(products, products + 4);
+    high = *std::max_element(products, products + 4);
+  }
+  return IndexInterval{low, high};
+}
+
+Interval divideInterval(Interval a, Interval b, bool remainder) {
+  if (!a || !b || a->low < 0 || b->low <= 0 || b->low != b->high)
+    return std::nullopt;
+  int64_t divisor = b->low;
+  if (!remainder) return IndexInterval{a->low / divisor, a->high / divisor};
+  if (a->low / divisor == a->high / divisor)
+    return IndexInterval{a->low % divisor, a->high % divisor};
+  return IndexInterval{0, divisor - 1};
+}
+
+class CopyBounds {
+  DenseMap<Value, Interval> cache;
+public:
+  void bind(Value v, Interval interval) { cache[v] = interval; }
+  Interval expression(AffineExpr expr, ValueRange operands, unsigned dims,
+                      unsigned depth = 0) {
+    if (depth > 64) return std::nullopt;
+    if (auto c = dyn_cast<AffineConstantExpr>(expr))
+      return IndexInterval{c.getValue(), c.getValue()};
+    if (auto d = dyn_cast<AffineDimExpr>(expr))
+      return value(operands[d.getPosition()], depth + 1);
+    if (auto s = dyn_cast<AffineSymbolExpr>(expr))
+      return value(operands[dims + s.getPosition()], depth + 1);
+    auto binary = dyn_cast<AffineBinaryOpExpr>(expr);
+    if (!binary) return std::nullopt;
+    auto a = expression(binary.getLHS(), operands, dims, depth + 1);
+    auto b = expression(binary.getRHS(), operands, dims, depth + 1);
+    switch (expr.getKind()) {
+    case AffineExprKind::Add: return combineIntervals(a, b);
+    case AffineExprKind::Mul: return combineIntervals(a, b, true);
+    case AffineExprKind::FloorDiv: return divideInterval(a, b, false);
+    case AffineExprKind::Mod: return divideInterval(a, b, true);
+    default: return std::nullopt;
+    }
+  }
+
+  Interval value(Value v, unsigned depth = 0) {
+    if (depth > 64 || !v.getType().isIndex()) return std::nullopt;
+    auto it = cache.find(v);
+    if (it != cache.end()) return it->second;
+    Interval result;
+    if (auto c = v.getDefiningOp<arith::ConstantIndexOp>())
+      result = IndexInterval{c.value(), c.value()};
+    else if (auto id = v.getDefiningOp<gpu::BlockIdOp>()) {
+      if (auto range = id->getAttrOfType<IntegerAttr>("range");
+          range && range.getInt() > 0)
+        result = IndexInterval{0, range.getInt() - 1};
+    } else if (auto loop = affine::getForInductionVarOwner(v);
+               loop && loop.hasConstantBounds()) {
+      int64_t low = loop.getConstantLowerBound(), end = loop.getConstantUpperBound();
+      int64_t span, step = loop.getStepAsInt();
+      if (end > low && step > 0 && !llvm::SubOverflow(end, low, span))
+        result = IndexInterval{low, end - 1 - (span - 1) % step};
+    } else if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
+      auto map = apply.getAffineMap();
+      result = expression(map.getResult(0), apply.getMapOperands(),
+                          map.getNumDims(), depth + 1);
+    } else if (auto *op = v.getDefiningOp(); op && op->getNumOperands() == 2) {
+      auto a = value(op->getOperand(0), depth + 1);
+      auto b = value(op->getOperand(1), depth + 1);
+      if (isa<arith::AddIOp>(op)) result = combineIntervals(a, b);
+      else if (isa<arith::MulIOp>(op)) result = combineIntervals(a, b, true);
+      else if (isa<arith::DivUIOp>(op)) result = divideInterval(a, b, false);
+      else if (isa<arith::RemUIOp>(op)) result = divideInterval(a, b, true);
+      else if (isa<arith::SubIOp>(op) && a && b) {
+        int64_t low, high;
+        if (!llvm::SubOverflow(a->low, b->high, low) &&
+            !llvm::SubOverflow(a->high, b->low, high))
+          result = IndexInterval{low, high};
+      }
+    }
+    cache.try_emplace(v, result);
+    return result;
+  }
+};
+
 struct Access {
   Operation *op;
   Value buffer, stored;
@@ -54,10 +159,40 @@ Value inBounds(OpBuilder &b, Location loc, MemRefType type,
   return valid;
 }
 
+Value accessInBounds(OpBuilder &b, Location loc, Value buffer,
+                     ArrayRef<Value> indices, MaskedIOScopeOp scope,
+                     int64_t width = 1) {
+  Value valid = inBounds(b, loc, cast<MemRefType>(buffer.getType()), indices, width);
+  if (!scope) return valid;
+  auto mask = scope.getMask().getDefiningOp<MemMaskOp>();
+  auto shape = cast<RankedTensorType>(mask.getResult().getType()).getShape();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  for (unsigned axis = 0; axis < 2; ++axis) {
+    Value base = axis == 0 ? scope.getRowBase() : scope.getColBase();
+    Value origin = axis == 0 ? mask.getRowOrigin() : mask.getColOrigin();
+    Value limit = axis == 0 ? mask.getRowLimit() : mask.getColLimit();
+    Value local = b.create<arith::SubIOp>(loc, indices[indices.size() - 2 + axis], base);
+    int64_t packet = axis == 1 ? width : 1;
+    Value extent = b.create<arith::ConstantIndexOp>(loc, std::max<int64_t>(0, shape[axis] - packet + 1));
+    Value insideTile = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, local, extent);
+    valid = b.create<arith::AndIOp>(loc, valid, insideTile);
+    Value coordinate = b.create<arith::AddIOp>(loc, origin, local);
+    Value nonnegative = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, coordinate, zero);
+    if (packet > 1) {
+      Value last = b.create<arith::ConstantIndexOp>(loc, packet - 1);
+      coordinate = b.create<arith::AddIOp>(loc, coordinate, last);
+    }
+    Value belowLimit = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, coordinate, limit);
+    valid = b.create<arith::AndIOp>(loc, valid, nonnegative);
+    valid = b.create<arith::AndIOp>(loc, valid, belowLimit);
+  }
+  return valid;
+}
+
 Value checkedScalar(OpBuilder &b, Location loc, Value buffer,
-                    ArrayRef<Value> indices, Value stored) {
+                    ArrayRef<Value> indices, Value stored, MaskedIOScopeOp scope) {
   auto type = cast<MemRefType>(buffer.getType());
-  Value valid = inBounds(b, loc, type, indices);
+  Value valid = accessInBounds(b, loc, buffer, indices, scope);
   auto guard = b.create<scf::IfOp>(loc,
       stored ? TypeRange{} : TypeRange{type.getElementType()}, valid, !stored);
   {
@@ -69,19 +204,399 @@ Value checkedScalar(OpBuilder &b, Location loc, Value buffer,
       Value value = b.create<memref::LoadOp>(loc, buffer, indices);
       b.create<scf::YieldOp>(loc, value);
       b.setInsertionPointToStart(&guard.getElseRegion().front());
-      Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(type.getElementType()));
-      b.create<scf::YieldOp>(loc, zero);
+      Value other = scope ? scope.getOther() : Value{};
+      if (!other) other = b.create<arith::ConstantOp>(loc, b.getZeroAttr(type.getElementType()));
+      b.create<scf::YieldOp>(loc, other);
     }
   }
   return stored ? Value{} : guard.getResult(0);
 }
 } // namespace
 
+namespace {
+// Keep affine origins symbolic so static proof does not mutate the IR. The
+// same footprint supplies a workgroup-uniform runtime test for a tail tile.
+struct OriginTerm { AffineExpr expr; SmallVector<Value> operands; unsigned dims; };
+struct CopyFootprint {
+  MemRefType rootType;
+  SmallVector<SmallVector<OriginTerm>> origins;
+  SmallVector<int64_t> extents;
+};
+
+std::optional<CopyFootprint> copyFootprint(CopyOp copy) {
+  auto src = dyn_cast<ShapedType>(copy.getSrc().getType());
+  auto dst = dyn_cast<ShapedType>(copy.getDst().getType());
+  auto srcMem = dyn_cast<MemRefType>(src);
+  bool read = srcMem && srcMem.getMemorySpaceAsInt() == 1;
+  Value buffer = read ? copy.getSrc() : copy.getDst();
+  auto global = dyn_cast<MemRefType>(buffer.getType());
+  auto tile = read ? dst : src;
+  if (!src || !dst || !global || global.getMemorySpaceAsInt() != 1 ||
+      !src.hasStaticShape() || !dst.hasStaticShape() || tile.getRank() != 2)
+    return std::nullopt;
+  CopyFootprint footprint;
+  footprint.extents.assign(tile.getShape().begin(), tile.getShape().end());
+  footprint.origins.resize(2);
+  auto map = copy.getOffsetMap();
+  bool same = src.getShape() == dst.getShape();
+  bool sourceSlice = !same && (src.getRank() != dst.getRank()
+      ? map.getNumResults() == src.getRank() : src.getNumElements() > dst.getNumElements());
+  bool sentinel = map.getNumInputs() == 0 && map.getNumResults() == 1 &&
+      map.getResult(0) == getAffineConstantExpr(dst.getRank(), copy.getContext());
+  bool zero = llvm::all_of(map.getResults(), [](AffineExpr e) {
+    auto c = dyn_cast<AffineConstantExpr>(e); return c && c.getValue() == 0;
+  });
+  auto compose = [&](AffineMap offsets, ValueRange operands) {
+    if (offsets.getNumResults() < footprint.origins.size()) return false;
+    unsigned leading = offsets.getNumResults() - footprint.origins.size();
+    footprint.origins.insert(footprint.origins.begin(), leading, {});
+    footprint.extents.insert(footprint.extents.begin(), leading, 1);
+    for (unsigned i = 0; i < offsets.getNumResults(); ++i)
+      footprint.origins[i].push_back({offsets.getResult(i),
+          SmallVector<Value>(operands), offsets.getNumDims()});
+    return true;
+  };
+  if (!same || (!sentinel && !zero)) {
+    if (sourceSlice != read || map.getNumResults() != global.getRank() ||
+        !compose(map, copy.getMapOperands())) return std::nullopt;
+  }
+  while (auto view = buffer.getDefiningOp<BufferViewOp>()) {
+    if (!compose(view.getIndexMap(), view.getIndices())) return std::nullopt;
+    buffer = view.getSource();
+  }
+  auto root = dyn_cast<BlockArgument>(buffer);
+  footprint.rootType = dyn_cast<MemRefType>(buffer.getType());
+  if (!root || !isa<func::FuncOp>(root.getOwner()->getParentOp()) ||
+      !footprint.rootType || !footprint.rootType.hasStaticShape() ||
+      footprint.rootType.getRank() != int64_t(footprint.origins.size())) return std::nullopt;
+  return footprint;
+}
+
+Interval originBounds(ArrayRef<OriginTerm> terms, CopyBounds &bounds) {
+  Interval result = IndexInterval{0, 0};
+  for (const auto &term : terms)
+    result = combineIntervals(result, bounds.expression(term.expr, term.operands, term.dims));
+  return result;
+}
+
+bool coversTile(Interval origin, Interval limit, int64_t extent) {
+  int64_t last;
+  return origin && limit && origin->low >= 0 && extent > 0 &&
+      !llvm::AddOverflow(origin->high, extent - 1, last) && last < limit->low;
+}
+} // namespace
+
+bool canOmitCopyMask(CopyOp copy) {
+  if (!copy.getMask()) return false;
+  auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
+  auto footprint = copyFootprint(copy);
+  if (!mask || !footprint) return false;
+  CopyBounds bounds;
+  auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+  for (unsigned axis = 0; axis < 2; ++axis) {
+    auto origin = bounds.value(axis ? mask.getColOrigin() : mask.getRowOrigin());
+    auto limit = bounds.value(axis ? mask.getColLimit() : mask.getRowLimit());
+    if (!coversTile(origin, limit, shape[axis])) return false;
+  }
+  // A true logical mask alone is insufficient: the view may still cross the
+  // physical allocation's bounds (or a head/batch boundary). Compose every
+  // view and prove each root coordinate, including leading dimensions.
+  for (unsigned i = 0; i < footprint->origins.size(); ++i) {
+    int64_t limit = footprint->rootType.getDimSize(i);
+    if (!coversTile(originBounds(footprint->origins[i], bounds),
+                    IndexInterval{limit, limit}, footprint->extents[i])) return false;
+  }
+  return true;
+}
+
+LogicalResult materializeCopyMasks(func::FuncOp kernel) {
+  if (!kernel->hasAttr("frisk.checked_global_io") || kernel.isExternal()) return success();
+  bool generated = false;
+  auto result = kernel.walk([&](CopyOp copy) {
+    auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
+    auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
+    bool read = src && src.getMemorySpaceAsInt() == 1;
+    bool write = dst && dst.getMemorySpaceAsInt() == 1;
+    if (!read && !write) return WalkResult::advance();
+    if (copy.getMask()) { generated = true; return WalkResult::advance(); }
+    OpBuilder b(copy);
+    Location loc = copy.getLoc();
+    Value buffer = read ? copy.getSrc() : copy.getDst();
+    auto type = cast<MemRefType>(buffer.getType());
+    auto tile = cast<ShapedType>((read ? copy.getDst() : copy.getSrc()).getType());
+    if (tile.getRank() != 2 || !tile.hasStaticShape()) {
+      copy.emitError("tail IO requires a static rank-two tile");
+      return WalkResult::interrupt();
+    }
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    SmallVector<Value> origin(type.getRank(), zero);
+    auto map = copy.getOffsetMap();
+    bool sentinel = map.getNumInputs() == 0 && map.getNumResults() == 1 &&
+        map.getResult(0) == b.getAffineConstantExpr(cast<ShapedType>(copy.getDst().getType()).getRank());
+    if (!sentinel) {
+      if (map.getNumResults() != type.getRank()) {
+        copy.emitError("tail IO offset map must describe the global tile origin");
+        return WalkResult::interrupt();
+      }
+      for (unsigned i = 0; i < origin.size(); ++i)
+        origin[i] = b.create<affine::AffineApplyOp>(loc, map.getSubMap({i}), copy.getMapOperands());
+    }
+    while (auto view = buffer.getDefiningOp<BufferViewOp>()) {
+      auto viewMap = view.getIndexMap();
+      unsigned leading = viewMap.getNumResults() - origin.size();
+      SmallVector<Value> next;
+      for (unsigned i = 0; i < viewMap.getNumResults(); ++i) {
+        Value at = b.create<affine::AffineApplyOp>(loc, viewMap.getSubMap({i}), view.getIndices());
+        if (i >= leading) at = b.create<arith::AddIOp>(loc, at, origin[i - leading]);
+        next.push_back(at);
+      }
+      origin = std::move(next);
+      buffer = view.getSource();
+    }
+    auto root = cast<MemRefType>(buffer.getType());
+    if (!isa<BlockArgument>(buffer) || root.getRank() < 2 || !root.hasStaticShape()) {
+      copy.emitError("tail IO requires a resolved static global argument");
+      return WalkResult::interrupt();
+    }
+    Value rows = b.create<arith::ConstantIndexOp>(loc, root.getDimSize(root.getRank() - 2));
+    Value cols = b.create<arith::ConstantIndexOp>(loc, root.getDimSize(root.getRank() - 1));
+    auto maskType = RankedTensorType::get(tile.getShape(), b.getI1Type());
+    Value mask = b.create<MemMaskOp>(loc, maskType, origin[origin.size() - 2], origin.back(), rows, cols);
+    copy.getMaskMutable().assign(mask);
+    if (read) {
+      Value other = b.create<arith::ConstantOp>(loc, b.getZeroAttr(src.getElementType()));
+      copy.getOtherMutable().assign(other);
+    }
+    generated = true;
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted()) return failure();
+  if (generated) kernel->removeAttr("frisk.checked_global_io");
+  return success();
+}
+
+namespace {
+void clearMask(CopyOp copy) {
+  copy.getOtherMutable().clear();
+  copy.getMaskMutable().clear();
+}
+
+Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
+  auto footprint = copyFootprint(copy);
+  auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
+  if (!footprint || !mask) return {};
+  CopyBounds bounds;
+  auto uniform = [](Value v) {
+    return getControlUniformity(v) == ControlUniformity::Workgroup;
+  };
+  if (!llvm::all_of(mask->getOperands(), uniform)) return {};
+  auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+  for (unsigned axis = 0; axis < 2; ++axis) {
+    auto limit = bounds.value(axis ? mask.getColLimit() : mask.getRowLimit());
+    if (limit && limit->high < shape[axis]) return {}; // No complete tile possible.
+  }
+  for (unsigned i = 0; i < footprint->origins.size(); ++i) {
+    // Also prove that materializing the composed origins cannot overflow.
+    if (!originBounds(footprint->origins[i], bounds) ||
+        footprint->extents[i] > footprint->rootType.getDimSize(i)) return {};
+    for (const auto &term : footprint->origins[i])
+      if (!llvm::all_of(term.operands, uniform)) return {};
+  }
+  Location loc = copy.getLoc();
+  Value valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  auto test = [&](Value origin, Value limit, int64_t extent) {
+    if (coversTile(bounds.value(origin), bounds.value(limit), extent)) return;
+    Value size = b.create<arith::ConstantIndexOp>(loc, extent);
+    // Test limit >= size as well: subtraction then cannot wrap on the true
+    // path. No origin+size arithmetic can overflow into a false positive.
+    Value room = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, limit, size);
+    Value nonnegative = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, origin, zero);
+    Value lastOrigin = b.create<arith::SubIOp>(loc, limit, size);
+    Value fits = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, origin, lastOrigin);
+    for (Value predicate : {room, nonnegative, fits})
+      valid = b.create<arith::AndIOp>(loc, valid, predicate);
+  };
+  test(mask.getRowOrigin(), mask.getRowLimit(), shape[0]);
+  test(mask.getColOrigin(), mask.getColLimit(), shape[1]);
+  for (unsigned i = 0; i < footprint->origins.size(); ++i) {
+    Value origin = zero;
+    for (const auto &term : footprint->origins[i]) {
+      auto map = AffineMap::get(term.dims, term.operands.size() - term.dims,
+                               term.expr);
+      Value offset = b.create<affine::AffineApplyOp>(loc, map, term.operands);
+      origin = b.create<arith::AddIOp>(loc, origin, offset);
+    }
+    Value limit = b.create<arith::ConstantIndexOp>(loc, footprint->rootType.getDimSize(i));
+    test(origin, limit, footprint->extents[i]);
+  }
+  return valid;
+}
+
+// Fold a padding-only score mask when its comparison is constant over the
+// entire block. Causal predicates and actual key tails retain their regions.
+bool foldScoreMask(MaskOp mask, bool bypassZeroAdd, unsigned &bypassed) {
+  auto type = dyn_cast<MemRefType>(mask.getType());
+  auto &body = mask.getRegion().front();
+  if (!type || !type.hasStaticShape() || body.getNumArguments() != mask.getStarts().size())
+    return false;
+  CopyBounds bounds;
+  for (auto [i, arg] : llvm::enumerate(body.getArguments()))
+    bounds.bind(arg, combineIntervals(bounds.value(mask.getStarts()[i]),
+        IndexInterval{0, type.getDimSize(i) - 1}));
+  auto yield = dyn_cast<MaskYieldOp>(body.getTerminator());
+  if (!yield || yield->getNumOperands() != 1) return false;
+  Value selected = yield->getOperand(0);
+  while (auto select = selected.getDefiningOp<arith::SelectOp>()) {
+    auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp) return false;
+    auto a = bounds.value(cmp.getLhs()), b = bounds.value(cmp.getRhs());
+    if (!a || !b) return false;
+    std::optional<bool> truth;
+    switch (cmp.getPredicate()) {
+    case arith::CmpIPredicate::uge:
+      if (a->low < 0 || b->low < 0) break;
+      [[fallthrough]];
+    case arith::CmpIPredicate::sge:
+      if (a->low >= b->high) truth = true;
+      else if (a->high < b->low) truth = false;
+      break;
+    case arith::CmpIPredicate::ult:
+      if (a->low < 0 || b->low < 0) break;
+      [[fallthrough]];
+    case arith::CmpIPredicate::slt:
+      if (a->high < b->low) truth = true;
+      else if (a->low >= b->high) truth = false;
+      break;
+    default: break;
+    }
+    if (!truth) return false;
+    selected = *truth ? select.getTrueValue() : select.getFalseValue();
+  }
+  auto constant = selected.getDefiningOp<arith::ConstantOp>();
+  if (!constant || !isa<FloatAttr, IntegerAttr>(constant.getValue())) return false;
+  if (!llvm::all_of(body.without_terminator(), [](Operation &op) {
+        return isMemoryEffectFree(&op);
+      })) return false;
+  // Replacing the mask with a zero tile alone leaves an IEEE +0 addition
+  // on every QK accumulator. Under the explicit approximate bypass contract,
+  // forward computed scores before layout and register-lifetime planning.
+  // Strict mode retains the addition (in particular, its signed-zero result).
+  auto clear = dyn_cast<FloatAttr>(constant.getValue());
+  if (bypassZeroAdd && clear && clear.getValue().isZero() &&
+      !clear.getValue().isNegative()) {
+    SmallVector<AddOp> adds;
+    for (Operation *user : mask->getUsers())
+      if (auto add = dyn_cast<AddOp>(user)) adds.push_back(add);
+    for (auto add : adds) {
+      Value score = add.getLhs() == mask.getResult() ? add.getRhs() : add.getLhs();
+      auto shape = dyn_cast<ShapedType>(score.getType());
+      auto result = dyn_cast<MemRefType>(add.getType());
+      if (score == mask.getResult() || !shape || !shape.hasStaticShape() ||
+          shape.getShape() != type.getShape() ||
+          shape.getElementType() != type.getElementType() || !result ||
+          result.getShape() != type.getShape() ||
+          result.getElementType() != type.getElementType() ||
+          result.getLayout() != type.getLayout()) continue;
+      if (isa<MemRefType>(shape)) {
+        auto *producer = score.getDefiningOp();
+        if (!producer || !producer->hasTrait<ComputedTile>()) continue;
+      } else if (!isa<VectorType>(shape) || cast<VectorType>(shape).isScalable()) {
+        continue;
+      }
+      OpBuilder b(add);
+      Value replacement = score;
+      if (score.getType() != result)
+        replacement = b.create<CastOp>(add.getLoc(), result, score);
+      add.replaceAllUsesWith(replacement);
+      add.erase();
+      ++bypassed;
+    }
+  }
+  if (mask->use_empty()) {
+    mask.erase();
+    return true;
+  }
+  OpBuilder b(mask);
+  auto vector = VectorType::get(type.getShape(), type.getElementType());
+  Value splat = b.create<arith::ConstantOp>(mask.getLoc(),
+      DenseElementsAttr::get(vector, constant.getValue()));
+  Value tile = b.create<CastOp>(mask.getLoc(), type, splat);
+  mask.replaceAllUsesWith(tile);
+  mask.erase();
+  return true;
+}
+
+struct SpecializeBlockIOPass
+    : PassWrapper<SpecializeBlockIOPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SpecializeBlockIOPass)
+  SpecializeBlockIOPass() = default;
+  SpecializeBlockIOPass(const SpecializeBlockIOPass &other) : PassWrapper(other) {}
+  Option<bool> bypassZeroScoreAdd{*this, "bypass-zero-score-add", llvm::cl::init(false),
+      llvm::cl::desc("Bypass proven +0 score masks, permitting signed-zero differences")};
+  StringRef getArgument() const final { return "frisk-specialize-block-io"; }
+  StringRef getDescription() const final {
+    return "Remove complete-tile IO masks and isolate checked tails before scheduling";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<FriskDialect, arith::ArithDialect, affine::AffineDialect, scf::SCFDialect>();
+  }
+  void runOnOperation() override {
+    auto kernel = getOperation();
+    if (failed(materializeCopyMasks(kernel))) return signalPassFailure();
+    SmallVector<CopyOp> copies;
+    SmallVector<MaskOp> scores;
+    kernel.walk([&](CopyOp copy) { if (copy.getMask()) copies.push_back(copy); });
+    kernel.walk([&](MaskOp mask) { scores.push_back(mask); });
+    unsigned removed = 0, split = 0, folded = 0, bypassed = 0;
+    for (auto copy : copies) {
+      if (canOmitCopyMask(copy)) { clearMask(copy); ++removed; continue; }
+      if (copy->hasAttr("frisk.tail_copy")) continue;
+      OpBuilder b(copy);
+      Value complete = fullCopyCondition(copy, b);
+      if (!complete) continue;
+      // Copies return an alias of their destination, never a fresh tile. Keep
+      // that alias outside the branch to avoid inventing a layout conversion.
+      if (copy.hasValueResult()) copy.getValueResult().replaceAllUsesWith(copy.getDst());
+      auto branch = b.create<scf::IfOp>(copy.getLoc(), complete, true);
+      branch->setAttr("frisk.block_uniform", b.getBoolAttr(true));
+      branch->setAttr("frisk.wave_uniform", b.getBoolAttr(true));
+      branch->setAttr("frisk.full_tile_io", b.getUnitAttr());
+      b.setInsertionPointToStart(&branch.getThenRegion().front());
+      auto fast = cast<CopyOp>(b.clone(*copy));
+      clearMask(fast);
+      copy->moveBefore(branch.getElseRegion().front().getTerminator());
+      copy->setAttr("frisk.tail_copy", b.getUnitAttr());
+      ++split;
+    }
+    bool bypass = bypassZeroScoreAdd && !mask_add_bypass::isProtected(kernel);
+    for (auto mask : scores) folded += foldScoreMask(mask, bypass, bypassed);
+    // Remove the now-unused pure mem_mask producers before pipeline analysis.
+    SmallVector<MemMaskOp> dead;
+    kernel.walk([&](MemMaskOp mask) { if (mask->use_empty()) dead.push_back(mask); });
+    for (auto mask : dead) mask.erase();
+    llvm::errs() << "Block IO specialization: masks-removed=" << removed
+                 << ", tail-branches=" << split << ", score-masks-folded=" << folded
+                 << ", zero-score-adds-bypassed=" << bypassed << '\n';
+  }
+};
+} // namespace
+
+std::unique_ptr<Pass> createSpecializeBlockIOPass() {
+  return std::make_unique<SpecializeBlockIOPass>();
+}
+
 LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
-  if (!kernel->hasAttr("frisk.checked_global_io") ||
-      kernel->hasAttr("frisk.checked_global_io_lowered")) return success();
+  SmallVector<MaskedIOScopeOp> scopes;
+  kernel.walk([&](MaskedIOScopeOp scope) { scopes.push_back(scope); });
+  bool legacy = kernel->hasAttr("frisk.checked_global_io");
+  if (scopes.empty() && (!legacy ||
+      kernel->hasAttr("frisk.checked_global_io_lowered"))) return success();
   SmallVector<Operation *> accesses;
   auto walk = kernel.walk([&](Operation *op) {
+    if (isa<MemMaskOp, MaskedIOScopeOp>(op)) return WalkResult::advance();
+    auto scope = op->getParentOfType<MaskedIOScopeOp>();
+    if (!legacy && !scope) return WalkResult::advance();
     if (isa<AsyncCopyGmToShmOp>(op)) {
       op->emitError("checked global IO requires synchronous copies; DMA has no logical bounds contract");
       return WalkResult::interrupt();
@@ -99,9 +614,17 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
     }
     auto type = cast<MemRefType>(a.buffer.getType());
     if (type.getMemorySpaceAsInt() != 1) return WalkResult::advance();
+    // Unresolved aliases must still be diagnosed below, rather than silently
+    // bypassing a mask because its root buffer has not been recovered.
     // Views must have been composed before this point. Checking a tile-shaped
     // alias would miss crossings into adjacent heads/batches.
     auto arg = dyn_cast<BlockArgument>(a.buffer);
+    if (scope && (a.buffer != scope.getBuffer() || type.getRank() < 2 ||
+        !scope.getMask().getDefiningOp<MemMaskOp>() ||
+        bool(a.stored) == bool(scope.getOther()))) {
+      op->emitError("masked IO scope does not match its global access");
+      return WalkResult::interrupt();
+    }
     Type valueType = a.stored ? a.stored.getType() : op->getResult(0).getType();
     auto vector = dyn_cast<VectorType>(valueType);
     if (!arg || arg.getOwner() != &kernel.getBody().front() ||
@@ -120,6 +643,7 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
     Access a = getAccess(op);
     OpBuilder b(a.op);
     Location loc = a.op->getLoc();
+    auto scope = a.op->getParentOfType<MaskedIOScopeOp>();
     if (a.map) {
       SmallVector<Value> coordinates;
       for (unsigned d = 0; d < a.map.getNumResults(); ++d)
@@ -134,7 +658,7 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
       // the final axis is handled element by element, without issuing an OOB
       // vector load and trying to mask its result afterwards.
       int64_t width = vector.getDimSize(0);
-      Value valid = inBounds(b, loc, cast<MemRefType>(a.buffer.getType()), a.indices, width);
+      Value valid = accessInBounds(b, loc, a.buffer, a.indices, scope, width);
       auto guard = b.create<scf::IfOp>(loc,
           a.stored ? TypeRange{} : TypeRange{valueType}, valid, true);
       {
@@ -154,16 +678,25 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
           indices.back() = b.create<arith::AddIOp>(loc, indices.back(), offset);
           Value scalar;
           if (a.stored) scalar = b.create<vector::ExtractOp>(loc, a.stored, lane);
-          Value value = checkedScalar(b, loc, a.buffer, indices, scalar);
+          Value value = checkedScalar(b, loc, a.buffer, indices, scalar, scope);
           if (!a.stored) packet = b.create<vector::InsertOp>(loc, value, packet, lane);
         }
         if (!a.stored) b.create<scf::YieldOp>(loc, packet);
       }
       if (!a.stored) result = guard.getResult(0);
-    } else result = checkedScalar(b, loc, a.buffer, a.indices, a.stored);
+    } else result = checkedScalar(b, loc, a.buffer, a.indices, a.stored, scope);
     if (result) a.op->getResult(0).replaceAllUsesWith(result);
     a.op->erase();
   }
+  for (auto scope : llvm::reverse(scopes)) {
+    Block &body = scope.getBody().front();
+    body.getTerminator()->erase();
+    scope->getBlock()->getOperations().splice(scope->getIterator(), body.getOperations());
+    scope.erase();
+  }
+  SmallVector<MemMaskOp> dead;
+  kernel.walk([&](MemMaskOp mask) { if (mask->use_empty()) dead.push_back(mask); });
+  for (auto mask : dead) mask.erase();
   kernel->setAttr("frisk.checked_global_io_lowered", UnitAttr::get(kernel.getContext()));
   return success();
 }
