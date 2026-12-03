@@ -1213,6 +1213,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   // Resolve complete IO tiles and isolate checked tails while launch/loop
   // bounds are still explicit, before any DMA storage or scheduling plan.
+  // Peel after lazy rebasing: the tail must carry the same O/l/m state and
+  // retain the rebasing decisions of the original recurrence.
+  if (!cpsat.enabled() && !isPipelineSched)
+    AddFuncPass(frisk::createPeelMaskedLoopTailsPass());
   auto specializeIO = frisk::createSpecializeBlockIOPass();
   if (failed(specializeIO->initializeOptions(
           std::string("bypass-zero-score-add=") + (maskAddBypass == "approx" ? "true" : "false"),
@@ -1262,6 +1266,11 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
       llvm::outs() << "\n---------- after frisk-prepare-pipeline ---------\n";
       llvm::outs().flush(); src->dump();
     }
+    // Full-tile IO guards for invariant operands belong in the preheader.
+    // Expose their register-valued computations before planning K/V streams.
+    if (retainFragmentWords && !isPipelineSched)
+      pipelinePM.addNestedPass<func::FuncOp>(
+          frisk::createHoistInvariantBlockInputsPass(retainFragmentWords));
     auto storage = mlir::pipeline::createMultiVersionBufferPass();
     if (failed(storage->initializeOptions(
             std::string("slots=") + std::to_string(autoPipelineSlots) +

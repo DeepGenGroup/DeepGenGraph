@@ -1,6 +1,7 @@
 #include "CheckedGlobalIO.h"
 #include "Conversion/FriskToBase/Passes.h"
 #include "Conversion/MaskAddBypass.h"
+#include "Analysis/ScheduleAttrs.h"
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -9,7 +10,9 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/IR/IRMapping.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/ADT/DenseSet.h"
 #include <algorithm>
 #include <optional>
 
@@ -399,6 +402,109 @@ LogicalResult materializeCopyMasks(func::FuncOp kernel) {
 }
 
 namespace {
+// Isolate a partial final iteration before copy specialization introduces
+// per-copy branches. Keep the actual allocation sizes, strides and masks;
+// only the main loop's IV range becomes smaller and provably all-valid.
+struct PeelMaskedLoopTailsPass
+    : PassWrapper<PeelMaskedLoopTailsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PeelMaskedLoopTailsPass)
+  StringRef getArgument() const final { return "frisk-peel-masked-loop-tails"; }
+  StringRef getDescription() const final {
+    return "Peel static partial masked-copy iterations with exact SSA state handoff";
+  }
+  void runOnOperation() override {
+    SmallVector<affine::AffineForOp> loops;
+    getOperation().walk([&](affine::AffineForOp loop) {
+      if (loop->getBlock() == &getOperation().front()) loops.push_back(loop);
+    });
+    unsigned peeled = 0;
+    for (auto loop : loops) {
+      if (!loop.hasConstantBounds() || hasAnyScheduleAttr(loop) ||
+          loop->hasAttr("frisk.pipeline_hint") || loop->hasAttr("frisk.peeled_tail")) continue;
+      int64_t lo = loop.getConstantLowerBound(), hi = loop.getConstantUpperBound();
+      int64_t span, step = loop.getStepAsInt();
+      if (step <= 0 || llvm::SubOverflow(hi, lo, span) || span <= step || span % step == 0)
+        continue;
+      int64_t tail = hi - span % step;
+      bool masked = false, scheduled = false;
+      loop.walk([&](Operation *op) {
+        scheduled |= hasAnyScheduleAttr(op);
+        if (auto mask = dyn_cast<MemMaskOp>(op)) {
+          auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+          auto isTailAxis = [&](Value origin, Value limit, int64_t extent) {
+            auto c = limit.getDefiningOp<arith::ConstantIndexOp>();
+            return origin == loop.getInductionVar() && c && c.value() == hi && extent == step;
+          };
+          masked |= isTailAxis(mask.getRowOrigin(), mask.getRowLimit(), shape[0]) ||
+                    isTailAxis(mask.getColOrigin(), mask.getColLimit(), shape[1]);
+        }
+      });
+      if (!masked || scheduled) continue;
+
+      // Preserve the main loop's writeback contract: layout sinking recognizes
+      // its whole-vector copies and retains native MMA accumulators across the
+      // backedge. Only the peeled copy needs explicit SSA because its carrier
+      // is now an OpResult. Refuse nested/partial/multiple updates rather than
+      // guessing how to snapshot them.
+      DenseSet<Operation *> updates;
+      DenseSet<Value> destinations;
+      bool valid = true;
+      auto topInBody = [&](Operation *op) {
+        while (op && op->getBlock() != loop.getBody()) op = op->getParentOp();
+        return op;
+      };
+      loop.walk([&](CopyOp copy) {
+        auto arg = dyn_cast<BlockArgument>(copy.getDst());
+        if (!arg || arg.getOwner() != loop.getBody()) return;
+        auto type = dyn_cast<VectorType>(arg.getType());
+        auto source = dyn_cast<ShapedType>(copy.getSrc().getType());
+        auto map = copy.getOffsetMap();
+        auto rank = map.getNumResults() == 1
+            ? dyn_cast<AffineConstantExpr>(map.getResult(0)) : AffineConstantExpr{};
+        if (!type || arg.getArgNumber() == 0 || copy.hasValueResult() || copy.getMask() ||
+            copy->getBlock() != loop.getBody() || !source || source.getShape() != type.getShape() ||
+            source.getElementType() != type.getElementType() || map.getNumInputs() ||
+            !rank || rank.getValue() != type.getRank() || !destinations.insert(arg).second) {
+          valid = false; return;
+        }
+        for (Operation *user : arg.getUsers())
+          if (!topInBody(user)) valid = false;
+        updates.insert(copy);
+      });
+      if (!valid) continue;
+      // Snapshot original external uses before cloning the tail, which itself
+      // must continue to consume the main loop's results.
+      SmallVector<OpOperand *> uses;
+      for (Value result : loop.getResults())
+        for (OpOperand &use : result.getUses()) uses.push_back(&use);
+      OpBuilder b(loop);
+      b.setInsertionPointAfter(loop);
+      IRMapping mapping;
+      mapping.map(loop.getInductionVar(), b.create<arith::ConstantIndexOp>(loop.getLoc(), tail));
+      mapping.map(loop.getRegionIterArgs(), loop.getResults());
+      for (Operation &op : loop.getBody()->without_terminator()) {
+        if (updates.contains(&op)) {
+          auto copy = cast<CopyOp>(op);
+          Value next = b.create<CastOp>(copy.getLoc(), copy.getDst().getType(),
+                                       mapping.lookupOrDefault(copy.getSrc()));
+          mapping.map(copy.getDst(), next);
+        } else {
+          b.clone(op, mapping);
+        }
+      }
+      auto yield = cast<affine::AffineYieldOp>(loop.getBody()->getTerminator());
+      for (OpOperand *use : uses) {
+        unsigned index = cast<OpResult>(use->get()).getResultNumber();
+        use->set(mapping.lookupOrDefault(yield.getOperand(index)));
+      }
+      loop.setConstantUpperBound(tail);
+      loop->setAttr("frisk.peeled_tail", b.getUnitAttr());
+      ++peeled;
+    }
+    llvm::errs() << "Masked loop tails: " << peeled << " iterations peeled\n";
+  }
+};
+
 void clearMask(CopyOp copy) {
   copy.getOtherMutable().clear();
   copy.getMaskMutable().clear();
@@ -607,6 +713,10 @@ struct SpecializeBlockIOPass
 
 std::unique_ptr<Pass> createSpecializeBlockIOPass() {
   return std::make_unique<SpecializeBlockIOPass>();
+}
+
+std::unique_ptr<Pass> createPeelMaskedLoopTailsPass() {
+  return std::make_unique<PeelMaskedLoopTailsPass>();
 }
 
 LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {

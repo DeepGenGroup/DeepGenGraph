@@ -320,6 +320,9 @@ bool kind(Operation *op, StringRef name) {
 
 // No unknown execution-mask changes. Ordinary reads may supply x, but do not
 // establish uniformity of alpha. mask_frag's predicate region is scalar-only.
+// Checked IO is a scoped memory operation, not a persistent execution-mask
+// change. Walk its contents as usual; Proof::control still rejects recurrences
+// nested inside such a scope, and loaded values do not prove uniformity.
 bool safeFunction(func::FuncOp function, unsigned wave) {
   if (mask_add_bypass::isProtected(function)) return false;
   auto conflict = [&](StringRef features) {
@@ -346,7 +349,9 @@ bool safeFunction(func::FuncOp function, unsigned wave) {
       if (!isa<LoadFragOp, StoreFragOp, ExtractFragOp, InsertFragOp, PackFragOp,
                UnpackFragOp, GemmFragOp, ElementwiseFragOp, BroadcastFragOp,
                ReduceFragOp, LaneReduceFragOp, WaveAnyOp, ConvertLayoutFragOp, MaskFragOp,
-               MaskYieldOp, ToThreadTileOp, FromThreadTileOp>(op) &&
+               MaskYieldOp, MemMaskOp, MaskedIOScopeOp,
+               ToThreadTileOp, FromThreadTileOp>(op) &&
+          !(isa<EndOp>(op) && isa<MaskedIOScopeOp>(op->getParentOp())) &&
           name != "gpu.thread_id" && name != "gpu.block_id" && name != "gpu.block_dim" &&
           name != "gpu.grid_dim" && name != "gpu.lane_id" && name != "gpu.barrier" &&
           name != "frisk.sync_threads_in_block" &&
@@ -355,7 +360,8 @@ bool safeFunction(func::FuncOp function, unsigned wave) {
           name != "frisk.buffer_view") safe = false;
     }
     if (op->getNumRegions() && op != function &&
-        !isa<affine::AffineForOp, scf::ForOp, affine::AffineIfOp, scf::IfOp, MaskFragOp>(op))
+        !isa<affine::AffineForOp, scf::ForOp, affine::AffineIfOp, scf::IfOp,
+             MaskFragOp, MaskedIOScopeOp>(op))
       safe = false;
   });
   return safe;

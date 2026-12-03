@@ -154,6 +154,25 @@ def main():
     opaque = fixture().replace('%sum =', 'func.call @opaque() : () -> ()\n%sum =')
     opaque = 'func.func private @opaque()\n' + opaque
     assert transform(opaque) == run([TOOL], opaque)
+    # Checked IO before/after a recurrence reconverges and must not disable
+    # deferral in the whole function. Unknown effects inside remain rejected.
+    checked_io = '''
+    %buffer = memref.alloca() : memref<1x1xf32>
+    %valid = frisk.mem_mask(%tid, %c0, %c1, %c1) : tensor<1x1xi1>
+    frisk.masked_io(%buffer, %valid, %c0, %c0) : (memref<1x1xf32>, tensor<1x1xi1>, index, index) -> () {
+      memref.store %factor, %buffer[%c0, %c0] : memref<1x1xf32>
+    }
+    '''
+    for anchor in ('%result:', '%r0 ='):
+        source = fixture()
+        assert anchor in source
+        guarded = source.replace(anchor, checked_io + anchor, 1)
+        result = transform(guarded)
+        assert 'frisk.lane_reduce_frag' in result
+        assert transform(result) == result
+        bad = guarded.replace('memref.store %factor', 'func.call @opaque() : () -> ()\nmemref.store %factor')
+        bad = 'func.func private @opaque()\n' + bad
+        assert transform(bad) == run([TOOL], bad)
     assert 'wave-size must be' in run([TOOL, PASS + 'wave-size=16'], fixture(), ok=False)
 
     # Unweighted sums and ordinary block barriers do not prevent the rewrite.

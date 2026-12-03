@@ -85,7 +85,10 @@ static bool uniform(Value v, func::FuncOp f, unsigned depth = 0) {
   if (op->hasTrait<OpTrait::ConstantLike>() ||
       isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp, memref::AllocOp>(op))
     return true;
-  if (op->getNumRegions() || !isPure(op) ||
+  // Uniformity does not require speculative execution: e.g. the workgroup
+  // remapping divisor is dynamic but identical in every lane. Address motion
+  // independently checks speculatability before cloning loop-local expressions.
+  if (op->getNumRegions() || !isMemoryEffectFree(op) ||
       !(isa<affine::AffineApplyOp, ViewLikeOpInterface, memref::CastOp>(op) ||
         op->getName().getDialectNamespace() == "arith")) return false;
   return llvm::all_of(op->getOperands(), [&](Value x) { return uniform(x, f, depth + 1); });

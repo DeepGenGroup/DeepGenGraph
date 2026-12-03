@@ -29,6 +29,7 @@
 // ===========================================================================
 #include "Conversion/FriskToBase/Passes.h"
 #include "Analysis/LivelinessAnalyze.h"
+#include "Analysis/ScheduleAttrs.h"
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -36,10 +37,12 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <limits>
+#include <functional>
 #include <optional>
 
 namespace mlir::frisk {
@@ -175,8 +178,21 @@ static bool immutableSource(Loop loop, Value source, AliasAnalysis &aa) {
   loop.walk([&](Operation *op) {
     if (!safe || op == loop.getOperation()) return;
     if (isa<gpu::BarrierOp, WaitBufferReadyOp>(op)) return;
+    // Block computed tiles (including GEMM) return fresh values; historical
+    // unqualified MemWrite effects do not denote a write through an operand.
+    if (op->hasTrait<ComputedTile>()) return;
+    if (auto reduce = dyn_cast<ReduceOp>(op)) {
+      auto alloc = reduce.getDst().getDefiningOp<AllocBufferOp>();
+      if (!space(reduce.getDst(), 3) && (!alloc || space(reduce.getDst(), 1))) safe = false;
+      return;
+    }
     if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op)) {
       if (!space(copy.getDst(), 3)) safe = false;
+      return;
+    }
+    if (auto copy = dyn_cast<CopyOp>(op)) {
+      // Register carriers and explicit LDS cannot modify global inputs.
+      if (!isa<VectorType>(copy.getDst().getType()) && !space(copy.getDst(), 3)) safe = false;
       return;
     }
     if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>()) return;
@@ -330,6 +346,106 @@ struct Candidate {
   }
 };
 
+// A uniform full/tail IO choice for an invariant operand can be executed once
+// before the loop, including its checked fallback. Move the computed scaling
+// tile with it so fragment conversion produces register values in the
+// preheader, not a long-lived LDS operand read on every iteration.
+class HoistInvariantBlockInputsPass
+    : public PassWrapper<HoistInvariantBlockInputsPass, OperationPass<func::FuncOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HoistInvariantBlockInputsPass)
+  HoistInvariantBlockInputsPass(unsigned words = 32) : maxWords(words) {}
+  StringRef getArgument() const final { return "frisk-hoist-invariant-block-inputs"; }
+  StringRef getDescription() const final { return "Retain guarded invariant input tiles before pipeline planning"; }
+  void runOnOperation() override {
+    auto f = getOperation();
+    auto threads = f->getAttrOfType<IntegerAttr>("thread_num");
+    if (!maxWords || f.isExternal() || !threads || threads.getInt() <= 0) return;
+    auto warps = f->getAttrOfType<DenseI64ArrayAttr>("frisk.block_warps");
+    // Matrix-A values are replicated along the N wave axis. Only the Mx1
+    // placement currently has the exact distributed budget used below.
+    if (!warps || warps.size() != 2 || warps[1] != 1 || threads.getInt() % 64 ||
+        warps[0] != threads.getInt() / 64) return;
+    unsigned count = 0;
+    for (auto loop : f.front().getOps<Loop>()) {
+      if (!nonempty(loop) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
+          !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;
+      unsigned used = 0;
+      SmallVector<scf::IfOp> guards;
+      for (auto guard : loop.getBody()->getOps<scf::IfOp>())
+        if (guard->hasAttr("frisk.full_tile_io")) guards.push_back(guard);
+      for (auto guard : guards) {
+        if (guard.getNumResults() || guard.getElseRegion().empty() ||
+            getControlUniformity(guard.getCondition()) != ControlUniformity::Workgroup) continue;
+        auto &yes = guard.getThenRegion().front();
+        auto &no = guard.getElseRegion().front();
+        if (yes.getOperations().size() != 3 || no.getOperations().size() != 2) continue;
+        auto copy = dyn_cast<AsyncCopyGmToShmOp>(yes.front());
+        auto wait = dyn_cast<WaitBufferReadyOp>(*std::next(yes.begin()));
+        auto fallback = dyn_cast<CopyOp>(no.front());
+        if (!copy || !wait || !fallback || wait.getToken() != copy.getToken() ||
+            !copy.getToken().hasOneUse() || fallback.hasValueResult() ||
+            fallback.getSrc() != copy.getSrc() || fallback.getDst() != copy.getDst()) continue;
+        auto storage = copy.getDst().getDefiningOp<AllocBufferOp>();
+        auto shape = dyn_cast<MemRefType>(copy.getDst().getType());
+        if (!storage || storage->getBlock() != loop.getBody() || !shape ||
+            !shape.hasStaticShape() || !space(copy.getSrc(), 1) || !space(copy.getDst(), 3)) continue;
+        // Restrict the retained cut to one elementwise scaling result consumed
+        // as matrix A. The register budget is then the tile's exact bit size
+        // distributed across threads, with no extra escaping aliases.
+        MulOp scale;
+        bool valid = true;
+        for (Operation *user : storage->getUsers()) {
+          if (user == copy || user == fallback) continue;
+          auto mul = dyn_cast<MulOp>(user);
+          if (!mul || scale || mul->getBlock() != loop.getBody() ||
+              !guard->isBeforeInBlock(mul) || mul.getLhs() != storage.getResult() ||
+              !mul.getRhs().getType().isIntOrFloat()) { valid = false; break; }
+          scale = mul;
+        }
+        if (!valid || !scale || scale->use_empty()) continue;
+        auto retainedType = dyn_cast<ShapedType>(scale.getResult().getType());
+        if (!retainedType || !retainedType.hasStaticShape() ||
+            retainedType.getShape() != shape.getShape() ||
+            retainedType.getElementType() != shape.getElementType()) continue;
+        for (OpOperand &use : scale->getUses()) {
+          auto gemm = dyn_cast<GemmOp>(use.getOwner());
+          if (!gemm || use.getOperandNumber() != 0 || gemm->getBlock() != loop.getBody()) valid = false;
+        }
+        uint64_t bits = uint64_t(shape.getNumElements()) * shape.getElementTypeBitWidth();
+        uint64_t divisor = uint64_t(threads.getInt()) * 32;
+        if (!valid || bits % divisor || bits / divisor > maxWords - used) continue;
+        AliasAnalysis aa(f);
+        if (!immutableSource(loop, copy.getSrc(), aa)) continue;
+        llvm::SmallPtrSet<Operation *, 32> selected, visiting;
+        std::function<bool(Operation *)> select = [&](Operation *op) {
+          if (selected.contains(op)) return true;
+          if (!op || op->getBlock() != loop.getBody() || !visiting.insert(op).second ||
+              hasAnyScheduleAttr(op)) return false;
+          if (op != guard && op != storage && op != scale &&
+              (op->getNumRegions() || !isMemoryEffectFree(op))) return false;
+          for (Value v : captures(op)) {
+            if (!inside(v, loop)) continue;
+            if (!select(v.getDefiningOp())) return false;
+          }
+          visiting.erase(op); selected.insert(op); return true;
+        };
+        if (!select(guard) || !select(scale)) continue;
+        for (Operation &op : llvm::make_early_inc_range(*loop.getBody()))
+          if (selected.contains(&op)) op.moveBefore(loop);
+        used += bits / divisor;
+        ++count;
+      }
+      if (used) loop->setAttr("frisk.retained_words", IntegerAttr::get(
+          IntegerType::get(&getContext(), 32), used));
+    }
+    llvm::errs() << "Invariant block inputs: " << count << " guarded tiles retained; budget "
+                 << maxWords << " words/thread\n";
+  }
+private:
+  unsigned maxWords;
+};
+
 class RetainInvariantFragments
     : public impl::RetainInvariantFragmentsBase<RetainInvariantFragments> {
 public:
@@ -383,5 +499,8 @@ std::unique_ptr<Pass> createRetainInvariantFragmentsPass(unsigned maxWords) {
   RetainInvariantFragmentsOptions options;
   options.maxWords = maxWords;
   return std::make_unique<RetainInvariantFragments>(options);
+}
+std::unique_ptr<Pass> createHoistInvariantBlockInputsPass(unsigned maxWords) {
+  return std::make_unique<HoistInvariantBlockInputsPass>(maxWords);
 }
 } // namespace mlir::frisk

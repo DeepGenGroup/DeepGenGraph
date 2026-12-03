@@ -126,6 +126,21 @@ def main():
         for threads, stages, rounds in [(64,2,1),(128,3,1),(256,4,2),(512,5,1),(1024,2,1)]:
             check(fixture(threads, stages, rounds), stages=stages, size=threads*16*rounds)
         base = fixture()
+        # Workgroup remapping may divide by a dynamic, uniform group width.
+        # Its already-evaluated descriptor is uniform even though division is
+        # not speculatable. Keep loop-local address-motion checks independent.
+        remap = base.replace('%out: memref<4xi32, 1>',
+                             '%out: memref<4xi32, 1>, %width: index')
+        address = ('%quot = arith.divui %width, %width : index\n'
+                   '%rem = arith.remui %c0, %width : index\n'
+                   '%row = arith.addi %quot, %rem : index\n')
+        remap = remap.replace('affine.for %iv', address + 'affine.for %iv')
+        remap = remap.replace('%gm[1, 0]', '%gm[%row, 0]').replace('offset: 512>', 'offset: ?>')
+        result, log = run(remap)
+        assert 'Shared memory pipeline: stages=' in log, log
+        assert run(result)[0] == result
+        check(remap.replace('%width, %width', '%width, %tid'), False)
+        check(remap.replace(address, '').replace('%src1 =', address + '%src1 ='), False)
         unit = args.optimizer.parent/'SharedExecutionPlanTest'
         path.write_text(base)
         result = subprocess.run([str(unit), str(path)], text=True, capture_output=True)

@@ -206,6 +206,12 @@ class LLVMWorkgroupModel:
             return np.fmax(args[0], args[1])
         if name.startswith('llvm.smin.'):
             return np.minimum(args[0], args[1])
+        if name.startswith('llvm.umin.'):
+            bits = int(name.rsplit('i', 1)[1])
+            a, b = (x.astype(np.uint64) for x in args)
+            if bits < 64:
+                a, b = a % (1 << bits), b % (1 << bits)
+            return np.minimum(a, b).astype(np.int64)
         if name == 'llvm.amdgcn.ballot.i64':
             result = np.zeros(self.t,dtype=np.uint64)
             for wave in range(self.t//64):
@@ -283,6 +289,9 @@ class LLVMWorkgroupModel:
             return
         if op == 'fence':
             return
+        if op == 'freeze':
+            # Concrete model inputs contain no poison or undef scalar values.
+            return self.typed(body)
         if op in ('ptrtoint', 'inttoptr', 'sext', 'zext', 'trunc', 'fptrunc', 'bitcast'):
             src, dst = body.split(' to ')
             ty, _ = self.parse_type(src)

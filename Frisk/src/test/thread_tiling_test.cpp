@@ -114,6 +114,8 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::frisk::createReorderWorkgroupsPass(); });
   mlir::registerPass([] { return mlir::frisk::createTileAttentionPass(); });
   mlir::registerPass([] { return mlir::frisk::createSpecializeBlockIOPass(); });
+  mlir::registerPass([] { return mlir::frisk::createPeelMaskedLoopTailsPass(); });
+  mlir::registerPass([] { return mlir::frisk::createHoistInvariantBlockInputsPass(32); });
   mlir::registerPass([] { return mlir::frisk::createBlockLazySoftmaxBasePass(); });
   mlir::registerPass([] { return mlir::frisk::createBlockMaskAddBypassPass(); });
   mlir::PassRegistration<TestShmReusePass>();
