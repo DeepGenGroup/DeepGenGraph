@@ -4,6 +4,8 @@
 #include "ThreadScheduleUtils.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Matchers.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <functional>
 
@@ -40,6 +42,17 @@ bool matchPacket(arith::TruncFOp cast, Packet &packet) {
   return true;
 }
 
+bool rowSumShuffle(Operation *op) {
+  auto shuffle = dyn_cast<gpu::ShuffleOp>(op);
+  if (!shuffle || shuffle.getMode() != gpu::ShuffleMode::XOR ||
+      !shuffle.getValue().getType().isF32() || !shuffle.getValid().use_empty())
+    return false;
+  APInt offset, width;
+  return matchPattern(shuffle.getOffset(), m_ConstantInt(&offset)) &&
+         matchPattern(shuffle.getWidth(), m_ConstantInt(&width)) &&
+         width == 64 && (offset == 16 || offset == 32);
+}
+
 bool reductionNode(Operation *op) {
   // The lane-local recurrence is still wrapped in vector<1xf32> here.
   // Treating its broadcast/add as fixed forces every exp2 feeding the row sum
@@ -49,17 +62,29 @@ bool reductionNode(Operation *op) {
     if (auto vector = dyn_cast<VectorType>(type)) type = vector.getElementType();
     return type.isF32();
   }
-  return isa<vector::ExtractOp, vector::InsertOp, vector::FromElementsOp,
+  return rowSumShuffle(op) || isa<vector::ExtractOp, vector::InsertOp, vector::FromElementsOp,
              vector::BroadcastOp, vector::ShapeCastOp>(op);
+}
+// Checked tail loads reconverge in this block. Keep the entire conditional
+// fixed, including its nested loads and predicates. No loops, calls, guards,
+// collectives or early exits are admitted inside it.
+bool checkedLoadIf(Operation *op) {
+  if (!isa<scf::IfOp>(op)) return false;
+  return !op->walk([&](Operation *nested) {
+    if (isa<scf::IfOp, scf::YieldOp, memref::LoadOp, vector::LoadOp>(nested) ||
+        pure(nested)) return WalkResult::advance();
+    return WalkResult::interrupt();
+  }).wasInterrupted();
 }
 bool knownFixed(Operation *op) {
   if (op->hasTrait<OpTrait::IsTerminator>()) return true;
   if (crossIterationIssue(op)) return true;
+  if (checkedLoadIf(op)) return true;
   if (op->getNumRegions()) return false;
   if (pure(op) || mma(op)) return true;
   if (isScheduleBarrier(op)) return true;
   if (isa<LDSLoadOp, ReadMatrixFromShmOp, gpu::BarrierOp,
-          SyncThreadsInBlockOp, gpu::ShuffleOp>(op)) return true;
+          SyncThreadsInBlockOp, gpu::ShuffleOp, vector::StoreOp>(op)) return true;
   StringRef name = op->getName().getStringRef();
   if (name == "frisk.async_copy_gm_to_shm" || name == "frisk.wait_buffer_ready") return true;
   return false;
@@ -68,10 +93,12 @@ bool knownFixed(Operation *op) {
 bool preservesFixedSchedule(ArrayRef<Operation *> original,
                             ArrayRef<Operation *> order,
                             const llvm::SmallPtrSetImpl<Operation *> &moving) {
-  // Refining an LDS/MMA plan must not move a read, MMA, DMA, wait, collective,
-  // control-flow operation or guard. Only the proven pure softmax/sum DAG can
-  // cross the boundaries whose producer explicitly permits this composition.
-  if (!llvm::all_of(moving, [](Operation *op) { return pure(op); })) return false;
+  // Only the register softmax/sum DAG moves. Row-sum shuffles stay in the same
+  // block with the same participating lanes; checked loads always reconverge
+  // and cannot contain collectives or exits. Memory, MMA and guards stay fixed.
+  if (!llvm::all_of(moving, [](Operation *op) {
+        return pure(op) || rowSumShuffle(op);
+      })) return false;
   Ops oldFixed, newFixed, oldBoundaries, newBoundaries;
   auto collect = [&](ArrayRef<Operation *> ops, Ops &fixed, Ops &boundaries) {
     for (Operation *op : ops) {
@@ -112,8 +139,8 @@ unsigned schedule(Block &block, SoftmaxFragmentMode mode) {
     work.push_back(packet.exp);
     for (Operation *user : packet.packed->getUsers()) last = std::max(last, index[user]);
   }
-  // Follow only existing register sum edges and vector wrappers, never a PHI,
-  // collective, conversion to half, or unrelated producer.
+  // Follow the existing sum DAG, including its full-wave XOR row reduction.
+  // No reassociation, PHI, half conversion or region crossing is permitted.
   for (unsigned n = 0; n < work.size(); ++n)
     for (Operation *user : work[n]->getUsers())
       if (user->getBlock() == &block && !moving.contains(user) &&

@@ -124,7 +124,8 @@ def integration(source):
         diagnostic = log.read_text()
         assert result.returncode == 0, diagnostic[-12000:]
         for marker in ['Masked loop tails: 1 iterations peeled', 'Invariant block inputs: 4 guarded tiles retained',
-                       'V double buffer: 4 slices', 'Cross BN K0 plan: buffer=', '16 fragments, mode=pv',
+                       'V double buffer: 4 slices', 'Cross BN K0 plan: buffer=', '32 fragments, mode=pv',
+                       'Rebased loop-result layouts: 4 native accumulator handoffs',
                        '2 states, 4 loop shuffles deferred']:
             assert marker in diagnostic, marker
         subprocess.run(['/data2/xsl/install/bin/opt', '-passes=verify', '-disable-output', str(out)], check=True)
@@ -206,6 +207,20 @@ def check_steady_loop(blocks):
     assert body.count('v_mmac_f32') == 256
     assert body.count('call void @llvm.amdgcn.s.barrier') == 8
     print('PASS steady loop: 4 shuffles, 256 MMA, 8 barriers', flush=True)
+    outside = '\n'.join('\n'.join(lines) for k, lines in blocks.items() if k not in loop)
+    # Four loop-exit sum shuffles, four tail max + four tail sum shuffles,
+    # and 64 final-output exchanges. No native/public/native O round-trip.
+    assert outside.count('@llvm.amdgcn.ds.bpermute') == 76
+    print('PASS tail/output: 76 shuffles; 128 redundant O exchanges removed', flush=True)
+    lines = outside.splitlines()
+    mmas = [i for i, line in enumerate(lines) if 'v_mmac_f32' in line]
+    assert len(mmas) == 256  # 128 QK + 128 PV in the peeled tile.
+    # Two alpha exponents plus one four-element weight packet precede PV.
+    # Counting the pass marker alone would miss eager row-sum dependencies
+    # that force all 64 weight exponents ahead of the first PV instruction.
+    assert sum('@llvm.amdgcn.exp2.f32' in line
+               for line in lines[mmas[127]:mmas[128]]) == 6
+    print('PASS tail softmax: first PV follows 4 weight exponents, not 64', flush=True)
 
 
 if __name__ == '__main__':

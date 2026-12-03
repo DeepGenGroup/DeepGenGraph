@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / 'build/test/ThreadTilingTest'
+ROOT = Path(__file__).resolve().parents[3]
+TOOL = ROOT / 'build/src/test/ThreadTilingTest'
 LLVM = Path('/data2/xsl/install/bin')
 MAIN = '--frisk-thread-prefetch-paired-lds=distance='
 TAIL = '--frisk-thread-prefetch-paired-lds-tail=distance='
@@ -106,6 +106,31 @@ def graph(text):
         elif re.match(r'\s*return ', line):
             returns.append(re.sub(r'%\w+', resolve, line.strip()))
     return mmas, returns
+
+
+def checked_tail(boundary='', shuffle_width=64, capture=False):
+    source = softmax(wrapped_sum=True, boundary='''
+      %i = arith.constant 0 : index
+      %condition = arith.cmpi eq, %i, %i : index
+      %loaded = scf.if %condition -> (vector<4xf16>) {
+        %v = vector.load %sm[%i] : memref<64xf16, 3>, vector<4xf16>
+        scf.yield %v : vector<4xf16>
+      } else {
+        scf.yield %b : vector<4xf16>
+      }
+      vector.store %loaded, %sm[%i] : memref<64xf16, 3>, vector<4xf16>
+      ''' + boundary).replace('%b: vector<4xf16>',
+                             '%sm: memref<64xf16, 3>, %b: vector<4xf16>')
+    source = source.replace('%sum = vector.broadcast %r3', f'''
+      %offset = arith.constant 16 : i32
+      %width = arith.constant {shuffle_width} : i32
+      %shuffled, %valid = gpu.shuffle xor %r3, %offset, %width : f32
+      %row = arith.addf %r3, %shuffled : f32
+      %sum = vector.broadcast %row''')
+    if capture:
+        source = source.replace('scf.yield %v :',
+            '%nested = arith.addf %r3, %r3 : f32\n        scf.yield %v :')
+    return source
 
 
 def export(source):
@@ -236,6 +261,27 @@ def main():
     assert run(result, SOFT+'pv') == result
     export(result)
 
+    # A peeled tail has checked loads between softmax and PV, and a final
+    # full-wave row sum. Preserve its entire FP DAG while streaming exp/PV.
+    source = run(checked_tail())
+    result = run(source, SOFT+'pv')
+    assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
+    assert result.index('vector.store') < result.index('math.exp2')
+    assert result.index('gpu.shuffle') > result.rindex('math.exp2')
+    assert result.count('gpu.shuffle') == source.count('gpu.shuffle') == 1
+    assert result.count('scf.if') == source.count('scf.if') == 1
+    assert run(result, SOFT+'pv') == result
+    export(result)
+    # Unknown nested effects, captured moving values and hard guards must
+    # not be bypassed; unrecognized collectives keep their original position.
+    for source in (checked_tail(capture=True),
+                   checked_tail(boundary='frisk.sched_barrier'),
+                   checked_tail().replace('%v = vector.load',
+                       'func.call @unknown() : () -> ()\n        %v = vector.load')):
+        assert run(source, SOFT+'pv') == run(source)
+    result = run(checked_tail(shuffle_width=32), SOFT+'pv')
+    assert result.index('gpu.shuffle') < result.index('v_mmac_f32')
+
     # Compose the real MMA scheduler with softmax scheduling. Its generated
     # guards protect the fixed MMA/memory order, not an unfinished exp2 schedule.
     # Previously those guards made the entire softmax pass silently do nothing.
@@ -289,7 +335,7 @@ def main():
     source = softmax(boundary='frisk.sched_barrier {frisk.memory_mma_guard}\n'
                              'func.call @unknown() : () -> ()')
     assert run(source, SOFT+'pv') == run(source)
-    legacy = ROOT / 'build/test/LegacyLLVMExportTest'
+    legacy = ROOT / 'build/src/test/LegacyLLVMExportTest'
     for option in ('--k-lds-prefetch=8', '--k-tail-prefetch=4', '--softmax-fragments=pv',
                    '--k-lds-prefetch=0', '--k-tail-prefetch=0', '--softmax-fragments=off'):
         p = subprocess.run([str(legacy), option], capture_output=True, text=True)

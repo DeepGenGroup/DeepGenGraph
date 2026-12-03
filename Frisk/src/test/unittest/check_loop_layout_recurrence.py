@@ -51,6 +51,37 @@ def reduction_body(ir):
     raise AssertionError('unclosed loop')
 
 
+def rebased_tail(extra_use=False, divergent=False):
+    extra = ('frisk.copy %r to %out [affine_map<() -> (2)>] : '
+             'vector<64x64xf32>, memref<64x64xf32, 1>' if extra_use else '')
+    condition = ('%tid = gpu.thread_id x\n %c0 = arith.constant 0 : index\n'
+                 '%cond = arith.cmpi eq, %tid, %c0 : index' if divergent else
+                 '%cond = arith.constant true')
+    return f'''func.func @tail(%a: memref<64x32xf16, 3>, %b: memref<32x64xf16, 3>,
+        %out: memref<64x64xf32, 1>) attributes {{thread_num = 128 : i32}} {{
+      %z = arith.constant dense<0.0> : vector<64x64xf32>
+      %alpha = arith.constant dense<0.5> : vector<64x1xf32>
+      {condition}
+      %r = affine.for %k = 0 to 5 iter_args(%acc = %z) -> vector<64x64xf32> {{
+        %seed = frisk.cast %acc : vector<64x64xf32> -> memref<64x64xf32>
+        %g = frisk.gemm(%a, %b, %seed) {{transA = false, transB = false}} : memref<64x32xf16, 3>, memref<32x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+        frisk.copy %g to %acc [affine_map<() -> (2)>] : memref<64x64xf32>, vector<64x64xf32>
+        affine.yield %acc : vector<64x64xf32>
+      }}
+      {extra}
+      %s = scf.if %cond -> (memref<64x64xf32>) {{
+        %scaled = frisk.mul %r, %alpha : vector<64x64xf32>, vector<64x1xf32> -> memref<64x64xf32>
+        scf.yield %scaled : memref<64x64xf32>
+      }} else {{
+        %bypass = frisk.cast %r : vector<64x64xf32> -> memref<64x64xf32>
+        scf.yield %bypass : memref<64x64xf32>
+      }} {{frisk.block_tile_if, frisk.lazy_rebase}}
+      %g = frisk.gemm(%a, %b, %s) {{transA = false, transB = false}} : memref<64x32xf16, 3>, memref<32x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+      frisk.copy %g to %out [affine_map<() -> (2)>] : memref<64x64xf32>, memref<64x64xf32, 1>
+      return
+    }}'''
+
+
 def main():
     tool = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent / 'build/test/ThreadTilingTest'
     tiling = [tool, '--convert-friskbase-to-thread', '--finalize-thread-tiling', '--verify-each']
@@ -61,6 +92,18 @@ def main():
         fallback = run(tiling, recurrence_fixture(**options))
         assert 'gpu.shuffle' in reduction_body(fallback), str(options) + fallback
     print('PASS loop-result layout conversion and nonuniform/multi-use fallbacks')
+    tail = run(tiling, rebased_tail())
+    assert 'gpu.shuffle' not in reduction_body(tail)
+    # Only the final output boundary remains; no exchange before tail PV.
+    first_tail = tail.index('scf.if')
+    assert 'gpu.shuffle' not in tail[:first_tail]
+    final_mma = tail.rindex('frisk.warp_mma_rr')
+    assert 'gpu.shuffle' not in tail[first_tail:final_mma]
+    assert 'gpu.shuffle' in tail[final_mma:]
+    for options in ({'extra_use': True}, {'divergent': True}):
+        fallback = run(tiling, rebased_tail(**options))
+        assert 'gpu.shuffle' in fallback[:fallback.index('scf.if')], options
+    print('PASS rebased native tail handoff; extra reader and divergent rebase fallbacks')
 
 
 if __name__ == '__main__':

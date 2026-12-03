@@ -1335,6 +1335,129 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
   }
 }
 
+// The peeled epilogue consumes the loop's accumulator through the same
+// wave-uniform rebase as a regular iteration. Cancel its public/native
+// round-trip across that rebase, retaining the final GEMM's public boundary.
+// Prove both layouts and alpha's row projection before changing any analysis
+// entries; extra reads or a lane-divergent rebase keep the original contract.
+static void foldRebasedLoopResultLayouts(func::FuncOp kernel, LowerInfoMap &infos) {
+  auto threads = kernel->getAttrOfType<IntegerAttr>("thread_num");
+  if (!threads) return;
+  SmallVector<frisk::ConvertLayoutOp> seeds;
+  kernel.walk([&](frisk::GemmOp gemm) {
+    if (auto seed = gemm.getAcc().getDefiningOp<frisk::ConvertLayoutOp>())
+      seeds.push_back(seed);
+  });
+  unsigned folded = 0;
+  for (auto seed : seeds) {
+    if (!seed->hasOneUse()) continue;
+    Value state = seed.getMemref();
+    auto conditional = state.getDefiningOp<scf::IfOp>();
+    if (!conditional || !conditional->hasAttr("frisk.lazy_rebase") ||
+        !state.hasOneUse() || conditional->getBlock() != seed->getBlock() ||
+        getControlUniformity(conditional.getCondition()) == ControlUniformity::Unknown)
+      continue;
+    unsigned slot = cast<OpResult>(state).getResultNumber();
+    auto scale = conditional.thenYield().getOperand(slot).getDefiningOp<frisk::MulOp>();
+    auto bypass = conditional.elseYield().getOperand(slot).getDefiningOp<frisk::CastOp>();
+    if (!scale || !bypass || !scale->hasOneUse() || !bypass->hasOneUse() ||
+        scale->getBlock() != &conditional.getThenRegion().front() ||
+        bypass->getBlock() != &conditional.getElseRegion().front()) continue;
+    auto boundary = bypass.getOperand().getDefiningOp<frisk::ConvertLayoutOp>();
+    if (!boundary || boundary->getBlock() != conditional->getBlock() ||
+        !isa<VectorType>(boundary.getMemref().getType()) ||
+        !boundary.getMemref().getDefiningOp<affine::AffineForOp>()) continue;
+    auto role = boundary->getAttrOfType<StringAttr>("value");
+    if (!role || role.getValue() != "loop_result") continue;
+    Value carrier = boundary->getResult(0);
+    Value alpha;
+    if (scale.getLhs() == carrier) alpha = scale.getRhs();
+    else if (scale.getRhs() == carrier) alpha = scale.getLhs();
+    else continue;
+    if (llvm::any_of(carrier.getUsers(), [&](Operation *user) {
+          return user != scale && user != bypass;
+        })) continue;
+    auto a = convertLayoutInfo.find(boundary), b = convertLayoutInfo.find(seed);
+    if (a == convertLayoutInfo.end() || b == convertLayoutInfo.end()) continue;
+    auto [native, publicLayout] = a->second;
+    auto shape = dyn_cast<ShapedType>(carrier.getType());
+    auto sameShape = [&](Value value) {
+      auto type = dyn_cast<ShapedType>(value.getType());
+      return type && shape && type.getShape() == shape.getShape() &&
+             type.getElementType() == shape.getElementType();
+    };
+    if (!sameShape(state) || !sameShape(scale.getResult()) ||
+        !sameShape(bypass.getResult())) continue;
+    auto equivalent = [&](LowerInfo lhs, LowerInfo rhs) {
+      auto l = getFullThreadTileType(carrier, lhs);
+      auto r = getFullThreadTileType(carrier, rhs);
+      return succeeded(l) && succeeded(r) && *l == *r &&
+          sameThreadTileCoordinates(
+              effectiveThreadTileMap(lhs, shape, *l, kernel.getContext()),
+              effectiveThreadTileMap(rhs, shape, *r, kernel.getContext()),
+              *l, threads.getInt());
+    };
+    if (!equivalent(publicLayout, b->second.first) ||
+        !equivalent(native, b->second.second)) continue;
+    auto alphaType = dyn_cast<ShapedType>(alpha.getType());
+    auto *oldAlpha = infos.getLowerInfo(alpha, scale);
+    if (!alphaType || alphaType.getRank() != 2 || shape.getRank() != 2 ||
+        alphaType.getDimSize(0) != shape.getDimSize(0) ||
+        alphaType.getDimSize(1) != 1 || !oldAlpha) continue;
+    LowerInfo projected = native;
+    projected.buffer = alpha;
+    projected.op = scale;
+    projected.pos = LowerInfo::BufPos::In;
+    projected.ignoreDim = 1;
+    projected.thread_own_data_size[1] = 1;
+    projected.convertFrom = nullptr;
+    auto oldTile = getFullThreadTileType(alpha, *oldAlpha);
+    auto newTile = getFullThreadTileType(alpha, projected);
+    if (failed(oldTile) || failed(newTile) || *oldTile != *newTile ||
+        !sameThreadTileCoordinates(
+            effectiveThreadTileMap(*oldAlpha, alphaType, *oldTile, kernel.getContext()),
+            effectiveThreadTileMap(projected, alphaType, *newTile, kernel.getContext()),
+            *newTile, threads.getInt())) continue;
+
+    *oldAlpha = projected;
+    SmallVector<LowerInfo, 4> replacementUses;
+    for (auto &entry : infos) {
+      auto &info = entry.second;
+      if (info.op == boundary || info.op == seed) continue;
+      if (info.buffer != carrier && info.buffer != state &&
+          info.buffer != scale.getResult() && info.buffer != bypass.getResult() &&
+          info.buffer != seed->getResult(0)) continue;
+      Value buffer = info.buffer;
+      Operation *owner = info.op;
+      auto pos = info.pos;
+      info = native;
+      info.buffer = buffer;
+      info.op = owner;
+      info.pos = pos;
+      info.convertFrom = nullptr;
+      if (buffer == carrier || buffer == seed->getResult(0)) {
+        auto replacement = info;
+        replacement.buffer = buffer == carrier ? boundary.getMemref() : state;
+        replacementUses.push_back(replacement);
+      }
+    }
+    for (auto &info : replacementUses) {
+      if (auto *existing = infos.getLowerInfo(info.buffer, info.op)) *existing = info;
+      else infos.addLowerInfo(info.op, info);
+    }
+    carrier.replaceAllUsesWith(boundary.getMemref());
+    seed->getResult(0).replaceAllUsesWith(state);
+    convertLayoutInfo.erase(seed);
+    convertLayoutInfo.erase(boundary);
+    seed.erase();
+    boundary.erase();
+    ++folded;
+  }
+  if (folded)
+    llvm::errs() << "Rebased loop-result layouts: " << folded
+                 << " native accumulator handoffs; row coordinates retained\n";
+}
+
 // 生成 index 类型常量，供循环下标、取模、向量位置和地址计算共用。
 static Value createIndexConstant(OpBuilder &builder, Location loc,
                                  int64_t value) {
@@ -4542,6 +4665,7 @@ public:
     insertWmmaCLayoutOps(kernel, *s_info);
     foldInverseLayoutConversions(kernel, *s_info);
     sinkLoopLayoutConversions(kernel, *s_info);
+    foldRebasedLoopResultLayouts(kernel, *s_info);
     if (useShuffle)
       planWmmaLayoutConversions(kernel, /*contiguousOutputs=*/false);
     else
