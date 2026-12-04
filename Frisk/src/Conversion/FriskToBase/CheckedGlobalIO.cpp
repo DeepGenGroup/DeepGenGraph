@@ -410,7 +410,7 @@ struct PeelMaskedLoopTailsPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PeelMaskedLoopTailsPass)
   StringRef getArgument() const final { return "frisk-peel-masked-loop-tails"; }
   StringRef getDescription() const final {
-    return "Peel static partial masked-copy iterations with exact SSA state handoff";
+    return "Peel bounded partial masked-copy iterations with exact SSA state handoff";
   }
   void runOnOperation() override {
     SmallVector<affine::AffineForOp> loops;
@@ -419,27 +419,54 @@ struct PeelMaskedLoopTailsPass
     });
     unsigned peeled = 0;
     for (auto loop : loops) {
-      if (!loop.hasConstantBounds() || hasAnyScheduleAttr(loop) ||
+      if (!loop.hasConstantLowerBound() || hasAnyScheduleAttr(loop) ||
           loop->hasAttr("frisk.pipeline_hint") || loop->hasAttr("frisk.peeled_tail")) continue;
-      int64_t lo = loop.getConstantLowerBound(), hi = loop.getConstantUpperBound();
-      int64_t span, step = loop.getStepAsInt();
-      if (step <= 0 || llvm::SubOverflow(hi, lo, span) || span <= step || span % step == 0)
-        continue;
-      int64_t tail = hi - span % step;
-      bool masked = false, scheduled = false;
+      int64_t lo = loop.getConstantLowerBound(), step = loop.getStepAsInt();
+      if (step <= 0) continue;
+      auto upperMap = loop.getUpperBoundMap();
+      SmallVector<Value> upperOperands(loop.getUpperBoundOperands());
+      // A causal end is block-dependent. Bound the original min expression
+      // and peel only when at most one iteration can reach the partial tile.
+      // Unknown bounds, nonuniform control and larger tails remain untouched.
+      CopyBounds bounds;
+      Interval end;
+      bool bounded = llvm::all_of(upperOperands, [](Value v) {
+        return getControlUniformity(v) == ControlUniformity::Workgroup;
+      });
+      for (AffineExpr expr : upperMap.getResults()) {
+        auto next = bounds.expression(expr, upperOperands, upperMap.getNumDims());
+        if (!next) { bounded = false; break; }
+        if (!end) end = next;
+        else end = IndexInterval{std::min(end->low, next->low),
+                                 std::min(end->high, next->high)};
+      }
+      if (!bounded || !end) continue;
+      std::optional<int64_t> tail;
+      bool scheduled = false;
       loop.walk([&](Operation *op) {
         scheduled |= hasAnyScheduleAttr(op);
         if (auto mask = dyn_cast<MemMaskOp>(op)) {
           auto shape = cast<RankedTensorType>(mask.getType()).getShape();
-          auto isTailAxis = [&](Value origin, Value limit, int64_t extent) {
+          auto findTail = [&](Value origin, Value limit, int64_t extent) {
             auto c = limit.getDefiningOp<arith::ConstantIndexOp>();
-            return origin == loop.getInductionVar() && c && c.value() == hi && extent == step;
+            if (origin != loop.getInductionVar() || !c || extent != step) return;
+            int64_t span, nextTile;
+            if (llvm::SubOverflow(c.value(), lo, span) || span <= step || span % step == 0)
+              return;
+            int64_t candidate = c.value() - span % step;
+            if (llvm::AddOverflow(candidate, step, nextTile) ||
+                end->high <= candidate || end->high > nextTile) return;
+            // Preserve the original constant-bound contract; a mask alone
+            // does not authorize dropping additional loop iterations.
+            if (loop.hasConstantUpperBound() && loop.getConstantUpperBound() != c.value())
+              return;
+            tail = candidate;
           };
-          masked |= isTailAxis(mask.getRowOrigin(), mask.getRowLimit(), shape[0]) ||
-                    isTailAxis(mask.getColOrigin(), mask.getColLimit(), shape[1]);
+          findTail(mask.getRowOrigin(), mask.getRowLimit(), shape[0]);
+          findTail(mask.getColOrigin(), mask.getColLimit(), shape[1]);
         }
       });
-      if (!masked || scheduled) continue;
+      if (!tail || scheduled) continue;
 
       // Preserve the main loop's writeback contract: layout sinking recognizes
       // its whole-vector copies and retains native MMA accumulators across the
@@ -479,8 +506,27 @@ struct PeelMaskedLoopTailsPass
         for (OpOperand &use : result.getUses()) uses.push_back(&use);
       OpBuilder b(loop);
       b.setInsertionPointAfter(loop);
+      if (!loop.hasConstantUpperBound()) {
+        // Keep the optional tail as a zero-or-one-iteration loop. Its existing
+        // iter_args/writeback contract preserves the native accumulator layout
+        // across the handoff, including lazy softmax's O/l/m state. A result-
+        // bearing if would introduce a second public-layout merge boundary.
+        auto epilogue = cast<affine::AffineForOp>(b.clone(*loop));
+        epilogue.setConstantLowerBound(*tail);
+        epilogue.getInitsMutable().assign(loop.getResults());
+        epilogue->setAttr("frisk.peeled_tail", b.getUnitAttr());
+        for (OpOperand *use : uses)
+          use->set(epilogue.getResult(cast<OpResult>(use->get()).getResultNumber()));
+        SmallVector<AffineExpr> limits(upperMap.getResults());
+        limits.push_back(b.getAffineConstantExpr(*tail));
+        loop.setUpperBound(upperOperands,
+            AffineMap::get(upperMap.getNumDims(), upperMap.getNumSymbols(), limits, &getContext()));
+        loop->setAttr("frisk.peeled_tail", b.getUnitAttr());
+        ++peeled;
+        continue;
+      }
       IRMapping mapping;
-      mapping.map(loop.getInductionVar(), b.create<arith::ConstantIndexOp>(loop.getLoc(), tail));
+      mapping.map(loop.getInductionVar(), b.create<arith::ConstantIndexOp>(loop.getLoc(), *tail));
       mapping.map(loop.getRegionIterArgs(), loop.getResults());
       for (Operation &op : loop.getBody()->without_terminator()) {
         if (updates.contains(&op)) {
@@ -497,7 +543,7 @@ struct PeelMaskedLoopTailsPass
         unsigned index = cast<OpResult>(use->get()).getResultNumber();
         use->set(mapping.lookupOrDefault(yield.getOperand(index)));
       }
-      loop.setConstantUpperBound(tail);
+      loop.setConstantUpperBound(*tail);
       loop->setAttr("frisk.peeled_tail", b.getUnitAttr());
       ++peeled;
     }

@@ -47,6 +47,14 @@ def fixture(end=17):
     }}'''
 
 
+def causal_fixture(upper='(s0 * 8 + 8)', blocks=3):
+    source = fixture()
+    return source.replace('        %result = affine.for %iv = 0 to 17',
+        f'        %block = gpu.block_id x {{range = {blocks} : index}}\n'
+        '        %result = affine.for %iv = 0 to '
+        f'affine_map<()[s0] -> {upper}>()[%block]')
+
+
 def main():
     global TOOL
     parser = argparse.ArgumentParser(description=__doc__)
@@ -74,6 +82,35 @@ def main():
         'affine.yield %state : vector<1xf32>\n        } {pipeline.stage = array<i64: 0>}')
     assert '0 iterations peeled' in run(scheduled, PEEL)[1]
     assert '0 iterations peeled' in run(fixture().replace('constant 17 : index', 'constant 16 : index'), PEEL)[1]
+
+    dynamic, log = run(causal_fixture(), PEEL)
+    assert '1 iterations peeled' in log
+    assert 'to min ' in dynamic and 's0 * 8 + 8, 16' in dynamic
+    assert dynamic.count('affine.for') == 2 and ' = 16 to ' in dynamic
+    assert dynamic.count('frisk.mem_mask') == 2
+    assert dynamic.count('vector<1xf32>, vector<1xf32>') == 2
+    assert run(dynamic, PEEL)[0] == dynamic
+    full, _ = run(dynamic, '--frisk-specialize-block-io')
+    # The repeated full-tile read is unmasked. The final one still needs its
+    # exact bounds; blocks that never reach the tail forward the loop result.
+    main_loop = full.split('affine.for', 1)[1].split('frisk.peeled_tail', 1)[0]
+    assert ' mask %' not in main_loop and 'frisk.full_tile_io' not in main_loop
+    assert ' mask %' in full.split('frisk.peeled_tail', 1)[1]
+    # Zero-trip blocks must not acquire a speculative tail. Unknown, divergent,
+    # overflowing or multi-iteration remainders are deliberately not peeled.
+    assert '1 iterations peeled' in run(causal_fixture('(s0 * 8)', 4), PEEL)[1]
+    assert '0 iterations peeled' in run(causal_fixture(blocks=4), PEEL)[1]
+    assert '0 iterations peeled' in run(causal_fixture().replace('range = 3 : index', ''), PEEL)[1]
+    assert '0 iterations peeled' in run(causal_fixture().replace('gpu.block_id', 'gpu.thread_id'), PEEL)[1]
+    assert '0 iterations peeled' in run(causal_fixture('(s0 * 8 + 9223372036854775807)'), PEEL)[1]
+    capped = causal_fixture('(s0 * 8 + 8, 16)').replace(' to affine_map', ' to min affine_map')
+    assert '0 iterations peeled' in run(capped, PEEL)[1]
+    capped = causal_fixture('(s0 * 8 + 8, 20)').replace(' to affine_map', ' to min affine_map')
+    assert '1 iterations peeled' in run(capped, PEEL)[1]
+    nonzero_lower = causal_fixture().replace('%iv = 0 to ', '%iv = 8 to ')
+    assert '1 iterations peeled' in run(nonzero_lower, PEEL)[1]
+    varying_lower = causal_fixture().replace('%iv = 0 to ', '%iv = %block to ')
+    assert '0 iterations peeled' in run(varying_lower, PEEL)[1]
 
     # Use a committed input and preserve physical strides for non-divisible S.
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()

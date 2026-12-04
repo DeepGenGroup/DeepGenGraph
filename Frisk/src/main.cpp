@@ -1226,13 +1226,22 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   llvm::outs() << "\n---------- after frisk-specialize-block-io ---------\n";
   llvm::outs().flush(); src->dump();
 
-  if (!workgroupOptions.empty()) {
+  // Preserve logical block-id bounds through invariant input retention and
+  // bounded affine simplification. Partial dispatch groups introduce min/div/
+  // rem expressions that obscure these bounds. Explicit schedules retain their
+  // original pass order, including CP-SAT's stop-after/export path.
+  bool deferWorkgroupReorder = retainFragmentWords && !cpsat.enabled() && !isPipelineSched;
+  auto reorderWorkgroups = [&]() -> LogicalResult {
+    if (workgroupOptions.empty()) return success();
     auto reorder = frisk::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {
-          llvm::errs() << m << '\n'; return failure(); }))) return 1;
+          llvm::errs() << m << '\n'; return failure(); }))) return failure();
     AddFuncPass(std::move(reorder));
-    llvm::outs() << "\n---------- after reorder-workgroups ---------\n"; llvm::outs().flush();src->dump();
-  }
+    llvm::outs() << "\n---------- after reorder-workgroups ---------\n";
+    llvm::outs().flush(); src->dump();
+    return success();
+  };
+  if (!deferWorkgroupReorder && failed(reorderWorkgroups())) return 1;
   // Block input types already define the launch ABI, including K's logical
   // transpose; frontend layout/permutation metadata is not needed there.
   // Only older graph fixtures leave launch storage unspecified.
@@ -1452,6 +1461,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::outs() << "\n---- after frisk-simplify-bounded-affine -----\n"; llvm::outs().flush(); src->dump();
   }
 
+  if (deferWorkgroupReorder && failed(reorderWorkgroups())) return 1;
   // Physical storage, slots and unrolling are final. Keep proven address anchors
   // and alignment in ThreadIR until their mechanical LLVM conversion.
   bool ranLDSAddressProof = false;
