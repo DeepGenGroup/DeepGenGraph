@@ -61,6 +61,7 @@ def fixture(shift=0, limit=3):
 
 
 def main():
+    check_aligned_packets()
     source = fixture()
     preserved = run(source, '--canonicalize', '--cse')
     assert preserved.count('frisk.mem_mask') == 1
@@ -104,6 +105,59 @@ def main():
             expected[8] = 14  # Unmasked access to the same buffer remains independent.
             np.testing.assert_array_equal(model.run(), expected)
         print(f'PASS masked read LLVM numerics: shift={shift}, dynamic limit={limit}+block, other=-7', flush=True)
+
+
+def check_aligned_packets():
+    # A mask may invalidate a whole aligned packet inside a larger allocation.
+    # Preserve its nonzero `other`, and keep a scalar path for a partial limit.
+    for extra in (0, 1):
+        source = f'''module {{
+          func.func @Attn_p2(%q: memref<1x64xf16, 1>, %k: memref<1x16xf16, 1>,
+              %v: memref<1x64xf16, 1>, %o: memref<1x64xf16, 1>)
+              attributes {{thread_num = 64 : i32}} {{
+            %c0 = arith.constant 0 : index
+            %c1 = arith.constant 1 : index
+            %c4 = arith.constant 4 : index
+            %c8 = arith.constant 8 : index
+            %extra = arith.constant {extra} : index
+            %other = arith.constant -7.0 : f16
+            %block = gpu.block_id x {{range = 3 : index}}
+            %aligned = arith.muli %block, %c8 : index
+            %limit = arith.addi %aligned, %extra : index
+            %mask = frisk.mem_mask(%c0, %c0, %c1, %limit) : tensor<1x16xi1>
+            %tid = gpu.thread_id x
+            %active = arith.cmpi ult, %tid, %c4 : index
+            %offset = arith.muli %tid, %c4 : index
+            %scratch = memref.alloca() : memref<4xf16>
+            scf.if %active {{
+              frisk.masked_io(%k, %mask, %c0, %c0 other %other)
+                  : (memref<1x16xf16, 1>, tensor<1x16xi1>, index, index, f16) -> () {{
+                %packet = vector.load %k[%c0, %offset] : memref<1x16xf16, 1>, vector<4xf16>
+                vector.store %packet, %scratch[%c0] : memref<4xf16>, vector<4xf16>
+              }}
+              %saved = vector.load %scratch[%c0] : memref<4xf16>, vector<4xf16>
+              vector.store %saved, %o[%c0, %offset] : memref<1x64xf16, 1>, vector<4xf16>
+            }}
+            return
+          }}
+        }}'''
+        lowered = run(source, '--finalize-thread-tiling', '--canonicalize', '--cse',
+                      '--finalize-thread-tiling', '--canonicalize', '--test-async-to-llvm')
+        proc = subprocess.run([str(TRANSLATE), '--mlir-to-llvmir'], input=lowered,
+                              text=True, capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        text = '@shm_0 = addrspace(3) global [128 x i8] undef\n' + proc.stdout
+        assert ('load half' in text) == bool(extra), 'wrong partial-packet fallback'
+        zeros = np.zeros((1, 64), dtype=np.float16)
+        for block in (0, 1, 2):
+            model = TailModel(text, zeros, (np.arange(16, dtype=np.float16) + 10)[None, :],
+                              zeros, threads=64, block=block)
+            expected = np.full(64, np.nan, dtype=np.float16)
+            expected[:16] = -7
+            valid = min(16, block * 8 + extra)
+            expected[:valid] = np.arange(valid) + 10
+            np.testing.assert_array_equal(model.run(), expected)
+        print(f'PASS packet mask: limit=8*block+{extra}, other=-7', flush=True)
 
 
 if __name__ == '__main__':

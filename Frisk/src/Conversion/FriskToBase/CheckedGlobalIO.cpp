@@ -215,6 +215,65 @@ Value accessInBounds(OpBuilder &b, Location loc, Value buffer,
   return valid;
 }
 
+// A packet whose coordinates and bounds are aligned to its width is either
+// wholly valid or wholly invalid. In particular a partial Q/V row does not
+// require a separate guarded load for every element of its D-axis packet.
+// Restrict the proof to powers of two so index overflow preserves alignment.
+bool alignedIndex(Value value, int64_t width, unsigned depth = 0);
+bool alignedExpr(AffineExpr expr, ValueRange operands, unsigned dims,
+                 int64_t width, unsigned depth) {
+  if (depth > 64) return false;
+  if (auto c = dyn_cast<AffineConstantExpr>(expr)) return c.getValue() % width == 0;
+  if (auto d = dyn_cast<AffineDimExpr>(expr))
+    return alignedIndex(operands[d.getPosition()], width, depth + 1);
+  if (auto s = dyn_cast<AffineSymbolExpr>(expr))
+    return alignedIndex(operands[dims + s.getPosition()], width, depth + 1);
+  auto binary = dyn_cast<AffineBinaryOpExpr>(expr);
+  if (!binary) return false;
+  auto lhs = binary.getLHS(), rhs = binary.getRHS();
+  auto aligned = [&](AffineExpr e, int64_t w) {
+    return alignedExpr(e, operands, dims, w, depth + 1);
+  };
+  switch (expr.getKind()) {
+  case AffineExprKind::Add: return aligned(lhs, width) && aligned(rhs, width);
+  case AffineExprKind::Mul: return aligned(lhs, width) || aligned(rhs, width);
+  case AffineExprKind::Mod:
+    if (auto c = dyn_cast<AffineConstantExpr>(rhs); c && c.getValue() > 0)
+      return c.getValue() % width == 0 && aligned(lhs, width);
+    return false;
+  default: return false;
+  }
+}
+
+bool alignedIndex(Value value, int64_t width, unsigned depth) {
+  if (depth > 64 || !value.getType().isIndex()) return false;
+  if (auto c = value.getDefiningOp<arith::ConstantIndexOp>()) return c.value() % width == 0;
+  if (auto apply = value.getDefiningOp<affine::AffineApplyOp>())
+    return alignedExpr(apply.getAffineMap().getResult(0), apply.getMapOperands(),
+                       apply.getAffineMap().getNumDims(), width, depth + 1);
+  auto *op = value.getDefiningOp();
+  if (!op || op->getNumOperands() != 2) return false;
+  auto aligned = [&](Value v) { return alignedIndex(v, width, depth + 1); };
+  if (isa<arith::AddIOp, arith::SubIOp>(op))
+    return aligned(op->getOperand(0)) && aligned(op->getOperand(1));
+  if (isa<arith::MulIOp>(op))
+    return aligned(op->getOperand(0)) || aligned(op->getOperand(1));
+  return false;
+}
+
+bool wholePacketValidity(Value buffer, ArrayRef<Value> indices,
+                         MaskedIOScopeOp scope, int64_t width) {
+  auto type = cast<MemRefType>(buffer.getType());
+  if (!llvm::isPowerOf2_64(width) || type.getShape().back() % width ||
+      !alignedIndex(indices.back(), width)) return false;
+  if (!scope) return true;
+  auto mask = scope.getMask().getDefiningOp<MemMaskOp>();
+  return cast<RankedTensorType>(mask.getType()).getShape()[1] % width == 0 &&
+      alignedIndex(scope.getColBase(), width) &&
+      alignedIndex(mask.getColOrigin(), width) &&
+      alignedIndex(mask.getColLimit(), width);
+}
+
 Value checkedScalar(OpBuilder &b, Location loc, Value buffer,
                     ArrayRef<Value> indices, Value stored, MaskedIOScopeOp scope) {
   auto type = cast<MemRefType>(buffer.getType());
@@ -837,6 +896,7 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
       // the final axis is handled element by element, without issuing an OOB
       // vector load and trying to mask its result afterwards.
       int64_t width = vector.getDimSize(0);
+      bool wholePacket = wholePacketValidity(a.buffer, a.indices, scope, width);
       Value valid = accessInBounds(b, loc, a.buffer, a.indices, scope, width);
       auto guard = b.create<scf::IfOp>(loc,
           a.stored ? TypeRange{} : TypeRange{valueType}, valid, true);
@@ -850,8 +910,12 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
         }
         b.setInsertionPointToStart(&guard.getElseRegion().front());
         Value packet;
-        if (!a.stored) packet = b.create<arith::ConstantOp>(loc, b.getZeroAttr(vector));
-        for (int64_t lane = 0; lane < width; ++lane) {
+        if (!a.stored) {
+          if (wholePacket && scope)
+            packet = b.create<vector::BroadcastOp>(loc, vector, scope.getOther());
+          else packet = b.create<arith::ConstantOp>(loc, b.getZeroAttr(vector));
+        }
+        for (int64_t lane = 0; !wholePacket && lane < width; ++lane) {
           auto indices = a.indices;
           Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
           indices.back() = b.create<arith::AddIOp>(loc, indices.back(), offset);
