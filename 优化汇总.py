@@ -1,5 +1,5 @@
 # =============================================================================
-# Attention 优化手段说明（2026-12-02 更新，主线为 non-causal，另列 causal 扩展）
+# Attention 优化手段说明（2026-12-07 更新，含动态长度与尾块优化）
 # =============================================================================
 #
 # 这是用 Python 语法写的“说明书”，不是可执行的 kernel。
@@ -9,40 +9,44 @@
 #   第 2 部分  算法本身：不含任何优化，先弄懂要算什么
 #   第 3 部分  优化后的完整程序：优化都叠上以后长什么样
 #   第 4 部分  优化步骤总表：实际顺序、当前归属、开关和迁移关系
-#   第 5 部分  Pass 前后对比：每个 Pass 一组 before / after，这部分最重要
+#   第 5 部分  Pass 前后对比：含动态长度、尾块与 DMA 窗口补充，这部分最重要
 #   第 6 部分  近期验证记录：区分结构检查、CPU 模型与 GPU 实测
 #
-# 说明用配置（沿用 generated_ir/wave_invariant_noncausal/command.sh）：
+# 说明用配置（沿用 Frisk/generated_ir/wave_invariant_noncausal/command.sh）：
 #   输入 (B,H,S,D) = (1, 32, 4096, 128)，FP16，无 mask。
 #   BM = BN = 128，D = 128，BK = 32；256 线程，每个 workgroup 4 个 wave。
 #
-# 原优化记录核对至 de99ebb7；本次按当前工作区源码补齐 Frisk 全流程和调度分支；
-# 入口为 3rd/deepgengraph/test/test_src.cpp，后端同步清理的调用位置见 LowerPipe.cpp。
-# 历史实测数字来自 测试数据分析/1104.md、pmc_test.log 和对应实验目录。
-# “单步”= 上一版耗时 / 这一版耗时。组合实测不能拆成单个 Pass 的收益。
-# 历史计时不代表当前实现的单项收益。
-# 本次更新：PIPELINE 对齐 PreparePipeline → MultiVersionBuffer → AutoPipeline。
-# 前置展开、循环/V/K0 存储契约、发射/依赖调度分别负责；支持存储 IR 保存后继续调度。
-# 独立 Pass 可分别调用；MyTest 保留 V/K0 开关联动，尚无三个独立总开关。
-# 同步修正槽数/距离参数、旧入口迁移和后端消费契约；历史 V0 首发修复记录保留。
-# Fragment 调度统一收拢为 buildFragmentSchedulingPipeline，执行 lane-sum deferral、
-# reorder / 循环特化 / retention / LDS 预取 / DMA 调度。
-# 当前主路径进一步前移为第 83 项 BlockMaskAddBypass，位于 BlockLazySoftmaxBase
-# 之后；Fragment 层的 bypass 已删除，第 20 项保留为 ThreadIR fallback。
-# 本次按 cc8e2a12 核对第 4 部分：调度相关 Pass 用 frisk.sched_barrier 固定相对顺序，
-# 各 Pass 按“保护什么”算出 allow-mask（见 4H），secondLowering 把两段同步清理
-# 合成一次 SynchronizationCleanup 调用，再按 CP-SAT / 启发式决定是否做依赖裁剪；
-# LowerFriskSchedBarrier 最终把调度边界降为 llvm.amdgcn.sched.barrier(i32 mask)。
-# SharedMemoryPlan.execution 保留物理验证与落实，尚无本次修改后的 GPU 实测。
-# 以下保留已有优化记录：第 25 项为独立的通用 LLVM 清理，支持 --llvm-cleanup 四种模式；
-# MMA / convert_pack 锚点的契约在 LLVM translation 时补齐，不再由主路径后置扫描。
-# 补充 ExecutionOpInterface、最新 BK32 实测与清理/调度消融记录，修正测试迁移路径。
-# 当前工作区：第 22 项在 FragmentScheduling 调度前；第 34 项已前移至 BlockIR。
-# 第 34 项为 BlockLazySoftmaxBase，旧 ThreadIR 入口仅供兼容，不在 MyTest 主线重跑。
-# 第 35 项仍在 ThreadIR；转换两端的生命周期锚点由 ROCm lowering 生成，
-# FriskLLVMTranslation 校验并补齐属性，保留锚点的 sideeffect。
-# 第 71 项补列 ThreadPrefetchGlobalPackets；旧 LLVM prefetchMMACFragments 及
-# --frag-prefetch / --frag-prefetch-words 已删除，LDS 提前读取由第 29/31 项负责。
+# 本次以 Frisk/ 当前工作区源码为准（2026-12-07），不再用旧目录的驱动推断流程。
+# 主程序：Frisk/src/main.cpp::readDeepgenGraphIRAndConvertToFriskPipeline；
+# 构建目标：FriskExe，默认构建产物为 Frisk/build/src/FriskExe。
+# Fragment 子流水：Frisk/src/Pipeline/FragmentScheduling.cpp；
+# MLIR 后端：Frisk/src/Conversion/ConvertToLLVM/LowerPipe.cpp。
+# 下文未写 Frisk/ 前缀的 src/、include/ 路径均相对 Frisk/；
+# 简写 FriskToBase/、ConvertToLLVM/ 指 src/Conversion/ 下的同名目录。
+# 旧优化实验主要位于 Frisk/generated_ir/；动态回归位于根目录 generated_ir/dynshape_regression/。
+# 旧 command.sh 可能仍记录当时的路径/程序名。
+# 历史计时来自 测试数据分析/1104.md、pmc_test.log 和对应实验目录。
+# “单步”= 上一版耗时 / 这一版耗时；组合收益不能拆成当前单个 Pass 的收益。
+# 第 6 部分保留 MyTest 等历史名称，不表示当前主程序仍叫 MyTest。
+#
+# 当前职责与实际调用：
+#   BlockIR：34 BlockLazySoftmaxBase → 83 BlockMaskAddBypass，之后才布局/线程化。
+#   之后按条件执行 86 PeelMaskedLoopTails → 87 SpecializeBlockIO，先分离完整块与尾块。
+#   流水：85 PreparePipeline → 88 HoistInvariantBlockInputs → 84 MultiVersionBuffer
+#         → 51 AutoPipeline；88 提前保留带访存保护的 Q，15 消费契约并物理落实。
+#   2 工作组重排：启用 retention、非 CP-SAT 且 pipeline=0 时延至 17 后，保留前段范围证明。
+#   Fragment：80 统一调用 22 → 8 → 清理 → 9 → 10 → 29/31 → 11；按选项执行。
+#   Thread：20 ThreadMaskAddBypass 仍由 main.cpp 显式调用，不是已删除的旧入口；
+#           在静态向量/SSA 暴露后补处理，83 与 20 的启用条件不同，详见第 83/20 项。
+#   34 的旧 ThreadIR 入口仅兼容，不在 FriskExe 后段重跑；35 转换打包仍在 ThreadIR。
+#   38/39 合为一次 SynchronizationCleanup；CP-SAT 只合并同步，不做依赖裁剪。
+#   26/29/30/41 用 frisk.sched_barrier 固定调度边界，79 最终降为调度 intrinsic。
+#   MMA/转换锚点属性由 LLVM translation 补齐；25 的 early/late 仅做通用 LLVM 清理。
+#   71 普通 GM packet 预取在 ThreadIR；旧 --frag-prefetch / --frag-prefetch-words 已删除。
+#   动态长度：89 在 secondLowering 入口物化六参数 ABI；75 可用有界局部 DMA descriptor。
+#   6/13 的 finite mask 融合不再依赖 i32 缩窄成功；动态 KV padding 必须单独保留/证明消除。
+# 本次是说明文件与源码的对齐；第 6 部分已有实验不代表本次重新运行的 GPU 结果。
+# 第 2/3 部分仍是静态、无尾块的阅读示例；动态 qLen/kvLen 与受保护尾块见第 86~89/75 项。
 # 原优化编号 2~41 保留；新增流程编号从 42 起，编号不是执行序号。
 # 同编号重复出现表示多次调用或多个内部阶段；标为“内部”的行不额外运行一个 Pass。
 # 26/41 已合为通用 MMA 链交错；29/31 已合为通用 LDS 配对预取。
@@ -73,7 +77,8 @@
 #                     本例 S 每线程持有 2行 x 8个 1x4 的 FP32 fragment。
 #
 # GM（global）        显存，慢。
-# LDS（shared memory）一个 workgroup 共享的 16 KiB 高速内存。数据从 GM 搬到 LDS，再读进寄存器。
+# LDS（shared memory）workgroup 内共享的高速内存，本示例占用 16 KiB（不是硬件容量上限）。
+#                     数据从 GM 搬到 LDS，再读进寄存器。
 # DMA                 一条异步指令：把 GM 的数据直接写进 LDS。发出去后可以继续计算。
 #                     这里是 buffer_load_dwordx4 / dwordx2 ... lds。
 #
@@ -136,7 +141,7 @@ def attention_online_softmax(Q, K, V, query_tile):
 # block → fragment 时联合选择。LowerFriskFragments 内的 SharedMemoryPlan.execution
 # 校验并落实物理槽位、发射顺序及早期跨 bn K0 计划；LLVM 发射已定方案。
 # 下面写的是本配置规划成功的结果；不能把两个固定 8 KiB 槽当作所有输入的默认布局。
-# 开启第 34/35 项后的 softmax 算法见 lazy_base_after：先在 fragment 层改写 QK 初值
+# 开启第 34/35 项后的 softmax 算法见 lazy_base_after：先在 BlockIR 改写 QK 初值
 # 和 softmax 状态更新，再由后续 Pass 安排 DMA/LDS 与寄存器调度；实际次序需以生成 IR 为准。
 # 第 35 项还可把 P 转换换成 softmax_cvt_pack_after。
 
@@ -146,6 +151,7 @@ def final_program_one_block(bx, by):
     # ---- 循环外：Q 只准备一次 --------------------------------------------
     Q_reg = load_and_scale_Q_into_registers()   # [Q 保留] 4 个 DK 分片，每线程 32 words
     slot0, slot1 = LDS[0:8192], LDS[8192:16384]  # [LDS 复用] 全程只用这两块，共 16 KiB
+    slot = (slot0, slot1)
     M, L_local, O = -inf, 0, 0
 
     k_task = dma_K(n=0, dk=0, dst=slot0)
@@ -179,8 +185,13 @@ def final_program_one_block(bx, by):
                 k_task = dma_K(n + 128, 0, dst=slot0)  # [跨 BN K0] 下一轮的 K0 现在就发
             packets = read_V_matrix(slot[od_index % 2])
             # 第一片 PV 的同时才生成 P 和分母更新 [softmax 交错]
+            # 以下按逻辑依赖写出一次更新；第 30 项会将片段计算与 PV 交错。
+            if od_index == 0:
+                W = exp2(S - M)
+                P = to_fp16(W)
+                L_local = alpha * L_local + local_sum(W)
             # 4 条累加链交错执行 [PV 四链交错]；alpha*O 直接作为 C 初值 [MMAC 融合]
-            O[od_index] = pv_mmac(lazy_P(S, M), packets, seed=alpha * O[od_index])
+            O[od_index] = pv_mmac(P, packets, seed=alpha * O[od_index])
 
         # [elide barrier] 规划证明下一轮 publication / 退出 drain 足够时删除 reader barrier
 
@@ -194,10 +205,10 @@ def final_program_one_block(bx, by):
 # =============================================================================
 # 第 4 部分：Frisk 完整流程总表（执行顺序、可选分支和 Pass 内部阶段）
 # =============================================================================
-# 入口见 test/test_src.cpp；fragment 子流水见 lib/Pipeline/FragmentScheduling.cpp；
-# 第 6 项内的顺序见 FriskBaseToTheadlevelIR_plan2.cpp；secondLowering 见 LowerPipe.cpp。
+# 入口见 src/main.cpp；fragment 子流水见 src/Pipeline/FragmentScheduling.cpp；
+# 第 6 项内的顺序见 FriskBaseToTheadlevelIR.cpp；secondLowering 见 LowerPipe.cpp。
 # 字段：稳定编号, 当前 Pass / 内部步骤, 阶段 / 所属 Pass, 调优取值, 历史收益 / 说明。
-# 范围：MyTest 中从进入 Frisk 前的准备，到 LLVM 导出的全部 Frisk 相关环节。
+# 范围：FriskExe 中从进入 Frisk 前的准备，到 LLVM 导出的全部 Frisk 相关环节。
 # 表中既有优化 Pass，也有转换、分析、驱动函数；它们不全是“让代码更快”的优化。
 # 标为“内部”的行展开上一层 Pass 的工作；通用清理按阶段合并列出，避免淹没主线。
 # 同一行中的多个编号表示这些步骤由同一次 Pass 调用处理。
@@ -206,13 +217,16 @@ def final_program_one_block(bx, by):
 # 第 27/32 项先经第 85 项展开准备，第 84 项声明存储，第 51 项声明发射与依赖；
 # 第 15 项内部消费两份契约，做物理校验与落实。85/84/51 都有独立 Pass 入口。
 # 第 52 项在第 5、6 项中分别调用；第 57 项分别观察 fragment 和 thread。
-# 第 83 项是 BlockIR 的 mask bypass，第 20 项仍保留在线程级补处理；
-# 两者共用 --mask-add-bypass=approx，MyTest 要求同时使用 --math=approx。
+# 第 83 项是 BlockIR 的整 tile mask bypass，第 20 项是当前仍被调用的 ThreadIR 补处理。
+# 两者共用 --mask-add-bypass=approx，FriskExe 要求同时使用 --math=approx；
+# 83 还要求 uniform-masks=1 且（fuse-mask-add=1 或 causal-mask=finite），20 无这两个额外门槛。
+# 两处驱动调用都没有 !cpsat.enabled() 条件；能否改写还取决于各 Pass 的匹配和保护检查。
 # 白话主线：整理输入 → 分块 → 分配线程任务和数据布局 → 安排流水 → 展开线程代码 → 导出。
 # 注意：block 级流水可先安排“整块数据”的搬运；精确的线程布局随后才确定。
 
 PIPELINE = [
     # ---- 进入 Frisk：把前端表达整理成统一的 block tile 操作 ----------------
+    # 42~50 仅用于 --input_ir=frisk.graph_ir；frisk.block_ir 从下方公共 block 入口接入。
     (42, "DeepgenGraphSimplify",              "Frisk 前准备", "默认，Frisk 转换层版本",      "内联 device kernel，整理输出参数和指针"),
     (43, "AddKernelargPermuteInfo",           "Frisk 前准备", "默认",                      "记录参数的维度排列，避免把转置读错"),
     (44, "ConvertScfForOp",                  "Frisk 前准备", "默认，转换可处理的循环",      "把循环写成更便于分析下标的 affine 形式"),
@@ -232,23 +246,30 @@ PIPELINE = [
      "真实切加载/分配；新 QK 归约循环默认带 frisk.simplify_loop + frisk.loopUnrollFull，供第 85/9/15 项展开；无 GPU 单项计时"),
     # --pipeline=1 在此标注手动 stage/order，第 5 项后才运行 PipelineSchedule。
     (36, "FriskOpFuse（分块后）",            "block",    "同上",                          "补充分块暴露的融合机会"),
-    (34, "BlockLazySoftmaxBase",             "block，tile/fuse 之后、布局转换之前", "--lazy-softmax-base=8；非 CP-SAT；默认 off",
+    (34, "BlockLazySoftmaxBase",             "block，tile/fuse 之后、布局转换之前", "--lazy-softmax-base=8；非 CP-SAT 且 math!=strict；默认 off",
      "改写 QK 初值与 softmax 基准递推，生成重缩放谓词和寄存器慢路径，fragment lowering 再生成 wave_any；历史实验版 1.0582x，非本次迁移计时"),
     (83, "BlockMaskAddBypass",                "block，第 34 项之后、布局转换之前", "--mask-add-bypass=approx；要求 math=approx 和 uniform-masks，且 fuse-mask-add 或 causal-mask=finite",
-     "匹配相邻单用户 mask+add；完整可见 tile 返回 score，公共分支桥接保持布局，masked 分支禁止重复特化；20 保留补处理；无 GPU 单项计时"),
-    (2,  "ReorderWorkgroups",                "block",    "--workgroup-group-size=32",     "重排 query/head 的 workgroup 访问次序；历史 1.0645x"),
-    (3,  "NormalizeAttentionKLayout",        "block",    "Attn_p2 缺失或无 frisk.arg_layouts", "显式布局保留输入 ABI"),
+     "匹配相邻单用户 mask+add；完整可见 tile 返回 score，公共分支桥接保持布局，masked 分支禁止重复特化；含 CP-SAT；20 仍补处理"),
+    (86, "PeelMaskedLoopTails",              "block，34/83 之后", "非 CP-SAT 且 pipeline=0；匹配可拆分的 masked 循环",
+     "完整 tile 主循环 + 零或一次尾块，传递同一 O/L/M 状态；动态上界共用 clamped end SSA"),
+    (87, "SpecializeBlockIO",                "block，DMA 规划之前", "默认；bypass-zero-score-add 由 mask-add-bypass=approx 控制",
+     "证明完整 IO 后去 mask，或分成完整块快路径/受保护尾块；完整 KV 主循环另消除 score padding"),
+    (2,  "ReorderWorkgroups（早期分支）",     "block", "设置工作组重排选项；未启用 retention 或 CP-SAT 或 pipeline=1",
+     "重排 query/head；支持动态 ceil(qLen/BM) 和不满分组；历史静态 1.0645x"),
+    (3,  "NormalizeAttentionKLayout",        "block",    "仅 graph_ir，且 Attn_p2 缺失或无 frisk.arg_layouts", "显式布局与直接 block 输入保留 ABI"),
     (4,  "PromoteGlobalToSharedAsync",       "block",    "FRISK_GM_TO_SHM_MODE 非 legacy", "将合适的 GM→LDS copy 改为异步搬运及显式 readiness"),
     # ---- 至此，attention 算法结构确定；下面开始规划数据搬运
     # 非 CP-SAT：PreparePipeline（27/32 任一开启时）→ MultiVersionBuffer → AutoPipeline。
-    # 后两者均接入 MyTest；无标记且对应 V/K0 选项关闭时不改写。
-    (85, "PreparePipeline",                  "block，独立前置 Pass", "非 CP-SAT；MyTest 中 27/32 任一开启时调用",
+    # 后两者均接入 FriskExe；无标记且对应 V/K0 选项关闭时不改写。
+    (85, "PreparePipeline",                  "block，独立前置 Pass", "非 CP-SAT；FriskExe 中 27/32 任一开启时调用",
      "有界展开带 frisk.loopUnrollFull 的内层循环，先恢复 legacy vector carrier 的 SSA 递推；不分配版本、不生成调度"),
+    (88, "HoistInvariantBlockInputs",         "block，85 之后、84 之前", "retain-fragment-words>0；非 CP-SAT 且 pipeline=0",
+     "在预算内外提循环不变输入的完整块/受保护读、寄存器读取和缩放；较早保留 Q，供后续 K/V 复用 LDS"),
     (84, "MultiVersionBuffer",               "block，存储 Pass", "非 CP-SAT；循环标记 / 27 / 32 按需生效",
      "建立 S 槽 family、版本选择与读者交接；另声明 V 两槽和 K0 单槽跨轮复用；保持原 copy/wait 顺序"),
     (51, "AutoPipeline",                     "block，调度 Pass", "非 CP-SAT；消费 84 的存储结果；循环 D>0 / 27 / 32 按需生效",
      "不展开、不分配或增加版本；D=0 保留循环输入，D>0 生成预取/FIFO/出口等待；V/K0 只声明发射与依赖"),
-    ((27, 32), "V 双缓冲与跨 bn K0 契约",     "block，第 84/51 项内部", "--v-double-buffer=1 / --cross-bn-k0=1；MyTest 联动存储、调度和后端",
+    ((27, 32), "V 双缓冲与跨 bn K0 契约",     "block，第 84/51 项内部", "--v-double-buffer=1 / --cross-bn-k0=1；FriskExe 联动存储、调度和后端",
      "84 声明 V slot / K0 单槽复用；51 指定 stage / issue-after 或首 DMA / 末片 readiness；均待后端校验"),
     (5,  "PromoteGemmMatrixLoads",           "block",    "默认；透传 --wmma-layout",       "依照 GEMM 操作数布局选择矩阵读取，供后续 fragment lowering"),
     # CSE → PipelineSchedule（--pipeline=1）→ LowerFriskAsyncToSync（copy mode 为 sync）。
@@ -260,7 +281,7 @@ PIPELINE = [
     (6,  "ConvertFriskBaseToFragmentIR",     "转 fragment", "--wmma-layout=b-permute --swizzle-k=8:6", "将 block 计算/访存转换为带类型和布局的 fragment SSA，保留可调度循环"),
     (52, "LowerInfoAnalysis（完整线程布局）",  "block，第 6 项内部", "需要布局的计算运行；重新分析当前 IR", "从 GEMM 向前后传播，得到元素到线程/寄存器的映射"),
     (55, "布局衔接 / PlanWmmaLayoutConversions", "block，第 6 项内部", "wmma-layout；跨 52/14 前后调用", "推断前选布局，推断后插入/折叠转换，14 后补 shuffle 计划"),
-    (14, "sinkLoopLayoutConversions",        "block，第 6 项内部", "自动",                    "将循环携带状态的布局转换移至循环外；历史 causal: 1.1655x（含 25）"),
+    (14, "sinkLoopLayoutConversions",        "block，第 6 项内部", "自动",                    "布局转换移出循环；验证完整 lane/register 坐标后支持主/尾循环 native O 交接；历史 causal: 1.1655x（含 25）"),
     (28, "SharedMemoryPlan.layout",          "block，第 6 项内部", "--shared-copy-constraints=1:8:9:3", "历史 K DMA/swizzle: 1.0149x"),
     (37, "SinkWaitBufferReady",              "block，第 6 项内部", "自动",                    "延迟 readiness；无单项计时"),
     # ---- fragment IR：计算还是语义操作，物理存储未定 ----------------------
@@ -280,7 +301,7 @@ PIPELINE = [
     (10, "RetainInvariantFragments",         "fragment，第 80 项内部", "--retain-fragment-words=32", "按每线程 word 预算跨循环保留不变 fragment，减少重复读取；历史 causal: 1.08~1.10x/档"),
     # 非 CP-SAT 路径上任一距离非零即运行。
     ((29, 31), "PrefetchFragmentLDS",        "fragment，第 80 项内部", "--k-lds-prefetch=8 / --k-tail-prefetch=4，各自可选",
-     "迁移前：普通窗口 1.0272x（MyTest 路径）；归约窗口 1.0098x"),
+     "迁移前：普通窗口 1.0272x（FriskExe 路径）；归约窗口 1.0098x"),
     (11, "ScheduleAsyncCopies",              "fragment，第 80 项内部", "启发式；子流水末尾", "在依赖与同步约束内提前 DMA、推迟 wait，覆盖搬运延迟"),
     # CP-SAT 在此调用 processScheduleJSON；--cpsat-stop-after=1 成功后直接返回。
     (56, "ScheduleJSON / CP-SAT",             "fragment，可选驱动步骤", "--cpsat-export/import/baseline", "第 10 项后导出/导入调度；替代第 11 项"),
@@ -308,12 +329,14 @@ PIPELINE = [
     (60, "通用循环/存储清理（后段）",         "thread，多个标准 Pass", "默认",              "规范循环，用 SSA 值替代可消除的临时内存"),
     # 算术优化。简化affine的ub indice计算
     (17, "SimplifyBoundedAffine",            "thread",   "--simplify-bounded-affine=1",   "组合实测，见表后说明"),
+    (2,  "ReorderWorkgroups（延后分支）",     "thread，17 之后", "retain-fragment-words>0；非 CP-SAT 且 pipeline=0；设置重排选项",
+     "与早期分支二选一；先完成 Q retention 和范围化简，再引入分组 min/div/rem"),
     (24, "CanonicalizeThreadLDSAddresses",    "thread",   "swizzle 自动开启", "历史 causal: 1.0233x"),
     # 算术优化
     (19, "ApproximateThreadMath",            "thread",   "math=approx 或 mmac-recip",    "倒数复用；native exp2 属于 lowering"),
     # 计算图变化。暂时视为数学算法优化
-    (20, "ThreadMaskAddBypass",              "thread",   "--mask-add-bypass=approx（本 case 无 mask）",
-     "静态线程向量暴露后补处理第 83 项 BlockIR 未匹配的 mask/add 模式"),
+    (20, "ThreadMaskAddBypass",              "thread，当前主线中的可选补处理", "--mask-add-bypass=approx；要求 math=approx；含 CP-SAT；默认 off",
+     "main.cpp 仍显式调用：清除 uniform-mask 分支内 S+0，或改写 scf.if/select 的零 mask 加法；不要求 83 已执行；无 mask 通常不命中"),
     # 计算图变化。暂时视为数学算法优化
     (21, "ThreadReductions（local reduction）", "thread", "--local-reduce=legal|approx；非 CP-SAT", "缩短线程内归约依赖链；与 22 的 legal 兼容路径合用一次 Pass；历史 causal: 1.0347x（含 20、22）"),
     (22, "ThreadReductions（lane sum 兼容路径）", "thread，可选；与 21 合用一次 Pass", "--defer-lane-sum=legal；非 CP-SAT", "仅保留 i32 精确递推的延迟跨 lane 求和；f32 approx 已在 fragment 完成"),
@@ -338,7 +361,9 @@ PIPELINE = [
     (57, "AnalyzeRegisterPressure（thread）",  "thread，可选分析", "--analyze-register-pressure=1", "观察展开和调度后寄存器压力如何变化"),
     # ---- MLIR 后端：first/secondLowering 是组合流程，不是单个 Pass ---------
     (63, "firstLowering",                    "MLIR lowering 驱动", "默认",                  "降低 affine 循环，清理重复计算和无用符号；仅跳过已确认重复的入口 CSE"),
-    (64, "secondLowering",                   "MLIR lowering 驱动", "默认；以下 65/60/38/39/66~69/79 为其内部阶段", "先 LICM，再把控制流、内存和 GPU 操作译成 LLVM dialect"),
+    (64, "secondLowering",                   "MLIR lowering 驱动", "默认；以下 89/65/60/38/39/66~69/79 为其内部阶段", "先物化动态 ABI，再执行结构清理和 LLVM dialect 转换"),
+    (89, "materializeDynamicAttentionABI",    "第 64 项入口内部函数", "frisk.seq_len_args=[4,5,5,4]；校验受支持的动态布局",
+     "Q/K/V/O 裸指针 + qLen/kvLen，入口重建 memref sizes/strides；只支持 S 动态、B/H/D 静态的稠密 FP16 布局"),
     (65, "AmendAllocaOpAddrSpace",            "第 64 项内部", "ROCm private 地址空间为 5",      "为线程私有分配填写正确地址空间"),
     (60, "通用结构清理",                     "第 64 项内部", "默认",                         "展开 memref 步长信息、vector 循环，再清理"),
     ((38, 39), "SynchronizationCleanup（源码名 CoalesceWaitsAndBarriers）", "第 64 项内部", "38：--coalesce-waits=1 或 CP-SAT 保序；39：非 CP-SAT，不受 coalesce-waits 控制",
@@ -347,16 +372,18 @@ PIPELINE = [
     (79, "LowerFriskSchedBarrier",           "第 64 项内部", "默认，函数转 LLVM 后、加 GPU 属性前；仅 ROCm",
      "校验/声明调度 intrinsic 后把 frisk.sched_barrier 降为 llvm.amdgcn.sched.barrier(i32 mask)：mask 变成立即数实参，origin marker 原样保留，不是运行时 barrier"),
     (67, "LLVMFuncOpAddGPUAttr",              "第 64 项内部", "默认",                         "标明 GPU kernel、workgroup 大小及目标信息"),
-    (68, "GPUToROCDLOrNVVM",                 "第 64 项内部", "MyTest 目标为 ROCm",            "翻译线程编号、barrier 和目标相关数学操作"),
+    (68, "GPUToROCDLOrNVVM",                 "第 64 项内部", "FriskExe 目标为 ROCm",            "翻译线程编号、barrier 和目标相关数学操作"),
     (69, "VectorToLLVM",                     "第 64 项内部", "项目封装的 vector lowering",    "展开动态多维向量访问，转换为 LLVM 向量操作"),
     (66, "标量转 LLVM 与转换清理",            "第 64 项内部，标准 Pass", "默认",              "转换 arith/UB/index，清理临时 cast 和无用代码"),
     # ---- LLVM IR：寄存器处理与最终导出 ------------------------------------
     (70, "translateToLLVM / FriskLLVMTranslation", "LLVM 导出入口", "默认，包括 strict/cleanup=none", "导出真正的 LLVM IR，并补齐 MMA/锚点属性契约"),
     (25, "cleanupLLVMInstructions（early）",  "LLVM",     "非 CP-SAT；math!=strict；llvm-cleanup=both/early", "两次 InstCombine；不补齐导出契约"),
     (72, "anchorNextKSums（首次）",            "LLVM", "非 CP-SAT，匹配跨轮预取结构时生效",    "保护分母求和输入，避免被下沉到跨轮预取之后"),
-    (23, "optimizeRegisterLifetimes",        "LLVM",     "--register-lifetimes=1（默认）", "32 的 sum anchor 在它之前；CP-SAT 走保序模式"),
+    (23, "optimizeRegisterLifetimes",        "LLVM",     "--register-lifetimes=1（默认）", "先按 launch dimensions 合并重复 thread-id，再化简/重算地址；CP-SAT 保序时不合并 ID"),
     (73, "reuseLDSFragments",                 "LLVM，可选", "--lds-reuse-words=N；非 CP-SAT",  "在预算内复用已读 fragment，减少重复 LDS 读取"),
-    (75, "lowerAsyncDMA（最终导出）",          "LLVM 导出内部", "--dma-export 选择实现",          "发射目标 DMA 表达，并保护源地址的生命周期"),
+    (76, "canonicalizeLLVMExport（动态 DMA 前）", "LLVM 导出内部", "动态 asm128 且 k-lds-prefetch!=0；非 CP-SAT",
+     "先规范整数/GEP 表达式，使有界窗口证明能识别 uniform 基址与 lane 偏移"),
+    (75, "lowerAsyncDMA（最终导出）",          "LLVM 导出内部", "--dma-export 选择实现",          "动态 asm128 优先有界局部 descriptor，证明失败保留容量检查/同步回退；保护源地址生命周期"),
     (25, "cleanupLLVMInstructions（late）",   "LLVM，DMA 导出后", "非 CP-SAT；math!=strict；llvm-cleanup=both/late", "SimplifyCFG + 两次 InstCombine"),
     (76, "canonicalizeLLVMExport",            "LLVM", "k-lds-prefetch!=0；非 CP-SAT",         "合并最终 DMA 导出带来的重复描述符和表达式"),
     (72, "anchorNextKSums（再次检查）",        "LLVM", "非 CP-SAT；重复调用不重复加锚点",      "导出清理之后再次保护跨轮求和顺序"),
@@ -372,7 +399,7 @@ PIPELINE = [
 # 各自的 allow-mask 按“这一项要保护什么”计算，lowering 由第 79 项完成，详见 4H。
 # 33 之后先局部 lower async copy / GPU shuffle，再执行 18，使 wave setup 可见并保留结构化循环。
 # wave lowering 和可选的 18 都以 CSE 收尾。若最后一次 CSE 未改动 IR，且之后未执行
-# 35，MyTest 跳过 firstLowering 入口 CSE；独立调用 firstLowering 默认仍执行入口 CSE。
+# 35，FriskExe 跳过 firstLowering 入口 CSE；独立调用 firstLowering 默认仍执行入口 CSE。
 # translateToLLVM 已完成 MMA/锚点契约；25 的 early 在其后、23 之前执行，
 # late 在最终 DMA 导出后带 simplifyCFG=true 执行，两轮由 --llvm-cleanup 独立选择。
 # 23 后仅有可选的 LDS 复用 73；DMA 导出及 late 之后，k-lds-prefetch!=0 时
@@ -414,6 +441,9 @@ PIPELINE = [
 # 这几件事互相约束：提前搬运能减少等待，却可能多占 LDS 和寄存器，未必总是更快。
 #
 # ---- 4B. 进入 Frisk 的准备（42~50）---------------------------------------
+# --input_ir=frisk.block_ir 跳过 42~50，直接从 func 形式的 BlockIR 接入 36/40。
+# 静态模板可由 generate_block_ir.py 生成；动态示例为 blockIR_causal_dynshape.mlir，
+# 不能把静态生成器的 --shape 当作运行时 qLen/kvLen ABI。
 #
 # 前端写的是“对矩阵做计算”；后端需要知道“哪个线程读写哪个地址”。
 # 42~45 先整理函数、参数维度、循环和存储空间；46 换 kernel 外壳，47 转换里面的算子。
@@ -455,6 +485,8 @@ PIPELINE = [
 # 需要推断的计算通常要求 GEMM 起点；单纯显式搬运等路径可以跳过这项推断。
 #
 # ---- 4D. 前置规范化、存储版本化与调度（85、84、51、53、56）------------------------
+# 以下三阶段描述存储/调度契约；当前驱动还在 85 与 84 之间按条件调用 88。
+# 86/87 更早拆分尾块并证明 IO；88 外提带 full/tail 保护的循环不变输入，见第 5 部分。
 #
 # PreparePipeline → MultiVersionBuffer → AutoPipeline 是三个独立 Pass：
 #   85 负责有界展开和递推规范化；84 建立存储；51 消费已有存储并安排调度。
@@ -503,13 +535,13 @@ PIPELINE = [
 #   若同时处理 V/K0，分别给存储和调度 Pass 添加 double-buffer=true cross-iteration=true；
 #   两个 Pass 的选项可以独立设置；只启用调度而没有对应存储声明，不会凭空生成存储。
 #
-# MyTest 保持旧命令兼容，尚无三个 Pass 各自的启停总开关：
+# FriskExe 保持旧命令兼容，尚无三个 Pass 各自的启停总开关：
 #   --auto-pipeline-slots=S → 84 的 slots；默认 0 代表按标记取值，不是关闭。
 #   --auto-pipeline-distance=D → 51 的 prefetch-distance；默认 -1；0 只关闭循环预取。
 #   --v-double-buffer=1 → 84 / 51 / lower-frisk-fragments 的 double-buffer=true。
 #   --cross-bn-k0=1 → 84 / 51 / lower-frisk-fragments 的 cross-iteration=true。
 #   27/32 任一开启时才插入 85；84/51 在非 CP-SAT 路径中都会调用，是否改写由标记/选项决定。
-#   因此 MyTest 暂不能单独要求“只展开”或“V/K0 只做存储，不做调度”；独立工具可以。
+#   因此 FriskExe 暂不能单独要求“只展开”或“V/K0 只做存储，不做调度”；独立工具可以。
 #   --pipeline=0|1 仍只控制手动 stage/order 路径，0 不关闭上述启发式流程。
 #
 # 循环 hint 是什么时候加上的？当前有两条输入路径，这个分支只消费标记：
@@ -520,14 +552,14 @@ PIPELINE = [
 #   路径 B：输入还是 full-D Attention，QK 分块循环尚未生成。
 #     先在 Attn_p2 kernel 上指定 frisk.qk_pipeline_hint=N（注意多了 qk_）。
 #     TuneAttention.py 的共享 QK 输入路径也把 pipeline-stages=N 写到这个 kernel 属性。
-#     MyTest 在转换 kernel 前暂存该属性，ConvertFriskToBase 后写回 func。
+#     FriskExe 在转换 kernel 前暂存该属性，ConvertFriskToBase 后写回 func。
 #     第 40 项 TileAttention 的 tileQK 创建 QK 归约分块 affine.for 时，才将它写成
 #     循环属性 frisk.pipeline_hint=N；成功分块后删除函数上的 frisk.qk_pipeline_hint。
 #     若 QK tile 等于完整归约维度，tileQK 不创建新循环，也就不会通过此路径添加循环 hint。
 #
 # 因此共享 QK 主线的传递顺序是：
 #   输入/调优脚本：kernel.frisk.qk_pipeline_hint=N
-#     → MyTest 保留到 Frisk Base func
+#     → FriskExe 保留到 Frisk Base func
 #     → TileAttention：新 QK 循环.frisk.pipeline_hint=N
 #     → PromoteGlobalToSharedAsync
 #     → MultiVersionBuffer：读取循环 hint/槽数，建立版本并保留 hint
@@ -535,7 +567,7 @@ PIPELINE = [
 # 没有输入 hint 时，TileAttention 不会自行猜测预取深度，AutoPipeline 也不自动标注所有循环。
 # TuneAttention 的 pipeline-stages=keep 保留输入、none 删除标记、1 保留关闭标记；
 # --pipeline=1 是另一套显式 stage/order 调度入口，不负责添加这里的 hint。
-# 源码定位：TuneAttention.py::prepare_input；test_src.cpp 的 qkPipelineHint 保存/恢复；
+# 源码定位：TuneAttention.py::prepare_input；src/main.cpp 的 qkPipelineHint 保存/恢复；
 # TileAttention.cpp::tileQK；DeepgengraphToFrisk.cpp 中的循环 hint 复制。
 #
 # 第一步：两个入口分别收集标记循环（共用 applyLoopPlans）。
@@ -543,7 +575,7 @@ PIPELINE = [
 #   两种属性都要求正整数；只有 pipeline_hint 接受 unit。属性为 0、负数或不支持的
 #   格式会让 Pass 失败；选项 slots<0 或 distance<-1 也报错。
 #   目标必须是 Frisk Base affine.for；尚未转换的 scf.for 会跳过。
-#   MyTest 在 PromoteGlobalToSharedAsync 之后、PromoteGemmMatrixLoads 之前调用它；
+#   FriskExe 在 PromoteGlobalToSharedAsync 之后、PromoteGemmMatrixLoads 之前调用它；
 #   D>0 可将合格的同步 frisk.copy 转成异步搬运；D=0 保留同步 copy。
 #   CP-SAT 模式跳过 85/84/51 全部三个启发式 Pass；循环标记和 --pipeline=1 是独立入口。
 #
@@ -717,7 +749,7 @@ PIPELINE = [
 # 或已有显式调度/版本化归属的循环保留。
 # Q0/K0～Q3/K3 与 V0～V3 在同一 block 内可见，候选搬运流按源存储分别分析；
 # 当前双缓冲契约每 block 选择一个合法末尾流，其余搬运仍走依赖/别名检查的调度。
-# MyTest 将 --v-double-buffer=1 同时传给 84、51 和后端的 double-buffer 选项；
+# FriskExe 将 --v-double-buffer=1 同时传给 84、51 和后端的 double-buffer 选项；
 # --pipeline=0、没有循环 hint 时，这条路径仍可工作。CP-SAT 模式跳过全部早期启发式 Pass。
 #
 # MultiVersionBuffer.cpp::planSharedCopyStream 在同一 block 内识别 2~32 个 GM→shared copy：
@@ -739,7 +771,7 @@ PIPELINE = [
 # task readiness、别名活跃期和原 LDS 预算验证后，才建物理池、落实 handoff 和 DMA 移动。
 # 本例 4 个 V stage 使用两个 8192 B 槽，整个 kernel LDS 仍为 16384 B。
 # 证明失败时保留普通分配/安全调度；不重新发现没有早期标记的 V 流。
-# 因此单独启用 lower-frisk-fragments 的 double-buffer=true 不等价于完整 MyTest 路径。
+# 因此单独启用 lower-frisk-fragments 的 double-buffer=true 不等价于完整 FriskExe 路径。
 #
 # --cross-bn-k0=1 同时启用 MultiVersionBuffer / AutoPipeline / execution 的 cross-iteration。
 # 84 在首 DMA 写 frisk.cross_iteration_buffer=[1,0]，表示旧读者结束后跨轮复用同一个槽。
@@ -753,11 +785,11 @@ PIPELINE = [
 # Analysis/SharedMemorySchedule.cpp；FriskToBase/FriskFragIRReorder.cpp。
 #
 # ---- 4D.3 三种调度入口的区别 --------------------------------------------
-#   启发式 85 → 84 → 51：前置展开、建立循环/V/K0 存储、消费存储并调度。
+#   启发式 85 →（按条件 88）→ 84 → 51：前置展开/输入保留、建立存储、消费存储并调度。
 #       84 可单独运行；51 的 D=0 不改变循环，D>0 才预取；V/K0 时间计划由各自选项控制。
 #   53 PipelineSchedule：给 pipeline.stage/order，按已有分级和顺序展开流水。
 #       stage 表示提前多少级安排，order 表示稳态内发射顺序；生成预热/稳态/收尾。
-#       MyTest 的 --pipeline=1 会调用已有 attention 标注逻辑，再运行这个 Pass。
+#       FriskExe 的 --pipeline=1 会调用已有 attention 标注逻辑，再运行这个 Pass。
 #       它和 AutoPipeline 的 hint 是独立开关，不应当成同一个选项。
 #   56 ScheduleJSON / CP-SAT：在 Fragment 阶段建立依赖/资源约束调度图，导出给外部求解器；
 #       导入时先校验再应用。它是驱动流程，不能只在 Pass 列表中加一个名字就完成求解。
@@ -800,7 +832,7 @@ PIPELINE = [
 #
 # 61/62 先落实异步任务与 lane 通信，让 18 能看到其中不随循环变化的准备工作。
 # 63/64 是两段 PassManager 流程：先展开 affine，再逐步处理控制流、内存、GPU 和向量。
-# 64 内的 65 修正私有地址空间，38/39 一次调用内清理同步，66 转换通用操作，
+# 64 入口的 89 先物化动态 ABI，随后 65 修正私有地址空间，38/39 清理同步，66 转换通用操作，
 # 79 把调度边界降为 llvm.amdgcn.sched.barrier（见 4H），67 填 GPU 属性，
 # 68 选择 ROCm/NVVM 表达，69 完成向量 lowering。
 # 这里得到的 LLVM dialect 仍在 MLIR 里；70 才导出真正的 llvm::Module。
@@ -812,36 +844,41 @@ PIPELINE = [
 # 72 保护跨轮预取前的分母求和，23 缩短值需要被保留的时间，以降低寄存器压力。
 # 75 按 dma-export 选择 lowerWideAsyncDMAToBufferAsm、splitFullWaveAsyncDMAToDwords
 # 或 lowerWideAsyncDMAToHCU 等导出方式，并保护异步搬运源地址。
+# 动态 asm128 在启用 export canonicalization 时先运行一次 76，再证明局部 DMA 窗口。
 # 然后做 25 的 late 清理、按需执行 76、再次检查 72，最后由 77 运行常规 O3。
 # 输出 .ll 只完成了 LLVM IR 导出；生成 GPU 机器码和运行 kernel 是之后的工作。
 #
 # ---- 4G. 独立入口与未接入主线的名字，避免误读源码 --------------------------
 #
 # ConvertFriskBaseToThreadLevelIR：可直接从 block 降到 thread 的另一条路径；
-#     MyTest 主线采用第 6 → 13 项的 fragment 中间层，不会再串行运行此直接路径。
+#     FriskExe 主线采用第 6 → 13 项的 fragment 中间层，不会再串行运行此直接路径。
 # PlanWmmaLayoutConversions、SinkWaitBufferReady、PackSharedMemory 有独立 Pass 入口；
 #     主线分别在 55、37、78 所属流程内调用对应实现，不额外再跑一遍独立 Pass。
-# FriskCanonicalize / FuseBlockOpWithDTypeConvertOp：不是 MyTest 当前调用的 49；
+# FriskCanonicalize / FuseBlockOpWithDTypeConvertOp：不是 FriskExe 当前调用的 49；
 #     前者 dtype 融合仍未完成，后者有实现但没有接入此主线。
 # frisk-layout-infer：Pass 定义已注释；现在应查 LowerInfoAnalysis 和第 5/6 项。
 # frisk-overlap：目前是占位；不能把它算作已经实现的流水优化。
 # ExecutionOpInterface：操作共同提供的执行语义查询，辅助判断能否移动/融合，
 #     是基础设施而非单独 Pass；更详细说明见本部分末尾。
-# ThreadLazySoftmaxBase：旧 ThreadIR 输入的兼容入口；MyTest 已改用第 34 项的
+# ThreadLazySoftmaxBase：旧 ThreadIR 输入的兼容入口；FriskExe 已改用第 34 项的
 #     BlockLazySoftmaxBase，不在后段重复改写。ThreadDeferLaneSum 的 f32 入口也仅兼容旧输入。
 # prefetchMMACFragments：实现、调用和 --frag-prefetch / --frag-prefetch-words 已删除；
 #     当前 LDS 预取使用 29/31，普通 GM packet 预取使用 71，LLVM LDS 复用仍为 73。
 #
-# 源码索引（以下相对 3rd/deepgengraph/）：
-#   实际执行顺序：test/test_src.cpp；lib/Conversion/ConvertToLLVM/LowerPipe.cpp。
-#   LowerInfo：include/deepgengraph/Analysis/LowerInfo.h；lib/Analysis/LowerInfo.cpp。
-#   布局与线程转换：lib/Conversion/FriskToBase/FriskBaseToTheadlevelIR_plan2.cpp。
-#   前置展开与存储：lib/Pipeline/{PreparePipeline,MultiVersionBuffer,LoopBufferStorage}.cpp。
-#   共享循环分析与自动调度：lib/Pipeline/{LoopBufferPlan,AutoPipeline}.cpp；LoopBufferPlanInternal.h。
-#   手动/外部调度：lib/Pipeline/{PipelineSchedule,ScheduleJSON}.cpp。
-#   存储落实：lib/Conversion/FriskToBase/{FriskFragIRReorder,PackSharedMemory}.cpp。
+# 源码索引（以下相对 Frisk/）：
+#   实际执行顺序：src/main.cpp；src/Conversion/ConvertToLLVM/LowerPipe.cpp。
+#   LowerInfo：include/Analysis/LowerInfo.h；src/Analysis/LowerInfo.cpp。
+#   布局与线程转换：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
+#   前置展开与存储：src/Pipeline/{PreparePipeline,MultiVersionBuffer,LoopBufferStorage}.cpp。
+#   共享循环分析与自动调度：src/Pipeline/{LoopBufferPlan,AutoPipeline}.cpp；LoopBufferPlanInternal.h。
+#   手动/外部调度：src/Pipeline/{PipelineSchedule,ScheduleJSON}.cpp。
+#   存储落实：src/Conversion/FriskToBase/{FriskFragIRReorder,PackSharedMemory}.cpp。
 #
-# MyTest 默认值（不是 ThreadTilingTest 独立 Pass 的默认值）：
+# FriskExe 默认值（不是 ThreadTilingTest 独立 Pass 的默认值）：
+#   pipeline=0；reorder=1（控制 16 的展开后重排）；pack-shared=1；wmma-layout=shuffle。
+#   uniform-masks=0；fuse-mask-add=1；qk-tile=0 / vo-tile=0（自动选 tile）。
+#   threads 的驱动后备值为 128；未显式传入时保留已有输入线程属性，不能据此认定输入都是 128 线程。
+#   workgroup-group-size=0；reverse=false；query-axis=y；head-axis=x（与 reorder=1 独立）。
 #   retain-fragment-words=0；pv-interleave=0；v-double-buffer=0；k-dma=128；
 #   qk-interleave=0；pv-guard-group=-1；qk-guard-group=2；qk-prefetch-words=32。
 #   k-lds-prefetch=0；k-tail-prefetch=0；softmax-fragments=off；cross-bn-k0=0；
@@ -857,9 +894,11 @@ PIPELINE = [
 #   softmax-cvt-pack=rtz 还要求 native exp2 路径（math=approx 或 mmac-exp2）；
 #   strict / mmac / mmac-recip 下不改写，也不依赖 --register-lifetimes 开启。
 #   未设置 FRISK_GM_TO_SHM_MODE 时通常为 legacy；启用 CP-SAT 时默认 async。
-#   本说明的 DMA 调度要求显式选 async，不能把表中调优值当作裸 MyTest 默认行为。
+#   dma-pack=legacy；dma-export 在 async/hybrid 下默认 asm128，其余模式默认 split32。
+#   math 可取 strict|mmac|mmac-exp2|mmac-recip|approx；只有 approx 同时选择 native exp2 与倒数优化。
+#   本说明的 DMA 调度要求显式选 async，不能把表中调优值当作裸 FriskExe 默认行为。
 #
-# MyTest 已支持 --名称=值；旧位置参数及 <input> <output.ll> 简写仍兼容。
+# FriskExe 已支持 --名称=值；旧位置参数及 <input> <output.ll> 简写仍兼容。
 #   名称：input / pipeline / output / reorder / pack-shared / wmma-layout /
 #   math / threads / block-warps / register-lifetimes / uniform-masks /
 #   prefetch-packets / fuse-mask-add / lds-reuse-words / dma-pack / dma-export /
@@ -867,29 +906,34 @@ PIPELINE = [
 #   命名/位置参数混用时，位置编号不因命名项而前移；同一项重复指定会报错。
 #   未指定 --threads 时保留输入线程属性；--qk-tile=0 / --vo-tile=0 各自选择自动值。
 #   命名参数本身不改变优化或默认值；完整例见 causal_kv_shm_reuse_20261119/command.sh。
+#   当前启动路径：Frisk/build/src/FriskExe --input=PATH --output=PATH.ll ...。
+#   独立 Pass 工具：Frisk/build/src/test/ThreadTilingTest；历史回归脚本名中的 mytest 未改名，
+#   如 check_mytest_named_options.py 应显式传入当前 FriskExe 路径。
 #
-# MyTest 的三种流水入口：
-#   启发式 85 → 84 → 51（第 4/5 项之间）：27/32 任一开启时先展开标记内循环；
-#     存储和调度 Pass 随后分别运行。循环路径读取 hint/槽数并建立版本，再按距离调度。
+# FriskExe 的三种流水入口：
+#   启发式 85 →（按条件 88）→ 84 → 51（第 4/5 项之间）：27/32 任一开启时先展开标记内循环；
+#     retention>0 且 pipeline=0 时再保留不变 block 输入；之后建立存储并按距离调度。
 #     默认 hint=N 仍得到 S=N、D=N-1；D=0 保留存储结果，D>0 生成预取/FIFO/出口 wait。
-#     V/K0 不要求循环 hint；MyTest 的两个功能开关联动准备、存储、调度和后端，
+#     V/K0 不要求循环 hint；FriskExe 的两个功能开关联动准备、存储、调度和后端，
 #     尚无三个独立总开关。ThreadTilingTest 可单独调用/保存各阶段，详见 4D.1。
 #   手动 --pipeline=1：第 40 项后标注 stage/order，第 5 项及 CSE 后由 PipelineSchedule
 #     展开序言、稳态、收尾。AutoPipeline 尊重已有调度标记。
 #   CP-SAT（--pipeline=0）：--cpsat-export / --cpsat-baseline / --cpsat-import 任一启用，
-#     跳过 PreparePipeline、MultiVersionBuffer、AutoPipeline。第 7 项后仍跑 fragment 子流水的规范化、可选 22/9/10；
+#     跳过 86/88 及 PreparePipeline、MultiVersionBuffer、AutoPipeline，87 仍调用。
+#     第 7 项后仍跑 fragment 子流水的规范化、可选 22/9/10；
 #     跳过 34、8、29/31、11（由 heuristic-scheduling=false 控制）。
 #     在第 12 项前设置 cpsat.preserve_schedule，调用 processScheduleJSON，
 #     展开所选外循环内的静态循环，在 FragmentIR 导出问题/基线或校验并应用外部解。
 #     --cpsat-stop-after=1 到此为止。继续 lowering 时，15 依据解里的存储偏移或实际
 #     生命周期落实 LDS 与交接同步；禁用 16 的展开后重排以及 ThreadIR 的 21/71/29/26/41/30/33。
 #     第 22 项 approx 在调度前改变工作图，不再随 ThreadIR 优化一起禁用；i32 legal 兼容路径仍仅用于非 CP-SAT。
+#     第 20 项不在上述禁用名单中：mask-add-bypass=approx 时仍由驱动调用；83 同样按自身条件调用。
 #     secondLowering 仍执行 38，跳过 39。LLVM 在开启 23 时走保序的索引简化和地址重算，
 #     跳过启发式预取、两次 25、分母锚定和最终 O3。
 # 可选预取参数：ThreadPrefetchGlobalPackets 用 --prefetch-packets=1，LLVM reuseLDSFragments 用
 # --lds-reuse-words=N。
 # 可选分支补充（已列入 PIPELINE；按各自开关启用，不与主线混作默认链）：
-#   PreparePipeline（85）→ MultiVersionBuffer（84）→ AutoPipeline（51）：在第 4/5 项之间运行。
+#   PreparePipeline（85）→（按条件 88）→ MultiVersionBuffer（84）→ AutoPipeline（51）：在第 4/5 项之间运行。
 #     无 pipeline_hint / buffer_slots 不走循环改写；与旧位置参数 pipeline=0|1 独立。
 #     本例 --v-double-buffer=1 启用直线 V 流逻辑规划，不受循环 D=0 开关关闭。
 #     共用分析允许内部全为无内存副作用操作的 causal MaskOp；有副作用/未知嵌套操作仍拒绝。
@@ -912,7 +956,7 @@ PIPELINE = [
 #   ThreadPrefetchGlobalPackets（71）：晚期 ThreadIR，21/22 的归约兼容阶段之后、
 #     LDS/MMA/softmax 最终调度之前（--prefetch-packets=1）。
 #   reuseLDSFragments：LLVM 中、23 之后，由 --lds-reuse-words=N 或旧位置参数开启。
-# 具体选项与约束以 test_src.cpp、lib/Pipeline/ScheduleJSON.cpp 为准。
+# 具体选项与约束以 src/main.cpp、src/Pipeline/ScheduleJSON.cpp 为准。
 
 # ---- 4H. 调度屏障 frisk.sched_barrier 的 allow-mask 契约（26/29/30/41/79）--
 #
@@ -963,26 +1007,26 @@ PIPELINE = [
 #   把 mask 变成立即数实参，复制 origin marker（哪个 Pass 插的）供后续诊断，
 #   mask 属性本身不再保留；遇到签名冲突的已有声明直接报错。
 #
-# 证据程度：这一项目前只有结构检查（test/unittest/check_sched_barrier.py、
+# 证据程度：这一项目前只有结构检查（src/test/unittest/check_sched_barrier.py、
 #   check_thread_fragment_schedules.py、check_mma_interleave.py、
 #   check_pv_interleave.py、check_fragment_lds_prefetch.py），
 #   没有本次 mask 改动前后的同版 GPU 计时。
-# 源码：lib/Conversion/ConvertToLLVM/ThreadScheduleUtils.h（barrier_mask、guard、
+# 源码：src/Conversion/ConvertToLLVM/ThreadScheduleUtils.h（barrier_mask、guard、
 #   guardMemoryAndMMA、isRefinableMemoryMMAGuard、preservesScheduleBarriers）、
 #   同目录 ThreadPrefetchPairedLDS.cpp / ThreadInterleaveMMAChains.cpp /
 #   ThreadScheduleSoftmaxFragments.cpp / LowerFriskSchedBarrier.cpp；
-#   op 定义见 include/deepgengraph/Dialect/Frisk/IR/FriskOps.td。
+#   op 定义见 include/Dialect/Frisk/IR/FriskOps.td。
 
-# 已前移 / 合并关系（旧名字仅用于查历史，不是当前 MyTest 的执行入口）：
+# 已前移 / 合并关系（旧名字仅用于查历史，不是当前 FriskExe 的执行入口）：
 #   optimizeApproximateRegisterMath → 19 + native exp2 lowering。
 #   mask-add bypass → BlockIR 主路径 83 + ThreadIR 补处理 20；
 #   optimizeLocalReductions → 21；deferLaneSums → 22。
 #   canonicalizeLDSGEPs → 24；interleavePVAccumulators → 26。
-#   doubleBufferV → 51 内的 27 逻辑计划 + 15 内的 27 物理落实；独立 Thread V Pass 已删除。
+#   doubleBufferV → 84 声明存储 + 51 声明发射/依赖 + 15 内的 27 物理落实；独立 Thread V Pass 已删除。
 #   narrowKDMA → 28（已删除；--k-dma=64-swizzle 兼容翻译为 argument:8:9:3 约束）。
 #   prefetchPairedLDS / prefetchPairedLDSTail → 29/31 的 fragment 逻辑窗口 + 29 的 thread 物理配对。
 #   scheduleSoftmaxFragments → 30。prefetchNextK → 32 规划、15 落实，LLVM 保留 anchorNextKSums。
-#   lazySoftmaxBase / ThreadLazySoftmaxBase → 34（FragmentIR；旧 thread 入口仅兼容）。
+#   lazySoftmaxBase / ThreadLazySoftmaxBase → 34（BlockIR；旧 thread 入口仅兼容）。
 #   softmaxCvtPack → 35（ThreadIR 选择 + ROCm lowering）。
 #   prefetchGlobalPackets → 71（ThreadIR）；LLVM 旧入口仅供兼容，不在主线重跑。
 #   prefetchMMACFragments 已删除；LDS 逻辑预取归 29/31，不能继续使用 --frag-prefetch。
@@ -990,10 +1034,10 @@ PIPELINE = [
 #   fuseMMACAccumulators → 36 的 block 融合；25 改由 cleanupLLVMInstructions 清理。
 #   cleanupRegisterMMA → prepareLLVMExportContracts + cleanupLLVMInstructions，
 #     只保留为 LLVM-only 兼容组合入口；prepareRegisterMMAForLLVM 是前者的旧名别名。
-#     MyTest / 库导出直接在 FriskLLVMTranslation 中补齐契约，不再后置扫描 Module。
+#     FriskExe / 库导出直接在 FriskLLVMTranslation 中补齐契约，不再后置扫描 Module。
 #   LegacyLLVMExportTest 仍保留部分历史转换用于回归，且拒绝已删除的调度选项；
-#   第 33/34/35 项也拒绝在旧 LLVM 入口重放，需使用 MyTest / ThreadTilingTest。
-#   不能把旧 .ll 重放入口等同于当前 MyTest 流水线。
+#   第 33/34/35 项也拒绝在旧 LLVM 入口重放，需使用 FriskExe / ThreadTilingTest。
+#   不能把旧 .ll 重放入口等同于当前 FriskExe 流水线。
 
 # 优化方式 ：性能优化Pass 匹配的粒度能更细一点吗？是否有机会做的更加通用（一个Pass=拆成若干个工具组合）
 # 每个op的属性？—— elementwise reduce mma （是否有机会从Layout的角度进行？ 某一类Layout 做成opInterface ）
@@ -1020,8 +1064,8 @@ PIPELINE = [
 #   26/41 的 MMA 识别共用 ThreadScheduleUtils，不依赖 inline asm 的 has_side_effects；
 #   MLIR 阶段保留调度锚点，到 LLVM translation 才对严格匹配的寄存器 MMA 清除 sideeffect。
 #   这提供通用合法性查询，不代表所有优化已统一成可任意组合的接口调度器。
-#   源码：include/deepgengraph/Dialect/Frisk/IR/FriskInterfaces.{h,td}、
-#         lib/Dialect/Frisk/IR/FriskInterfaces.cpp（均在 3rd/deepgengraph 下）。
+#   源码：include/Dialect/Frisk/IR/FriskInterfaces.{h,td}、
+#         src/Dialect/Frisk/IR/FriskInterfaces.cpp（均在 Frisk 下）。
 
 
 # 第 40 项：TileAttention（frisk-tile-attention）
@@ -1037,7 +1081,7 @@ PIPELINE = [
 #   frisk.qk_pipeline_hint 传给循环的 frisk.pipeline_hint，TuneAttention 可独立控制。
 #   运行在 ConvertFriskToBase 后、两次 FriskOpFuse 之间，早于布局/DMA/流水规划。
 #   分块前融合得到的 alpha*O 显式累加器随 V/O 一起切片，不需要跨过下一片 V 的写入再融合。
-#   源码：3rd/deepgengraph/lib/Conversion/FriskToBase/TileAttention.cpp。
+#   源码：Frisk/src/Conversion/FriskToBase/TileAttention.cpp。
 
 # =============================================================================
 # 第 5 部分：Pass 前后对比
@@ -1049,6 +1093,10 @@ PIPELINE = [
 
 # ---- 2. ReorderWorkgroups：工作组分组 ---------------------------------------
 # 实测：L2 命中 74% -> 94%，耗时 1.957 -> 1.839 ms，是 non-causal 收益最大的一项。
+# 上述是历史静态配置。动态 query 轴由 frisk.seq_len_args + frisk.query_tile 绑定：
+# queries = (qLen - 1) // BM + 1（qLen>0），避免 qLen+BM-1 溢出。
+# 最后一组 width=min(group, queries-start)，reverse 使用 queries-1-q；head 轴仍须静态。
+# 开启 retention、非 CP-SAT 且 pipeline=0 时，本项延至 17 后；两个位置不会重复运行。
 
 def reorder_workgroups_before_group4(linear):
     # 对照配置 group=4：连续 4 个 block 是 head0 的 q0~q3，接着是 head1 的 q0~q3 ...
@@ -1213,6 +1261,9 @@ def retain_q_after():
 
 # 省了什么：等数据、等同步。循环里 Q 的 DMA、wait、barrier、LDS 读全部消失。
 # 代价：VGPR 228 -> 244（32 words/thread）。这是用寄存器换搬运。
+# 当前还可能由第 88 项先在 BlockIR 保留 Q；此时本项报告 0 不表示 retention 失效。
+# 动态回归的 4096 完整 query 块共读 Q 32768 B，而不是每个 BN 迭代重读；
+# 该结论来自 lane 模型，不应推广为所有短序列/不完整 query 块也有相同读取量。
 
 
 # ---- 11. ScheduleAsyncCopies：提前发 DMA，推迟 wait -----------------------------
@@ -1253,7 +1304,7 @@ def layout_sink_after():
     return convert_layout(O_native)              # 循环结束才转换一次
 
 # 省了什么：跨 lane 通信。ds.bpermute 是 DS 指令，计入 smem；循环内静态调用点 72 -> 8。
-# 代码：FriskBaseToTheadlevelIR_plan2.cpp 的 sinkLoopLayoutConversions。
+# 代码：FriskBaseToTheadlevelIR.cpp 的 sinkLoopLayoutConversions。
 # WMMA producer 布局还支持 3.1/shared、3.2/shuffle、3.3/b-permute、
 # 3.4/inner-inst-b-permute；3.4 在每条指令内排列 B 列，形状不支持时回退到 shuffle。
 # terminal C 输出保留 shuffle。planWmmaLayoutConversions 在 tiling 内生成可序列化
@@ -1286,7 +1337,7 @@ def lds_plan_after():
 # 限制：双缓冲 / 跨轮计划须满足原 LDS 预算、所有别名读写及 collective handoff 证明。
 # 不能满足时保留普通调度；选项开启不等于实际命中。展开 fragment 循环后再做后续 Thread 调度。
 # 代码：FriskToBase/FriskFragIRReorder.cpp 中的 LowerFriskFragments 调用
-#   lib/Analysis/SharedMemorySchedule.cpp 的 planSharedMemoryExecution / materializeExecution。
+#   src/Analysis/SharedMemorySchedule.cpp 的 planSharedMemoryExecution / materializeExecution。
 
 
 # ---- 17. SimplifyBoundedAffine：用循环范围消掉除法【仅组合实测】---------------
@@ -1345,33 +1396,77 @@ def approx_math_after(x, L):
 
 # 上面合并展示两件事：本 Pass 只把 arith.divf 改为共享倒数的乘法；
 # native exp2 在已有 math.exp2 → rocdl.exp2 lowering 中由 approx / mmac-exp2 选择。
-# MyTest 在 math=approx / mmac-recip 下运行本 Pass，位置在展开和 SSA 清理之后。
+# FriskExe 在 math=approx / mmac-recip 下运行本 Pass，位置在展开和 SSA 清理之后。
 # 同一基本块、相同 SSA 分母、FP32 标量/向量才复用；常量分母和 strictfp/optnone 跳过。
 # 只有倒数获 arcp，乘法不额外获得 reassoc/nnan/ninf 等假设。
 # 省了什么：空转。一次倒数代替多次除法；近似倒数改变数值约定。
-# 代码：ConvertToLLVM/ApproximateThreadMath.cpp；记录：generated_ir/thread_approximate_math/README.md。
+# 代码：ConvertToLLVM/ApproximateThreadMath.cpp；记录：Frisk/generated_ir/thread_approximate_math/README.md。
 
 
-# ---- 20. ThreadMaskAddBypass：causal 完全可见分支跳过 S+0（无 mask 时无效果）--
+# ---- 83. BlockMaskAddBypass：布局规划前绕过整 tile 的零 mask 加法 ------------
+# 实际先执行本项；稳定编号沿用历史，不按编号排序。34 若开启，必须先完成基准递推改写。
+# FriskExe 调用条件：mask-add-bypass=approx 且 uniform-masks=1，
+#   且（fuse-mask-add=1 或 causal-mask=finite）；approx 另经全局 math=approx 校验。
+# 默认 mask-add-bypass=off、uniform-masks=0，因此只传 math=approx 不会启用本项。
+
+def block_mask_bypass_before(score_tile):
+    mask_tile = causal_mask_tile()                  # 整块 frisk.mask
+    return score_tile + mask_tile                   # 紧邻的唯一 frisk.add 消费者
+
+
+def block_mask_bypass_after(score_tile):
+    # 编译器证明控制条件在整个 workgroup 一致；QK 计算仍在分支外。
+    if whole_tile_is_clear():
+        return score_tile                          # 不生成本 tile 的 mask/add
+    return score_tile + causal_mask_tile()
+
+# 匹配：静态二维浮点 mask，正零 clear 值，三角条件，起始坐标为 workgroup-uniform；
+#   当前也接受 causal OR KV padding；keyLimit 须 uniform，clear tile 还须最后一列 < keyLimit。
+#   mask 必须只有一个紧邻 add 消费者，结果形状/元素类型/布局兼容。
+#   memref score 必须来自 ComputedTile，不能用物理可变缓冲别名替代 add 的新值。
+#   标量 mask 体可用 select/scf.if；shared 结果标注通过公共 tile 布局桥接保留语义。
+# 改写：生成带 frisk.block_tile_if / frisk.uniform_mask / frisk.mask_add_bypass 的 scf.if；
+#   这些是属性，不是名为 frisk.block_tile_if 的独立 op。
+#   masked 分支标记 frisk.mask_clear_tile_excluded，避免后续再做同一整 tile 特化。
+# 省了什么：完整可见 tile 上的 mask 生成与 score+0；没有同版 GPU 单项计时。
+# 代码：Frisk/src/Conversion/FriskToBase/BlockMaskAddBypass.cpp；接线：Frisk/src/main.cpp。
+# 检查：Frisk/src/test/unittest/check_block_mask_add_bypass.py。
+
+
+# ---- 20. ThreadMaskAddBypass：线程 SSA 暴露后继续处理剩余零 mask 加法 --------
+# 当前仍在 FriskExe 主线调用，不只是独立工具里保留的历史兼容入口。
+# 实际顺序：19（若开启）→ 20 → 21/22 的 thread 归约（若开启）→ 71/29/26/41/30/33。
+# 调用只要求 mask-add-bypass=approx（全局已要求 math=approx），不要求 uniform-masks，
+#   不要求 fuse-mask-add，也不要求 83 已执行/命中；CP-SAT 模式也没有在驱动处跳过它。
 
 def mask_bypass_before(S):
     mask = 0 if fully_visible else causal_mask()
-    return S + mask                                  # 完全可见时白白加一次 0
+    return S + mask                                  # clear 分支仍有 S+0
+
 
 def mask_bypass_after(S):
     return S if fully_visible else S + causal_mask()
 
-# 当前处理 Thread SSA 中的 Frisk mask、单结果 scf.if / arith.select，
-# 支持静态 extract/shuffle/broadcast 等 vector 包装及多个 add 消费者。
-# 分支形式把 add 放进 masked 分支；select 形式保留 select，不保证硬件跳过 add。
-# 限制：--mask-add-bypass 仅 off|approx；允许 signed-zero 差异，不保证 NaN 位模式。
+# 当前实现分两步：
+#   1. 对带 frisk.uniform_mask 的 scf.if，折叠 clear 分支内能证明为正零的 addf 操作。
+#      这也覆盖 tiling 已融合 mask/add、但静态展开前尚未消除 S+0 的情况。
+#   2. 匹配尚未标记 bypass 的单结果 scf.if / arith.select 及其静态向量使用图，
+#      支持 extract/shuffle/broadcast 等包装及多个 add 消费者。
+# 它处理的是 lowering 后的 SSA 模式，不再匹配 BlockIR 的 frisk.mask + frisk.add。
+# 分支形式把 add 放进 masked 分支；select 形式仍为 select，不保证硬件跳过 add。
 # 动态索引、逃逸消费者、内存/同步边界、不能证明 clear lane 为 +0 时不改写。
-# 代码：ConvertToLLVM/ThreadMaskAddBypass.cpp；记录：generated_ir/thread_mask_add_bypass/README.md。
-# 第 83 项 BlockMaskAddBypass 是 MyTest 的主实现，在第 34 项之后运行，以免破坏
-# lazy-softmax 的 QK+mask 匹配。支持 select/scf.if 标量 mask 与 shared 结果标注，
-# 证明 workgroup-uniform 后生成 frisk.block_tile_if，公共结果/yield 布局桥接负责降级。
-# 诊断 stage=block 的 additions 按逻辑 tile 元素计数，ThreadIR 按 arith.addf 操作计数。
-# 检查：test/unittest/check_block_mask_add_bypass.py、check_block_lazy_softmax_base.py。
+# 两个 Pass 均只支持 off|approx，允许 signed-zero 差异，不保证 NaN 位模式；
+#   共用 include/Conversion/MaskAddBypass.h 的 strictfp/optnone/浮点环境保护。
+# 无 mask 的说明配置通常没有候选；即使驱动调用了 Pass，也不代表有优化收益。
+# 诊断：MaskAddBypassBlock 的 additions 按逻辑 tile 元素计数，
+#   MaskAddBypassThread 按 arith.addf 操作计数，两者不能直接相加比较工作量。
+# 独立入口（ThreadTilingTest）：--frisk-block-mask-add-bypass='mode=approx' 与
+#   --frisk-bypass-mask-adds='mode=approx'；独立 Pass 的 mode 默认 approx，区别于驱动默认 off。
+# 代码：Frisk/src/Conversion/ConvertToLLVM/ThreadMaskAddBypass.cpp；
+#   定义：Frisk/include/Conversion/ConvertToLLVM/Passes.td；接线：Frisk/src/main.cpp。
+# 检查：Frisk/src/test/unittest/check_mask_add_bypass.py（ThreadIR），
+#   Frisk/src/test/unittest/check_early_mask_add_bypass.py（早期改写与 lowering 衔接）。
+# 历史记录：Frisk/generated_ir/thread_mask_add_bypass/README.md，不代表本次重新实测。
 
 # ---- 21. ThreadLocalReduction：局部四链归约 ----------------------------------
 
@@ -1395,7 +1490,7 @@ def local_sum_after(x):
 # 第 22 项 f32 approx 已前移到 fragment 调度前，独立于本项；本项仍在 CP-SAT 时跳过。
 # 原 ThreadReductions 组合入口及两个 thread 独立入口保留兼容，支持旧 threadIR 输入。
 # ThreadTilingTest 可用 --frisk-thread-reductions='local-reduce=legal defer-lane-sum=approx wave-size=64'。
-# MyTest 的 --defer-lane-sum=legal 仍走 thread i32 兼容路径；typed reduce_frag 当前只支持浮点。
+# FriskExe 的 --defer-lane-sum=legal 仍走 thread i32 兼容路径；typed reduce_frag 当前只支持浮点。
 # 代码：ConvertToLLVM/ThreadLocalReduction.cpp。
 
 
@@ -1426,12 +1521,12 @@ def defer_sum_after():
 # 不再次执行本地归约或添加单位元。原来的 local reduction 顺序保持，21 可在后段独立优化它。
 # 位于第 80 项内部、8 之前；34/83 已在 BlockIR 执行，启发式和 CP-SAT 都消费改写后的 SSA 图。
 # ScheduleJSON 将 butterfly 的 shuffle/add 纳入归约 issue_units，出口通信也有显式节点。
-# MyTest 使用 wave64；独立 --frisk-fragment-defer-lane-sum='approximate=true wave-size=32|64'。
+# FriskExe 使用 wave64；独立 --frisk-fragment-defer-lane-sum='approximate=true wave-size=32|64'。
 # 默认关闭，f32 必须 approx；严格 FP、未知调用、非零初值、不一致缩放及逃逸状态保守跳过。
 # 当前按完整寄存器状态匹配，最多 128 元素；分析副本小循环最多 64 轮，65536 op 预算。
 # legal 的 i32 能力保留在原 thread Pass；浮点分配律不保证任意输入逐位等价。
 # 代码：FriskToBase/FragmentDeferLaneSum.cpp；兼容：ConvertToLLVM/ThreadDeferLaneSum.cpp。
-# 检查：test/unittest/check_fragment_defer_lane_sum.py；CPU lane 模型执行 lowering 后的 LLVM，
+# 检查：src/test/unittest/check_fragment_defer_lane_sum.py；CPU lane 模型执行 lowering 后的 LLVM，
 # 不代表目标 GPU 性能结论，也不把历史组合加速比当成本次迁移的单项收益。
 
 
@@ -1457,7 +1552,12 @@ def lifetimes_after():
 # 不再要求本项先生成 identity 才能匹配第 35 项；第 32 项的分母锚定仍须在本项之前完成。
 # lazy 慢路径引入纯计算分支后，地址重算器会在合法汇合点复用支配它的 header 地址缓存，
 # 避免快路径每轮重算公共 DMA/LDS 地址；内存/副作用/汇合约束不满足时不复用。
-# 验证记录：generated_ir/thread_lazy_softmax_base_fix_20261118/README.txt。
+# 验证记录：Frisk/generated_ir/thread_lazy_softmax_base_fix_20261118/README.txt。
+# 动态 full/tail 分支可重复读取 thread-id，合流后的 PHI 会遮住纯线程地址表达式。
+# 当前 canonicalizeThreadIDs 根据 !reqd_work_group_size 的全轴范围，在入口合并 ID，
+# 再由 InstCombine 消去冗余 PHI，恢复线程表达式化简和地址重算；不外提分支局部 range。
+# 仅处理有合法 launch dimensions 的 AMDGPU kernel；CP-SAT preserveSchedule 不运行此合并。
+# 这只说明恢复了优化机会，不能据此声称最终 VGPR 或 spill 已降低。
 
 
 # ---- 24. CanonicalizeThreadLDSAddresses：公共地址锚点 + 常量偏移 ---------------
@@ -1480,7 +1580,7 @@ def lds_gep_after(lane):
 # Thread LDS load 的 alignment 与常量差，记录为 frisk.lds_load 的 storage/anchor/offset。
 # 使用符号 affine 差或完整线程范围的精确求值；未知地址不采样、不假定相邻。
 # LLVM lowering 机械生成带对齐的公共 GEP，后端仍决定是否选 ds_read2_b64。
-# 29/31 开启时，第 42 项前会单独调用本 Pass 供物理配对使用。QK 交错也会单独调用。
+# 29/31 开启时，第 29 项的 ThreadIR 物理配对前会按需调用本 Pass；第 41 项 QK 交错前同样检查。
 # 代码：ConvertToLLVM/CanonicalizeThreadLDSAddresses.cpp。
 
 
@@ -1512,7 +1612,7 @@ def llvm_cleanup_after(x):
 #   无 Frisk translation 扩展的外部导出仍保守；LLVM-only 兼容输入可显式执行
 #     prepareLLVMExportContracts，旧 cleanupRegisterMMA 是它与通用清理的组合。
 # 源码：ConvertToLLVM/{CleanupRegisterMMA,FriskLLVMTranslation,TranslateToLLVM}.cpp。
-# 回归：test/unittest/check_llvm_cleanup_contracts.py、check_register_anchor_export.py。
+# 回归：src/test/unittest/check_llvm_cleanup_contracts.py、check_register_anchor_export.py。
 # 同配置四模式的静态计数与输出一致性见第 6 部分；不能按指令数直接选最快模式。
 
 
@@ -1616,8 +1716,8 @@ def k_address_swizzle(a):
 # attention 名称或固定参数位置。--shared-copy-constraints=argument:bytes[:xor-src:xor-dst]
 # 显式绑定 ABI 参数；旧 --k-dma=64-swizzle --k-dma-arg=1 翻译为 1:8:9:3。
 # swizzle-k=8:6 与它组合；8 B 包内可保留 bit3 XOR，读写必须使用相同物理映射。
-# 代码：Analysis/SharedMemoryPlan.cpp、FriskToBase/FriskBaseToTheadlevelIR_plan2.cpp；
-# 记录：generated_ir/shared_memory_plan/README.txt。NarrowKDMA 已删除。
+# 代码：Analysis/SharedMemoryPlan.cpp、FriskToBase/FriskBaseToTheadlevelIR.cpp；
+# 记录：Frisk/generated_ir/shared_memory_plan/README.txt。NarrowKDMA 已删除。
 
 
 # ---- 29/31. PrefetchFragmentLDS 提前读取，ThreadPrefetchPairedLDS 落实物理读对 --
@@ -1711,11 +1811,11 @@ def tail_prefetch_after():
 
 # ---- 32. SharedMemoryPlan.execution：跨轮首 DMA 预取 + LLVM 分母锚定 ------------
 # --cross-bn-k0=1 同时映射为 MultiVersionBuffer / AutoPipeline / lower-frisk-fragments 的 cross-iteration=true。
-# MyTest 还会先运行 PreparePipeline；存储侧声明首 DMA 的单槽复用，调度侧声明首发/末片锚点。
+# FriskExe 还会先运行 PreparePipeline；存储侧声明首 DMA 的单槽复用，调度侧声明首发/末片锚点。
 # SharedMemoryPlan.execution 联合验证两份契约和物理生命周期，再落实跨轮发射。
 # 调用链：planSharedMemoryExecution → collectCrossIteration，验证后由
 # materializeCrossIteration 落实；首次发射、跨轮生命周期、槽位和 handoff
-# 与第 27 项的物理计划协调。MyTest 不在 LLVM 重试预取。
+# 与第 27 项的物理计划协调。FriskExe 不在 LLVM 重试预取。
 
 def next_k_before():
     for n in tiles:
@@ -1790,8 +1890,7 @@ def elide_barrier_after():
 # 两端仅可跨纯寄存器运算 / GPU shuffle，内存、调用、嵌套控制和其他同步都会阻断。
 # 只删尾部 reader barrier，保留循环头 readiness 及出口 drain；strictfp/optnone 跳过。
 # 代码：ConvertToLLVM/ThreadElideBackedgeBarrier.cpp；
-# 当前回归：3rd/deepgengraph/test/unittest/check_thread_backedge_barrier.py。
-# 当前回归：3rd/deepgengraph/test/unittest/check_thread_backedge_barrier.py。
+# 当前回归：Frisk/src/test/unittest/check_thread_backedge_barrier.py。
 
 
 # ---- 34. BlockLazySoftmaxBase：BlockIR 改写滞后 softmax 基准 ----------------
@@ -1848,9 +1947,9 @@ def lazy_base_after(T=8, use_cvt_pack=False):
 # 当前回归：check_block_lazy_softmax_base.py、check_block_lazy_softmax_noncausal.py、
 #   check_block_lazy_softmax_pipeline.py；覆盖 causal/noncausal、数值、LLVM/O3 CFG 和延迟 DMA。
 #   CPU 模型不模拟目标寄存器分配或 GPU 时序；性能仍需目标设备验证。
-# 代码：3rd/deepgengraph/lib/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp；
-#   test/test_src.cpp 接入；FriskBaseToTheadlevelIR_plan2.cpp 降低谓词及 score 返回值。
-#   旧 ThreadIR 兼容入口仍在 lib/Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.cpp。
+# 代码：Frisk/src/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp；
+#   src/main.cpp 接入；FriskBaseToTheadlevelIR.cpp 降低谓词及 score 返回值。
+#   旧 ThreadIR 兼容入口仍在 src/Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.cpp。
 
 
 # ---- 35. ThreadSoftmaxCvtPack：每两个 FP32 的转换与打包合成一条指令 -----------
@@ -1879,7 +1978,7 @@ def softmax_cvt_pack_rocm_lowering(w):
 # 匹配：math.exp2 直接产生 vector<4xf32>，经未显式指定舍入模式的 arith.truncf
 #   变为 vector<4xf16>，且所有 half 使用都必须是可识别 MMAC 的 A 操作数。
 #   支持 typed frisk.warp_mma_rr 或校验过的 MMAC inline asm；只替换这条 narrowing 边。
-# 限制：需显式 rtz + native exp2（MyTest 的 math=approx 或 mmac-exp2），
+# 限制：需显式 rtz + native exp2（FriskExe 的 math=approx 或 mmac-exp2），
 #   函数需有正数 thread_num；strictfp/optnone、非 exp2、错误宽度、显式舍入、
 #   half 外逃或同时作为 B 操作数的转换都跳过；安全转换仍可在同函数中单独改写。
 #   分母仍累计 FP32 W，最终输出转换保留原舍入；RNE -> RTZ 会改变数值，不能声称逐位等价。
@@ -1890,15 +1989,15 @@ def softmax_cvt_pack_rocm_lowering(w):
 #   排在第 34 项之后，但不要求开启它，也不依赖 workgroup-uniform 控制流。
 # 历史实测：实验版 lazy_t8 1.571839 -> lazy_t8_pk_rtz 1.505759 ms（1.0439x，下降约 4.2%）；
 #   旧 LLVM Pass 固化版 pass_pk_rtz.o3.ll 复测 1.505119 ms，VGPR 228、scratch 0。
-#   固化版以原 lazy_t8.ll 为输入；不能把该计时标成当前 MyTest 全流水线重导出的成绩。
+#   固化版以原 lazy_t8.ll 为输入；不能把该计时标成当前 FriskExe 全流水线重导出的成绩。
 #   保留 RNE 的 SDWA 实验版为 1.538879 ms；日志注明 PK_RNE 指令不支持，均非此 Pass 模式。
-# 代码：3rd/deepgengraph/lib/Conversion/ConvertToLLVM/SoftmaxCvtPack.cpp。
+# 代码：Frisk/src/Conversion/ConvertToLLVM/SoftmaxCvtPack.cpp。
 #   FriskOps.td / FriskOps.cpp 定义及验证 convert_pack；GPUToNvvmRocdl.cpp 实现 lowering；
 #   FriskLLVMTranslation.cpp 在翻译时补齐锚点属性，LLVM 级 softmaxCvtPack 改写已移除。
-# 当前验证：3rd/deepgengraph/test/unittest/check_softmax_cvt_pack.py 覆盖匹配边界、幂等、
+# 当前验证：Frisk/src/test/unittest/check_softmax_cvt_pack.py 覆盖匹配边界、幂等、
 #   FP32 sum DAG、类型验证、元素打包顺序、生命周期锚点、LLVM/O3 及旧入口拒绝。
-# 历史验证：generated_ir/noncausal_cvt_pack_pass/{validation.json,integration_validation.json}。
-# 迁移产物：generated_ir/thread_softmax_cvt_pack_20261118/noncausal/generation.json
+# 历史验证：Frisk/generated_ir/noncausal_cvt_pack_pass/{validation.json,integration_validation.json}。
+# 迁移产物：Frisk/generated_ir/thread_softmax_cvt_pack_20261118/noncausal/generation.json
 #   记录 16 个 convert_pack -> 32 条 packed conversion 及 LLVM verify 通过；
 #   assembly_audit/diagnosis.json 未发现结构性回退，但缺同基线汇编与成对 GPU 重测，
 #   不能据此宣称 ThreadIR 迁移有独立性能收益。
@@ -1918,7 +2017,7 @@ def block_gemm_fuse_after(A, B, old, alpha):
 # 省了什么：整块临时结果和后续 add，让布局推断直接看到累加器，避免依赖 LLVM 兜底。
 # 限制：GEMM 是单用户、零初值，add 与 seed 同形同元素类型；支持 add 两种操作数顺序。
 # 不匹配广播、非零 seed、多用户、已调度/已 tiled 的 op 或中间写/同步/未知效果。
-# 浮点累加顺序改变，需 allow-reassociation=true；MyTest 仅在 math!=strict 时许可。
+# 浮点累加顺序改变，需 allow-reassociation=true；FriskExe 仅在 math!=strict 时许可。
 # 分块前融合避免后续 V slice 的 alloc/copy 隔开 GEMM 与 add；tiler 将 seed 随 V/O 切分，
 # 不放宽跨写、跨同步的合法性检查。分块后的第二次尝试保留新暴露的机会。
 # 第 7 项仍处理 strict / block 融合回退后剩余的 fragment add；25 只清理 LLVM 指令。
@@ -1966,7 +2065,7 @@ def coalesce_sync_after():
 # 限制：状态只在同一 block 内有效；内存、调用、opaque asm、新 async、partial wait、
 # 未知 target op、region / 控制流边界均重置状态。barrier → wait-all → barrier 保留后一个
 # publication，因为前一个 barrier 不能发布随后 wait 才完成的写。
-# 代码：ConvertToLLVM/CoalesceWaitsAndBarriers.cpp；说明：lib/Pipeline/README.md。
+# 代码：ConvertToLLVM/CoalesceWaitsAndBarriers.cpp；说明：src/Pipeline/README.md。
 
 
 # ---- 39. CoalesceWaitsAndBarriers 的依赖分析阶段 -------------------------------
@@ -2008,21 +2107,27 @@ def causal_mask_i32_after(score, row, col, diagonal=1):
     return score + (-inf if masked else 0.0)         # 保留原 mask 和浮点加法语义
 
 
-def causal_mask_finite_after(score, row, col, diagonal=1):
-    masked = i32(row) + i32(diagonal) <= i32(col)
+def causal_mask_finite_after(score, row, col, diagonal=1, kv_len=None):
+    # 与 i32 缩窄分开：证明坐标范围后可用 i32，否则保留原 index/64-bit 比较。
+    masked = row + diagonal <= col
+    if kv_len is not None:
+        masked = masked or col >= kv_len            # 尾块仍排除 padding key
     return -inf if masked else score                # 直接选结果，省去 score+mask
 
 # 省了什么：范围证明允许用 i32 比较，去掉通用比较路径的额外计算/锚点；
 #   finite 进一步消掉本例 16 个 vec4 mask add，降低 ALU 工作和寄存器压力。
-# 限制：范围未知、负坐标或可能溢出时回退；finite 还要求 -inf/+0 mask、
+# 限制：范围未知、负坐标或可能溢出时不做 i32 缩窄；finite 不以缩窄成功为前提。
+#   finite 仍要求 -inf/+0 mask、
 #   单个紧邻 add 消费者，并显式假定 pre-mask score 有限、允许 signed-zero 差异。
 #   NaN/+inf 的传播不在 finite 的等价约定内；i32 模式没有这个浮点假设。
+# 当前识别 causal OR padding；完整 KV 主循环可由 87 证明 padding 恒假，尾块保留。
+# 83 的整 tile bypass 同样必须证明最后一列 < kvLen，不能只看 causal 可见性。
 # 配套：K-tail 预取允许跨过纯寄存器 icmp/select，DMA/wait/barrier 仍是边界。
 # 实测：同一 causal 配置的 off+PKRTZ 1.787039 ms、scratch 100，
 #   finite+PKRTZ 1.199839 ms、scratch 0，二者 VGPR 均为 256（pmc_test.log）。
 #   包含 mask lowering 与配套预取变化，不能把总收益全部归给少做一次加法。
-# 代码：FriskBaseToTheadlevelIR_plan2.cpp / CausalMaskLowering.h（FriskToBase 目录）。
-# 验证记录：generated_ir/causal_mask_lowering/README.txt 与 validation.json；
+# 代码：FriskBaseToTheadlevelIR.cpp / CausalMaskLowering.h（FriskToBase 目录）。
+# 验证记录：Frisk/generated_ir/causal_mask_lowering/README.txt 与 validation.json；
 #   27 次 LLVM CPU 执行通过，测试中的 i32/finite 与 off 输出逐位相同，不等于任意输入等价。
 
 
@@ -2030,7 +2135,7 @@ def causal_mask_finite_after(score, row, col, diagonal=1):
 # 与第 26 项共用通用入口 frisk-thread-interleave-mma-chains；
 # 本项使用 operand-source=lds load-motion=bounded；旧 qk 名称仅为兼容别名。
 # 默认关闭；--qk-interleave=0|1|2|4，guard 默认 2，prefetch-words 默认 32。
-# 位置：第 42、26 项之后、30 之前；单独开启也会先执行 LDS 地址规范化。
+# 位置：第 29 项物理配对、第 26 项 PV 交错之后、30 之前；单独开启也先执行第 24 项地址证明。
 
 def qk_interleave_before(a, b):
     # 示意两条等深链；实际从 SSA 的累加关系识别，不依赖 attention 的变量名。
@@ -2065,7 +2170,7 @@ def qk_interleave_after(a, b):
 # guard=0 只是去掉本 Pass 的提示，不保证后端仍保持交错，也不删除其他 Pass 的 guard。
 # 保留 FP 属性，不要求 math=approx；strictfp/optnone 函数仍跳过。
 # 计划成功后才修改 IR；通用 Pass 用 frisk.mma_interleave 标记已调度的 MMA。
-# 代码：ConvertToLLVM/ThreadInterleaveMMAChains.cpp；回归：test/unittest/check_mma_interleave.py。
+# 代码：ConvertToLLVM/ThreadInterleaveMMAChains.cpp；回归：src/test/unittest/check_mma_interleave.py。
 
 
 # ---- 71. ThreadPrefetchGlobalPackets：用 exp2 计算窗口覆盖普通 GM 读取 ------
@@ -2083,7 +2188,7 @@ def global_packets_after(x, ptr):
     w = exp2(x)                                     # packet 在路上时先做独立计算
     return consume(w, packet0, packet1)
 
-# 开关：MyTest --prefetch-packets=1，默认 0，CP-SAT 跳过；位于 thread 归约之后、
+# 开关：FriskExe --prefetch-packets=1，默认 0，CP-SAT 跳过；位于 thread 归约之后、
 # 最终 LDS/MMA/softmax 调度之前。普通 GM→寄存器 load 与第 4/51 项的 GM→LDS DMA 不同。
 # 匹配 f32 math.exp2 后同块内的地址空间 1 读取，支持 memref/affine/vector load；
 # 每包最多 128 bit，每批默认最多 8 个 32-bit payload word，上例两个 half4 共占 4 words。
@@ -2093,22 +2198,147 @@ def global_packets_after(x, ptr):
 # 普通 LDS 读写可在依赖验证通过后跨越；GM store 会终止候选窗口。
 # 函数标记 frisk.global_prefetch 保证幂等，并防止 legacy LLVM 入口重复使用预取预算。
 # 独立入口 --frisk-thread-prefetch-global-packets='max-words=8' 可调整预算；
-# MyTest 的 --prefetch-packets 仅控制开关。无本项单独 GPU 计时。
+# FriskExe 的 --prefetch-packets 仅控制开关。无本项单独 GPU 计时。
 # 代码：ConvertToLLVM/ThreadPrefetchGlobalPackets.cpp；
-# 回归入口：test/unittest/check_thread_packet_prefetch.py（预算、边界、幂等及驱动接线）。
+# 回归入口：src/test/unittest/check_thread_packet_prefetch.py（预算、边界、幂等及驱动接线）。
+
+
+# =============================================================================
+# 第 5 部分补充：动态长度与尾块相关优化（2026-12-07 源码对齐）
+# =============================================================================
+# 动态示例：blockIR_causal_dynshape.mlir / generate_kernel_causal_dynshape.sh。
+# 当前样例固定 B=1、H=32、D=128，BM=BN=128；qLen/kvLen 为独立的正整数。
+# Q/O 物理形状为 (B,H,qLen,D)，K/V 为 (B,H,kvLen,D)，均为连续 BHSD FP16。
+# K 在 IR 中逻辑上为 BHDS，strides=[H*kvLen*D,kvLen*D,1,D]，调用方无需转置。
+# 启动 grid=(ceil(qLen/128),32,1)，block=(256,1,1)；不伪造静态 query grid 范围。
+# causal 使用左上对齐的 col<=row；动态长度不等于已支持逐 batch varLen 或 KV-cache。
+# 所有示意中的索引比较都以前端合法长度/地址契约为前提，硬件执行仍依赖实际 IR。
+
+
+# ---- 86. PeelMaskedLoopTails：把最多一个不完整 KV tile 从主循环分离 ---------
+# 源码：FriskToBase/CheckedGlobalIO.cpp；先做 34/83，再拆尾，保持 lazy rebase 递推。
+
+def masked_loop_before(q_start, kv_len, state):
+    end = min(q_start + BM, kv_len)                 # 当前 causal 模板的循环上界
+    for n in range(0, end, BN):
+        state = attention_tile_checked(n, state, kv_len)
+    return state
+
+
+def masked_loop_after(q_start, kv_len, state):
+    end = max(0, min(q_start + BM, kv_len))
+    full_end = (end // BN) * BN
+    for n in range(0, full_end, BN):
+        # K/V 访存和 score padding 已证明完整；causal mask 仍按需保留。
+        state = attention_full_kv_tile(n, state)
+    if full_end < end:
+        state = attention_tile_checked(full_end, state, kv_len)
+    return state
+
+# state 包括 O/L/M 或 lazy base 的对应状态；主循环可为空，尾块接收它的真实结果。
+# 实际先生成零或一次尾循环，使用与 full_end 相同的 clamped end SSA 作为上界；
+# 后续 lowering 才能识别无回边路径。不能保留另一个等价但丢失关联的多结果 min。
+# 限制：仅拆分能证明适用的 masked 循环；CP-SAT / 手动 pipeline 路径不调用本项。
+# 省了什么：将尾块保护从重复热循环中分离，为 IO 特化和 K/V 流水提供完整块证明。
+
+
+# ---- 87. SpecializeBlockIO：完整块保留快路径，尾块执行有界访存 --------------
+# 源码：FriskToBase/CheckedGlobalIO.cpp；在 PromoteGlobalToSharedAsync 之前。
+
+def block_io_before(view, valid_mask):
+    return checked_copy(view, valid_mask, other=0.0)
+
+
+def block_io_after(view, valid_mask):
+    if proven_complete_tile(view, valid_mask):
+        return unmasked_copy(view)                 # 后续才可提升成 DMA
+    return checked_copy(view, valid_mask, other=0.0)
+
+# 已有静态/关系证明时直接去掉 mask；否则在 workgroup 一致的条件下生成 full/tail 分支。
+# 不完整向量包逐元素保护，不先越界读取再 select；无效 Q/K/V 读零，无效 O 不写。
+# 访存 mask 与 score mask 是两件事：K 读零仍会产生零分数，不能阻止 exp2(0) 污染 L。
+# 无效 key 必须在 row-max/exp2 前变成 -inf；无效 query 行执行 dummy 计算，出口不写。
+# foldCompleteScorePadding 复用主循环的完整 KV 关系证明，消除其中恒假的 padding 分支；
+# causal 三角条件仍保留。仅证明全零且允许 bypass-zero-score-add 时才删除 score+0。
+# AutoPipeline 同时递归检查 frisk.mask 内部的纯标量计算，允许纯 score mask 参与跨轮计划；
+# 访存、副作用和同步仍阻断不安全移动。uniformity/LDS 生命周期分析也识别 affine.min/max
+# 和相应 masked IO 作用域，避免把合法动态上界误判成 lane 分歧。
+
+
+# ---- 88/10. HoistInvariantBlockInputs：在 BlockIR 提前保留带保护的 Q ---------
+# 源码：FriskToBase/RetainInvariantFragments.cpp；88 与 fragment 第 10 项使用同一预算选项。
+
+def guarded_q_before(kv_tiles):
+    for n in kv_tiles:
+        q = load_full_or_checked_Q_into_registers()  # 含 full/tail 分支、wait、读取与缩放
+        consume_q_and_kv(q, n)
+
+
+def guarded_q_after(kv_tiles):
+    q = load_full_or_checked_Q_into_registers()
+    for n in kv_tiles:
+        consume_q_and_kv(q, n)
+
+# 要证明 Q 地址/guard/计算循环不变，并受 retain-fragment-words 预算限制。
+# 动态 peeled 主循环可能为空：仅允许带完整块/checked fallback 保护、可安全提前计算的
+# block-input 路径外提；fallback 必须有 mask。无条件 fragment DMA retention 仍要求非空。
+# 本例 4 个 Q 分片合计 32 words/thread，Q 的 LDS 生命周期结束后可与 K/V 复用。
+# 延后第 2 项工作组重排可保留逻辑 block-id 范围，避免 min/div/rem 过早遮住上述证明。
+# 第 14 项另验证主/尾循环 O 的完整 lane/register 映射，允许非 splat 初值沿用 native C
+# 布局；只绕过匹配的 init 边，其他消费者仍保留布局边界，不是任意非恒定初值都可改写。
+
+
+# ---- 89. materializeDynamicAttentionABI：运行时长度绑定与接口物化 ----------
+# 源码：ConvertToLLVM/LowerPipe.cpp；这是 secondLowering 内部函数，不是独立优化 Pass。
+# 输入绑定 frisk.seq_len_args=[4,5,5,4]：Q/O 绑定参数 4，K/V 绑定参数 5。
+# 校验六参数、无返回值、无内部调用、全局 FP16 rank-4 memref、只有 S 动态、
+# B/H/D 一致且静态、offset=0，以及 Q/V/O [?,?,D,1]、K [?,?,1,D] strides。
+# lowering 用静态一元素 carrier 接入既有裸指针调用约定，在函数入口以 qLen/kvLen
+# 重建完整 sizes/strides 描述符，再消费 seq_len_args 属性。最终不是传四套 memref descriptor。
+# LLVM/launcher ABI 为 (Q_ptr,K_ptr,V_ptr,O_ptr,qLen:i64,kvLen:i64)。
+# 限制：长度须为正、实际分配须匹配；不支持任意动态轴、任意 stride 或外部 descriptor ABI。
+
+
+# ---- 75/76. 动态 asm128 DMA：用局部窗口消除整块容量分支 --------------------
+# 源码：ConvertToLLVM/TranslateToLLVM.cpp::boundedDMAWindow / lowerWideAsyncDMAToBufferAsm。
+# 前提：上游已经证明本次 DMA 的所有真实读取均在有效完整 tile 内。
+
+def dynamic_dma_before(allocation_base, allocation_bytes, offset, packet_bytes):
+    if allocation_bytes <= UINT32_MAX:
+        descriptor = buffer_descriptor(allocation_base, allocation_bytes)
+        issue_buffer_dma(descriptor, offset, packet_bytes)
+    else:
+        synchronous_global_to_lds(allocation_base + offset, packet_bytes)
+
+
+def dynamic_dma_after(allocation_base, allocation_bytes, offset, packet_bytes):
+    proof = prove_uniform_base_and_bounded_lane_offset(
+        allocation_base, offset, packet_bytes)
+    if proof is None:
+        return dynamic_dma_before(allocation_base, allocation_bytes, offset, packet_bytes)
+    uniform_base64, lane_offset32, capacity = proof
+    descriptor = buffer_descriptor(uniform_base64, capacity)
+    issue_buffer_dma(descriptor, lane_offset32, packet_bytes)
+
+# uniform 64-bit 基址包含 allocation/head/循环偏移；只把已证明有界的线程偏移放入 32-bit offset。
+# 地址规范化发生在窗口证明之前；相关 swizzle 必要时枚举完整线程域，不能将相关项独立估界。
+# descriptor 容量可向上取整以复用描述符；它不是新的物理分配，也不替代上游实际访存边界证明。
+# 不把整个 allocation 限制为 <4 GiB；跨 4/16 GiB 虚拟基址仍保留完整 64-bit 基址。
+# 无法证明 uniform/范围时仍走容量检查与同步回退，不强制截断未知动态索引。
+# 本例已有 LLVM 记录为 68 处 rebased、0 处 capacity-guarded，详见第 6 部分。
 
 
 # =============================================================================
 # 第 6 部分：近期验证记录
 # =============================================================================
 # 1. 分块前融合完整 PV（第 36 项）
-#    generated_ir/best_noncausal_early_wave_upstream_pv_fusion_20261119/README.txt：
+#    Frisk/generated_ir/best_noncausal_early_wave_upstream_pv_fusion_20261119/README.txt：
 #    BHSD=1/32/4096/128，BM=BN=128，QK/VO=32/32。导出 256 条 MMAC、32 次 matrix read、
 #    32 次 RTZ pack、36 次 DMA，额外 float4 add 为 0；两个随机输入和单-wave 重缩放用例
 #    与恢复融合对照的 CPU 输出逐位一致。记录没有 GPU 性能结果。
 #
 # 2. causal 自动流水 + Q/KV LDS 复用（第 15 项与可选 AutoPipeline）
-#    generated_ir/causal_kv_shm_reuse_20261119/README.txt、validation.json：
+#    Frisk/generated_ir/causal_kv_shm_reuse_20261119/README.txt、validation.json：
 #    BHSD=1/32/4096/128，BM=64，BN=32，QK/VO=128/128，2-stage KV 流水。
 #    出口等待闭合完成证明后，静态 LDS 48 -> 32 KiB；Q 初始化用 [0,16384)，
 #    Q 读完并经交接 barrier 后，K0/K1 复用该区，V0/V1 使用 [16384,32768)。
@@ -2118,7 +2348,7 @@ def global_packets_after(x, ptr):
 #    更早的 test_input -> KV 双缓冲实验同时改了 QK/VO=32 -> 128，不能作为单变量对照。
 #
 # 3. QK/PV 链调度（第 26/41 项，已纳入当前源码）
-#    generated_ir/causal_mma_chain_pass_20261119/validation_summary.json、pass_tests.json：
+#    Frisk/generated_ir/causal_mma_chain_pass_20261119/validation_summary.json、pass_tests.json：
 #    BM128/D128，BN16 比较 QK width=2 的 guard=2/0，BN32 比较 PV width=4、guard=4。
 #    每个变体 4 个数值用例、16 个 wave 调度检查，均与各自同版本基线逐位一致；
 #    最大绝对误差约 0.001030901。三个回归脚本记录共 236 项通过，gpu_tested=false。
@@ -2126,12 +2356,12 @@ def global_packets_after(x, ptr):
 #    K 在首个 MMA 前加载并供每对 MMA 共享。这是 IR/CPU 证据，不是目标 ISA 性能结论。
 #
 # 4. 命名参数兼容
-#    generated_ir/causal_kv_shm_reuse_20261119/named_options_validation.json：
+#    Frisk/generated_ir/causal_kv_shm_reuse_20261119/named_options_validation.json：
 #    相同配置下命名参数与旧位置参数生成的原始 LLVM IR 逐字节一致，并通过 llvm-as。
-#    当前回归入口：3rd/deepgengraph/test/unittest/check_mytest_named_options.py。
+#    当前回归入口：Frisk/src/test/unittest/check_mytest_named_options.py。
 #
 # 5. 完整 D 输入经 block tiling 的最新 GPU 记录（组合配置）
-#    generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir 保留完整 D=128，
+#    Frisk/generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir 保留完整 D=128，
 #    MyTest 用 --qk-tile=32 --vo-tile=32 真正切分；BHSD=1/32/4096/128，BM=BN=128。
 #    pmc_test.log 开头记录对应 kernel.o3.ll：HSACO median=1.474885 ms，
 #    PyTorch SDPA median=1.554646 ms，speedup=1.054079x；这是组合结果，不能拆成单项收益。
@@ -2142,12 +2372,12 @@ def global_packets_after(x, ptr):
 #    日志另有 RNE + 去掉转换两端空 asm 的实验；两处同时变化，不能归因于单个开关。
 #
 # 6. 执行语义与 MMA 导出契约（基础设施）
-#    generated_ir/frisk_execution_semantics_bk32_20261120/README.txt：
+#    Frisk/generated_ir/frisk_execution_semantics_bk32_20261120/README.txt：
 #    13 组回归通过；256 条 MMA 在 translateToLLVM 时已有完整调用属性。
 #    raw/O3 IR 经 llvm-diff 与上述实测基线的函数体一致；未重新执行 GPU，不能记作新提速。
 #
 # 7. 第 25 项两轮通用清理消融
-#    generated_ir/llvm_cleanup_split_bk32_20261120/README.txt、validation/analysis.json：
+#    Frisk/generated_ir/llvm_cleanup_split_bk32_20261120/README.txt、validation/analysis.json：
 #    四模式使用相同输入和调优参数，translation 产物逐字节一致，均保留完整导出契约。
 #       模式      pre-O3 静态指令数     O3 静态指令数
 #       both              2985                 3024
@@ -2161,7 +2391,7 @@ def global_packets_after(x, ptr):
 #    这是工具版本限制，不能把该回归的完整命令记为无条件通过。
 #
 # 8. 第 35 项生命周期锚点直接导出
-#    generated_ir/register_anchor_export_bk32_20261120/README.txt、validation/comparison.json：
+#    Frisk/generated_ir/register_anchor_export_bk32_20261120/README.txt、validation/comparison.json：
 #    32 个向量锚点与 256 条 MMA 在翻译时已补齐契约，6 组回归通过（含 7 项 cvt-pack 测试）。
 #    新 translation 等于旧 translation + 后置补齐；后续各阶段及 raw/O3 输出一致，
 #    比较忽略调试信息、文件名和 metadata 编号，仍核对调用属性及实际生命周期 metadata。
@@ -2169,7 +2399,7 @@ def global_packets_after(x, ptr):
 #    这是职责迁移的一致性验证，没有新增 GPU 耗时。
 #
 # 9. BK32 的 LLVM 文本调度实验（没有纳入编译器 Pass）
-#    generated_ir/bk32_schedule_experiments_20261120/README.txt、numerical_validation.json：
+#    Frisk/generated_ir/bk32_schedule_experiments_20261120/README.txt、numerical_validation.json：
 #    baseline / 仅改名 control，加 QK 交错 4/8 链、PV guard 间隔 4/8、V 读取窗口 2/4，
 #    共 8 份 IR。它们是独立文本实验，不扩展第 41 项 --qk-interleave=0|1|2|4 的取值。
 #    所有变体保留 256 条 MMAC、32 次 V read、14 个硬件 barrier、13 个显式 VM wait 站点；
@@ -2182,7 +2412,7 @@ def global_packets_after(x, ptr):
 #    比较时需同路线重编 baseline/control，并在最终汇编中确认调度是否保留。
 #
 # 10. V 逻辑规划前移与 V0 首次预取回退修复（2026-11-26）
-#    输入：generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir，noncausal。
+#    输入：Frisk/generated_ir/best_early_wave_full_dim_bk32_20261120/test_input.mlir，noncausal。
 #    保持用户原生成参数，包括 --pipeline=0 --v-double-buffer=1 --cross-bn-k0=1。
 #    首次迁移产物 auto_pipeline_v_double_buffer_noncausal_20261126/after/kernel.ll
 #    是出现回退的版本；用户提供 kernel.amdgcn.bad.log，报告加速比降至 1.036。
@@ -2199,7 +2429,7 @@ def global_packets_after(x, ptr):
 #    修复前后总量均为 256 MMAC、13 个显式 VM wait、14 个 block barrier，
 #    DMA 为 16 个 dwordx4 包、20 个 dwordx2 包；LDS 仍为 16384 B。
 #
-#    当时修复产物（以下路径相对 generated_ir/；当前拆分验证见第 13 条）：
+#    当时修复产物（以下路径相对 Frisk/generated_ir/；当前拆分验证见第 13 条）：
 #      auto_pipeline_v_regression_fix_20261126/fixed/kernel.ll
 #      同目录 command.sh、after_auto_pipeline.mlir、after_fragment_scheduling.mlir、
 #      after_lower_frisk_fragments.mlir 和 lowering.log 保存复现命令与各阶段 IR。
@@ -2210,7 +2440,7 @@ def global_packets_after(x, ptr):
 #    尚不能声称加速比恢复，修复后的目标汇编、GPU 正确性和性能仍需在目标机器复测。
 #
 # 11. 提前展开 QK，并将跨 bn K0 逻辑规划前移（2026-11-26）
-#    generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt：
+#    Frisk/generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt：
 #    保持同一 noncausal 输入和完整参数，当时产物为该目录 after/kernel.ll。
 #    当时 AutoPipeline 先把内层 0..128 step 32 展开为四段；现已迁至 PreparePipeline，外层 bn 保留；
 #    先显式化 legacy vector iter_arg 的更新，保留 QK0→QK1→QK2→QK3 的累加链。
@@ -2230,7 +2460,7 @@ def global_packets_after(x, ptr):
 
 #
 # 13. PreparePipeline / MultiVersionBuffer / AutoPipeline 完整拆分（2026-12-01）
-#    generated_ir/multiversion_buffer_split_noncausal_20261201/ 保存用户原 noncausal 命令和产物。
+#    Frisk/generated_ir/multiversion_buffer_split_noncausal_20261201/ 保存用户原 noncausal 命令和产物。
 #    generation.json 记录 pass_order、输入/输出哈希和校验结果；kernel.ll 与 baseline.ll 逐字节一致。
 #    after_prepare_pipeline.mlir：尚无存储或时间契约；after_multiversion_buffer.mlir：
 #    4 个 V 存储契约 + 1 个 K0 单槽声明，无时间计划；after_auto_pipeline.mlir 再增加
@@ -2238,6 +2468,53 @@ def global_packets_after(x, ptr):
 #    10 组回归通过，包含跨进程序列化后串联、固定容量、损坏契约拒绝、延迟 DMA 和 V/K0 生命周期。
 #    主产物、纯版本化及 S=3/D=1 两种附加模式都通过完整 lowering 与 LLVM 校验。
 #    此记录不表示新增性能收益；本次拆分没有重新运行 GPU 计时。
+
+# 14. 说明文件按 Frisk 当前源码对齐（2026-12-02）
+#    核对 src/main.cpp、FragmentScheduling.cpp、LowerPipe.cpp 及对应 Pass 实现，
+#    更新为 FriskExe 主程序、Frisk/src 源码/测试路径和 Frisk/generated_ir 历史产物路径。
+#    第 83/20 项均仍有实际驱动调用：本次明确各自条件，没有从流程表虚构删除 ThreadIR 补处理。
+#    使用当前 Frisk/build/src/FriskExe / Frisk/build/src/test/ThreadTilingTest 运行：
+#      check_mytest_named_options.py：命名参数、旧位置参数、默认值与错误诊断通过；
+#      check_block_mask_add_bypass.py：布局桥接、序列化、拒绝路径及 tile 边界检查通过；
+#      check_mask_add_bypass.py：线程向量/分支模式和保护检查通过，58,080 次 CPU 数值比较通过。
+#    脚本位于 Frisk/src/test/unittest/。本次仅更新说明文件，未重建编译器或重新测量 GPU 性能。
+
+# 15. 动态 causal 内核的漏优化修复（已有产物，2026-12-07 核对）
+#    输入 blockIR_causal_dynshape.mlir；已有结果来自 RunAttention.md、
+#    kernel_causal_dynshape.codegen.json、kernel_causal_dynshape.validation.json，
+#    以及 generated_ir/dynshape_regression/tests.json 和其中列出的专项测试日志。
+#    本条是核对记录，不表示本次重新执行了这些编译器回归或 GPU 测试。
+#
+#    产物 SHA256（避免将旧汇编指标归给新 LLVM）：
+#      before.ll：ea646f32ba8ad5670685b33e0b57b6a52c62f6c317b3ee6bd3387e01502f5dae
+#      kernel_causal_dynshape.ll：dacb87fbcb7fca684b1c9646f431826eb6aad3489c3731a8242288cbf83a53fb
+#    本次确认当前 .ll 的 SHA256 与 validation/codegen/tests 记录一致。
+#
+#    LLVM 结构指标                              修复前       修复后
+#      含 MMA 的循环区域数                         2            1
+#      完整 K/V 主循环基本块数                    30            8
+#      完整 K/V 主循环同步 global load 数         24            0
+#      完整 K/V 主循环条件分支数                  11            4
+#      完整 K/V 主循环静态 barrier 数              9            8
+#      LDS 分配（B）                          16384        16384
+#    主循环没有同步容量回退，不代表全 kernel 没有同步读取：尾块受保护读取仍存在。
+#    已有编译记录为 68 处有界 DMA 窗口、0 处容量回退；不能推广到所有动态输入 IR。
+#
+#    CPU lane/DMA 模型（采样最后 query 块，非 GPU 周期）：
+#      qLen=kvLen=4096 的 barrier：297 → 265；4100：321 → 289。
+#      4096 与未完成 DMA 重叠的 MMA 次数：7168 → 8160；Q 读取量均为 32768 B。
+#    validation 的 40 个动态采样 case、6 个 zero/rebase 定向 case 与 tests.json 记录的
+#    2 个 4 GiB 边界 case 通过；atol=rtol=0.01。模型延迟 DMA 写入直到 wait，
+#    检查数值、分配/head 边界、输出覆盖和 dispatch 双射，不模拟独立 wave 的真实时序。
+#    完整 LLVM verifier 和相关专项日志也已有通过记录；hardware_tested 明确为 False。
+#
+#    旧 kernel.amdgcn.bad.log：256 VGPR、104 SGPR、768 B/thread scratch、
+#    335 VGPR spills、6 SGPR spills、occupancy=1、16 KiB LDS。
+#    RunAttention.md 引述的旧 0.68 是 SDPA median / kernel median；这些旧指标不能证明
+#    新 LLVM 已降低 spill 或加速比超过 1。需要为当前 .ll 重新生成并实测同一个 HSACO。
+#    复现入口：generate_kernel_causal_dynshape.sh、script/analyze_attention_codegen.py、
+#    Frisk/src/test/unittest/check_dynamic_attention.py；硬件入口为 launchKernel_ds.py
+#    和 script/validate_dynamic_attention.py，具体命令见 RunAttention.md。
 
 
 # =============================================================================
@@ -2248,41 +2525,49 @@ def global_packets_after(x, ptr):
 #   C 的第 r 个 float：C[l % 16, l // 16 + 4 * r]
 #
 # 相关说明：
-#   3rd/deepgengraph/test/unittest/（Python 回归脚本已从 test/ 根目录迁入）
-#   3rd/deepgengraph/test/unittest/check_frisk_semantics.py（执行语义 / MMA 即时导出）
-#   3rd/deepgengraph/test/unittest/check_llvm_cleanup_contracts.py（契约与通用清理拆分）
-#   3rd/deepgengraph/test/unittest/check_register_anchor_export.py（锚点直接导出及兼容性）
-#   3rd/deepgengraph/lib/Conversion/ConvertToLLVM/{PVInterleave,PairedLDS}.md（当前 Thread 调度）
-#   3rd/deepgengraph/lib/Conversion/FriskToBase/{VDoubleBuffer,SharedSwizzle}.md（联合规划）
-#   3rd/deepgengraph/lib/Conversion/FriskToBase/FriskFragmentIR.md
-#   3rd/deepgengraph/lib/Pipeline/README.md（自动流水和同步清理；执行位置以当前源码为准）
-#   3rd/deepgengraph/test/unittest/check_shared_cross_iteration.py（跨轮 token、guard、drain 回归）
-#   3rd/deepgengraph/test/unittest/check_thread_fragment_schedules.py（29/30/31 当前调度回归）
-#   3rd/deepgengraph/test/unittest/check_thread_lds_addresses.py（24 当前地址证明回归）
-#   3rd/deepgengraph/test/unittest/check_thread_backedge_barrier.py（33 ThreadIR 回归）
-#   3rd/deepgengraph/test/unittest/check_fragment_defer_lane_sum.py（22 FragmentIR 递推与出口通信）
-#   3rd/deepgengraph/test/unittest/check_block_lazy_softmax_noncausal.py（34 BlockIR 非因果基准改写）
-#   3rd/deepgengraph/test/unittest/check_thread_packet_prefetch.py（71 ThreadIR GM 预取）
-#   3rd/deepgengraph/test/unittest/check_mma_interleave.py（26/41 调度、预算和 guard 回归）
-#   3rd/deepgengraph/test/unittest/check_pipeline_pass_split.py（独立 Pass、序列化后串联、契约与幂等）
-#   3rd/deepgengraph/test/unittest/check_multiversion_buffer.py（独立 S/D、纯版本化及共享生命周期检查）
-#   3rd/deepgengraph/test/unittest/check_auto_pipeline_shm_reuse.py（自动流水的出口等待和复用）
-#   3rd/deepgengraph/test/unittest/check_auto_pipeline_v_stream.py（V 逻辑契约及拒绝路径）
-#   3rd/deepgengraph/test/unittest/check_auto_pipeline_v_head_prefetch.py（V0 安全前移与边界）
-#   3rd/deepgengraph/test/unittest/check_v_double_buffer.py（消费早期计划、物理验证与落实）
-#   generated_ir/auto_pipeline_v_regression_fix_20261126/README.txt（历史 V0 修复及复测入口）
-#   3rd/deepgengraph/test/unittest/check_auto_pipeline_cross_iteration.py（早期展开、递推及跨轮契约）
-#   generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt（历史展开/跨轮迁移验证）
-#   generated_ir/multiversion_buffer_split_noncausal_20261201/generation.json（三 Pass 拆分后的生成与校验）
-#   generated_ir/shared_memory_plan/README.txt（28 联合布局 / DMA 的历史验证记录）
-#   generated_ir/thread_approximate_math/README.md（19 前移验证记录）
-#   generated_ir/thread_mask_add_bypass/README.md（20 前移验证记录）
+#   RunAttention.md（静态/动态 ABI、启动约定、已有动态回归与 GPU 复测命令）
+#   Frisk/src/test/unittest/check_dynamic_attention.py（六参数 ABI、动态长度、数值与延迟 DMA）
+#   Frisk/src/test/unittest/check_dynamic_dma_windows.py（局部 descriptor、64-bit 基址与回退）
+#   Frisk/src/test/unittest/check_loop_layout_recurrence.py（主/尾循环 native O 交接）
+#   Frisk/src/test/unittest/check_masked_dma.py（完整块 DMA 与受保护尾块）
+#   Frisk/src/test/unittest/check_shm_liveness.py（动态 uniform 上界与共享生命周期）
+#   script/analyze_attention_codegen.py（LLVM/AMDGCN 结构报告，不等于硬件性能）
+#   generated_ir/dynshape_regression/tests.json（已有动态回归产物与日志索引）
+#   Frisk/src/test/unittest/（Python 回归脚本已从 test/ 根目录迁入）
+#   Frisk/src/test/unittest/check_frisk_semantics.py（执行语义 / MMA 即时导出）
+#   Frisk/src/test/unittest/check_llvm_cleanup_contracts.py（契约与通用清理拆分）
+#   Frisk/src/test/unittest/check_register_anchor_export.py（锚点直接导出及兼容性）
+#   Frisk/src/Conversion/ConvertToLLVM/{PVInterleave,PairedLDS}.md（当前 Thread 调度）
+#   Frisk/src/Conversion/FriskToBase/{VDoubleBuffer,SharedSwizzle}.md（联合规划）
+#   Frisk/src/Conversion/FriskToBase/FriskFragmentIR.md
+#   Frisk/src/Pipeline/README.md（自动流水和同步清理；执行位置以当前源码为准）
+#   Frisk/src/test/unittest/check_shared_cross_iteration.py（跨轮 token、guard、drain 回归）
+#   Frisk/src/test/unittest/check_thread_fragment_schedules.py（29/30/31 当前调度回归）
+#   Frisk/src/test/unittest/check_thread_lds_addresses.py（24 当前地址证明回归）
+#   Frisk/src/test/unittest/check_thread_backedge_barrier.py（33 ThreadIR 回归）
+#   Frisk/src/test/unittest/check_fragment_defer_lane_sum.py（22 FragmentIR 递推与出口通信）
+#   Frisk/src/test/unittest/check_block_lazy_softmax_noncausal.py（34 BlockIR 非因果基准改写）
+#   Frisk/src/test/unittest/check_thread_packet_prefetch.py（71 ThreadIR GM 预取）
+#   Frisk/src/test/unittest/check_mma_interleave.py（26/41 调度、预算和 guard 回归）
+#   Frisk/src/test/unittest/check_pipeline_pass_split.py（独立 Pass、序列化后串联、契约与幂等）
+#   Frisk/src/test/unittest/check_multiversion_buffer.py（独立 S/D、纯版本化及共享生命周期检查）
+#   Frisk/src/test/unittest/check_auto_pipeline_shm_reuse.py（自动流水的出口等待和复用）
+#   Frisk/src/test/unittest/check_auto_pipeline_v_stream.py（V 逻辑契约及拒绝路径）
+#   Frisk/src/test/unittest/check_auto_pipeline_v_head_prefetch.py（V0 安全前移与边界）
+#   Frisk/src/test/unittest/check_v_double_buffer.py（消费早期计划、物理验证与落实）
+#   Frisk/generated_ir/auto_pipeline_v_regression_fix_20261126/README.txt（历史 V0 修复及复测入口）
+#   Frisk/src/test/unittest/check_auto_pipeline_cross_iteration.py（早期展开、递推及跨轮契约）
+#   Frisk/generated_ir/auto_pipeline_early_unroll_cross_bn_20261126/README.txt（历史展开/跨轮迁移验证）
+#   Frisk/generated_ir/multiversion_buffer_split_noncausal_20261201/generation.json（三 Pass 拆分后的生成与校验）
+#   Frisk/generated_ir/shared_memory_plan/README.txt（28 联合布局 / DMA 的历史验证记录）
+#   Frisk/generated_ir/thread_approximate_math/README.md（19 前移验证记录）
+#   Frisk/generated_ir/thread_mask_add_bypass/README.md（20 前移验证记录）
 #   SafeSoftmax最后两项优化说明.md
 #   测试数据分析/1014.md（布局）、测试数据分析/1104.md（收益）
-#   generated_ir/noncausal_lazy_base/README.txt（第 34 项历史实验）
-#   generated_ir/thread_lazy_softmax_base_20261118/noncausal/README.txt（第 34 项历史 ThreadIR 迁移验证）
-#   generated_ir/thread_lazy_softmax_base_fix_20261118/README.txt（第 23/34 项地址生命周期修复）
-#   3rd/deepgengraph/test/unittest/check_softmax_cvt_pack.py（第 35 项当前 ThreadIR 回归）
-#   generated_ir/thread_softmax_cvt_pack_20261118/assembly_audit/diagnosis.json（迁移产物审计）
-#   generated_ir/noncausal_cvt_pack_pass/README.txt（第 35 项历史 LLVM 版实测）
-#   generated_ir/causal_mask_lowering/README.txt（第 6/13 项新增能力）
+#   Frisk/generated_ir/noncausal_lazy_base/README.txt（第 34 项历史实验）
+#   Frisk/generated_ir/thread_lazy_softmax_base_20261118/noncausal/README.txt（第 34 项历史 ThreadIR 迁移验证）
+#   Frisk/generated_ir/thread_lazy_softmax_base_fix_20261118/README.txt（第 23/34 项地址生命周期修复）
+#   Frisk/src/test/unittest/check_softmax_cvt_pack.py（第 35 项当前 ThreadIR 回归）
+#   Frisk/generated_ir/thread_softmax_cvt_pack_20261118/assembly_audit/diagnosis.json（迁移产物审计）
+#   Frisk/generated_ir/noncausal_cvt_pack_pass/README.txt（第 35 项历史 LLVM 版实测）
+#   Frisk/generated_ir/causal_mask_lowering/README.txt（第 6/13 项新增能力）
