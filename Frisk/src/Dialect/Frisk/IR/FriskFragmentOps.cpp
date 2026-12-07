@@ -88,7 +88,8 @@ LogicalResult UnpackFragOp::verify() {
       ? success() : emitOpError("register payload type mismatch");
 }
 LogicalResult GemmFragOp::verify() {
-  for (auto [value, role] : llvm::zip_equal(getOperands(), ArrayRef<StringRef>{"A", "B", "C"})) {
+  constexpr StringRef operandRoles[] = {"A", "B", "C"};
+  for (auto [value, role] : llvm::zip_equal(getOperands(), operandRoles)) {
     auto layout = cast<FragmentType>(value.getType()).getLayout();
     if (layout.getAs<StringAttr>("role") != StringAttr::get(getContext(), role) ||
         layout.getAs<StringAttr>("instruction") != getInstNameAttr())

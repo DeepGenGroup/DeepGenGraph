@@ -1102,7 +1102,7 @@ class LowerFriskFragments : public impl::LowerFriskFragmentsBase<LowerFriskFragm
     // Establish old-reader protection before considering moving readiness
     // barriers across direct launches. Recheck after the final schedule too.
     synchronizeSharedMemoryLoopBackedges(getOperation());
-    scheduleAsyncCopies(getOperation());
+    if (rescheduleAsyncCopies) scheduleAsyncCopies(getOperation());
     // The prefetch schedule is now fixed, and all physical reads are visible.
     // Allocate shared storage only against these final operation lifetimes.
     synchronizeSharedMemoryLoopBackedges(getOperation());

@@ -562,6 +562,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   llvm::StringRef deferLaneSum = "off";
   frisk::DeferLaneSumOptions deferLaneSumOptions;
   unsigned retainFragmentWords = 0;
+  SmallVector<StringRef, 8> ablationGroups;
+  auto isAblated = [&](StringRef group) {
+    return llvm::is_contained(ablationGroups, group);
+  };
   // Named aliases share the legacy validation/defaults without filling omitted
   // arguments: absence of --threads must still preserve input thread attributes.
   const char *argumentNames[] = {nullptr,
@@ -589,6 +593,21 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
       }
     }
     if (namedArgument) continue;
+    if (option.consume_front("--ablate=")) {
+      if (isAblated(option)) {
+        llvm::errs() << "duplicate option --ablate\n";
+        return 1;
+      }
+      if (option != "block-compute" && option != "block-scheduling" &&
+          option != "block-layout" && option != "block-memory" &&
+          option != "fragment-scheduling" && option != "fragment-compute" &&
+          option != "thread-scheduling" && option != "thread-compute") {
+        llvm::errs() << "unknown ablation group: " << option << '\n';
+        return 1;
+      }
+      ablationGroups.push_back(option);
+      continue;
+    }
     if (option.split('=').first == "--input_ir" ||
         option.split('=').first == "--input-ir") {
       if (inputIRSpecified) {
@@ -864,20 +883,40 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::errs() << "FRISK_GM_TO_SHM_MODE must be legacy, async, sync, or hybrid\n";
     return 1;
   }
+  const bool ablateBlockMemory = isAblated("block-memory");
+  const bool blockScheduling = !ablateBlockMemory && !isAblated("block-scheduling");
+  const bool blockCompute = !isAblated("block-compute");
+  const bool fragmentSchedulingEnabled = !isAblated("fragment-scheduling");
+  const bool threadScheduling = !isAblated("thread-scheduling");
+  const bool threadCompute = !isAblated("thread-compute");
+  if (ablateBlockMemory) {
+    if (dmaPackMode != "legacy") {
+      llvm::errs() << "block-memory ablation requires --dma-pack=legacy\n";
+      return 1;
+    }
+    copyMode = "sync";
+  }
+  if (!blockScheduling) {
+    vDoubleBuffer = crossBNK0 = false;
+  }
+  if (!fragmentSchedulingEnabled) {
+    kLDSPrefetch = kTailPrefetch = 0;
+  }
   int64_t qkTile = 0, voTile = 0;
   if ((hasArgument(17) && (StringRef(arguments[17]).getAsInteger(10, qkTile) || qkTile < 0)) ||
       (hasArgument(18) && (StringRef(arguments[18]).getAsInteger(10, voTile) || voTile < 0))) {
     llvm::errs() << "QK/VO tile must be nonnegative; 0 selects the independent automatic default\n";
     return 1;
   }
-  bool isPipelineSched = hasArgument(2) && StringRef(arguments[2]) == "1";
+  bool isPipelineSched = blockScheduling && hasArgument(2) && StringRef(arguments[2]) == "1";
   if ((cpsat.enabled() && isPipelineSched) || (cpsatStopAfter && !cpsat.enabled())) {
     llvm::errs() << "CP-SAT requires --pipeline=0; stop-after needs export/import/baseline\n";
     return 1;
   }
   const char *outputPath = hasArgument(3) ? arguments[3] : "finalLLVMText.ll";
   bool reorderEnabled = !hasArgument(4) || StringRef(arguments[4]) == "1";
-  bool packSharedEnabled = !hasArgument(5) || StringRef(arguments[5]) == "1";
+  bool packSharedEnabled = !isAblated("block-layout") &&
+      (!hasArgument(5) || StringRef(arguments[5]) == "1");
   StringRef wmmaLayout = hasArgument(6) ? arguments[6] : "shuffle";
   StringRef mathMode = hasArgument(7) ? arguments[7] : "strict";
   if (!localReductionOptions.valid()) {
@@ -1207,6 +1246,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   // GEMM with the next V slice's allocation/copy. The tiler then slices the
   // explicit accumulator together with V/O; no fusion needs to cross writes.
   auto fuseBlockAccumulators = [&]() -> LogicalResult {
+    if (!blockCompute) return success();
     auto pass = frisk::createFriskOpFusePass();
     if (failed(pass->initializeOptions(
             std::string("allow-reassociation=") +
@@ -1267,7 +1307,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   llvm::outs() << "\n---------- after frisk-op-fuse ---------\n";
   llvm::outs().flush(); src->dump();
 
-  if (lazySoftmaxBase && !cpsat.enabled() && mathMode != "strict") {
+  if (blockCompute && lazySoftmaxBase && !cpsat.enabled() && mathMode != "strict") {
     AddFuncPass(frisk::createBlockLazySoftmaxBasePass(lazyBaseThreshold));
     llvm::outs() << "\n---------- after frisk-block-lazy-softmax-base ---------\n";
     llvm::outs().flush(); src->dump();
@@ -1275,7 +1315,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   // Lazy rebasing must see the original QK + mask epilogue first. Keep the
   // existing uniform/fusion switches; later stages cover unmatched patterns.
-  if (maskAddBypass == "approx" && uniformMasks &&
+  if (blockCompute && maskAddBypass == "approx" && uniformMasks &&
       (fuseMaskAdd || causalMask == "finite")) {
     AddFuncPass(frisk::createBlockMaskAddBypassPass());
     llvm::outs() << "\n---------- after frisk-block-mask-add-bypass ---------\n";
@@ -1290,7 +1330,8 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     AddFuncPass(frisk::createPeelMaskedLoopTailsPass());
   auto specializeIO = frisk::createSpecializeBlockIOPass();
   if (failed(specializeIO->initializeOptions(
-          std::string("bypass-zero-score-add=") + (maskAddBypass == "approx" ? "true" : "false"),
+          std::string("bypass-zero-score-add=") +
+              (blockCompute && maskAddBypass == "approx" ? "true" : "false"),
           [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
     return 1;
   AddFuncPass(std::move(specializeIO));
@@ -1303,7 +1344,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   // original pass order, including CP-SAT's stop-after/export path.
   bool deferWorkgroupReorder = retainFragmentWords && !cpsat.enabled() && !isPipelineSched;
   auto reorderWorkgroups = [&]() -> LogicalResult {
-    if (workgroupOptions.empty()) return success();
+    if (isAblated("block-scheduling") || workgroupOptions.empty()) return success();
     auto reorder = frisk::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {
           llvm::errs() << m << '\n'; return failure(); }))) return failure();
@@ -1351,6 +1392,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     if (retainFragmentWords && !isPipelineSched)
       pipelinePM.addNestedPass<func::FuncOp>(
           frisk::createHoistInvariantBlockInputsPass(retainFragmentWords));
+    if (failed(pipelinePM.run(*src))) return 1;
+  }
+  if (!cpsat.enabled() && blockScheduling) {
+    PassManager pipelinePM(ctx.get());
     auto storage = mlir::pipeline::createMultiVersionBufferPass();
     if (failed(storage->initializeOptions(
             std::string("slots=") + std::to_string(autoPipelineSlots) +
@@ -1377,7 +1422,8 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   llvm::outs() << "\n---------- after frisk-auto-pipeline ---------\n";
   llvm::outs().flush(); src->dump();
 
-  AddFuncPass(frisk::createPromoteGemmMatrixLoadsPass(wmmaLayout.str()));
+  if (!ablateBlockMemory)
+    AddFuncPass(frisk::createPromoteGemmMatrixLoadsPass(wmmaLayout.str()));
   AddPass(mlir::createCSEPass());
   llvm::outs() << "\n---------- after promote-gemm-matrix-loads ---------\n";
   llvm::outs().flush(); src->dump();
@@ -1396,6 +1442,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   auto tiling = mlir::frisk::createConvertFriskBaseToFragmentIRPass();
   std::string tilingOptions = std::string("pack-shared-operands=") +
       (packSharedEnabled ? "true" : "false") + " wmma-layout=" + wmmaLayout.str();
+  if (ablateBlockMemory) tilingOptions += " matrix-loads=false";
   tilingOptions += std::string(" uniform-masks=") + (uniformMasks ? "true" : "false");
   tilingOptions += std::string(" fuse-mask-add=") + (fuseMaskAdd ? "true" : "false");
   tilingOptions += " causal-mask=" + causalMask.str();
@@ -1423,16 +1470,17 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   AddPass(mlir::frisk::createVectorSafeCanonicalizerPass());
   // Explicit GEMM accumulators already seed MMA. Retain this optimization
   // for remaining GEMM + Add (strict sums or block-level fusion fallbacks).
-  AddFuncPass(frisk::createFuseFragmentAccumulatorPass());
+  if (!isAblated("fragment-compute"))
+    AddFuncPass(frisk::createFuseFragmentAccumulatorPass());
   llvm::outs() << "\n---- after fragment-level fuse-fragment-accumulator -----\n";
   llvm::outs().flush(); src->dump();
   frisk::FragmentSchedulingOptions fragmentScheduling;
-  fragmentScheduling.heuristicScheduling = !cpsat.enabled();
-  fragmentScheduling.simplifyLoopControl = simplifyLoopControl;
+  fragmentScheduling.heuristicScheduling = !cpsat.enabled() && fragmentSchedulingEnabled;
+  fragmentScheduling.simplifyLoopControl = simplifyLoopControl && fragmentSchedulingEnabled;
   fragmentScheduling.retainFragmentWords = retainFragmentWords;
   fragmentScheduling.ldsPrefetchDistance = kLDSPrefetch;
   fragmentScheduling.ldsReductionPrefetchDistance = kTailPrefetch;
-  fragmentScheduling.deferLaneSum = deferLaneSum == "approx";
+  fragmentScheduling.deferLaneSum = fragmentSchedulingEnabled && deferLaneSum == "approx";
   fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
   PassManager fragmentPM(ctx.get());
   frisk::buildFragmentSchedulingPipeline(fragmentPM, fragmentScheduling);
@@ -1472,7 +1520,8 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   auto sharedExecution = frisk::createLowerFriskFragmentsPass();
   if (failed(sharedExecution->initializeOptions(
           std::string("double-buffer=") + (vDoubleBuffer && !cpsat.enabled() ? "true" : "false") +
-              " cross-iteration=" + (crossBNK0 && !cpsat.enabled() ? "true" : "false"),
+              " cross-iteration=" + (crossBNK0 && !cpsat.enabled() ? "true" : "false") +
+              " reschedule-async-copies=" + (fragmentSchedulingEnabled ? "true" : "false"),
           [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
     return 1;
   AddFuncPass(std::move(sharedExecution));
@@ -1511,7 +1560,8 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   AddFuncPass(mlir::affine::createAffineScalarReplacementPass());
   auto optimize = frisk::createIRDeepOptimizePass();
   if (failed(optimize->initializeOptions(
-          reorderEnabled && !cpsat.enabled() ? "reorder-after-unroll=true" : "reorder-after-unroll=false",
+          threadScheduling && reorderEnabled && !cpsat.enabled() ? "reorder-after-unroll=true"
+                                                               : "reorder-after-unroll=false",
           [](const llvm::Twine &message) { llvm::errs() << message << "\n"; return failure(); })))
     return 1;
   AddFuncPass(std::move(optimize));
@@ -1554,7 +1604,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   // Register vectors and repeated denominators are exposed after unrolling.
   // Perform approximate division here, before any LLVM dialect conversion.
-  if (mathMode == "approx" || mathMode == "mmac-recip") {
+  if (threadCompute && (mathMode == "approx" || mathMode == "mmac-recip")) {
     // Both optional canonicalization stages above already finish with CSE.
     if (!simplifyBoundedAffine && !canonicalizeLDS)
       AddPass(mlir::createCSEPass());
@@ -1577,7 +1627,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   // f32 lane-sum deferral already changed the fragment graph before scheduling.
   // Keep the thread legal (i32) adapter for compatibility with integer inputs.
-  if (!cpsat.enabled() && (localReduce != "off" || deferLaneSum == "legal")) {
+  if (threadCompute && !cpsat.enabled() && (localReduce != "off" || deferLaneSum == "legal")) {
     AddFuncPass(frisk::createThreadReductionsPass(
         localReduce != "off" ? std::optional{localReductionOptions} : std::nullopt,
         deferLaneSum == "legal" ? std::optional{deferLaneSumOptions} : std::nullopt));
@@ -1593,7 +1643,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   // Ordinary global packets and exp2 are explicit after unrolling/reductions.
   // Finish their local read-ahead before fixing LDS/MMA/softmax schedules.
-  if (!cpsat.enabled() && prefetchPackets) {
+  if (threadScheduling && !cpsat.enabled() && prefetchPackets) {
     AddFuncPass(frisk::createThreadPrefetchGlobalPacketsPass());
     llvm::outs() << "\n---- after thread prefetchGlobalPackets -----\n";
     llvm::outs().flush(); src->dump();
@@ -1608,31 +1658,31 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::outs() << "\n---- after thread finalizeFragmentLDSPrefetch -----\n";
     llvm::outs().flush(); src->dump();
   }
-  if (!cpsat.enabled() && (pvInterleave)) {
+  if (threadScheduling && !cpsat.enabled() && pvInterleave) {
     AddPass(frisk::createThreadInterleavePVPass(pvInterleave, mmaSchedule.pvGuardGroup));
     llvm::outs() << "\n---- after frisk-thread-interleave-pv -----\n";
     llvm::outs().flush(); src->dump();
   }
 
-  if (mmaSchedule.qkWidth) {
+  if (threadScheduling && mmaSchedule.qkWidth) {
     // Required even when the optional standalone canonicalizer was disabled.
     canonicalizeLDSAddresses();
   }
   // Run after optional LDS dedup/pairing and before softmax schedules introduce
   // guards. QK respects existing pair/guard boundaries and never crosses DMA.
-  if (!cpsat.enabled() && (mmaSchedule.qkWidth)) {
+  if (threadScheduling && !cpsat.enabled() && mmaSchedule.qkWidth) {
     AddPass(frisk::createThreadInterleaveMMAChainsPass({mmaSchedule.qkWidth,
         mmaSchedule.qkGuardGroup, "lds", "bounded", mmaSchedule.qkPrefetchWords}));
     llvm::outs() << "\n---- after frisk-thread-interleave-qk -----\n";
     llvm::outs().flush(); src->dump();
   }
-  if (!cpsat.enabled() && (softmaxFragments != frisk::SoftmaxFragmentMode::Off)) {
+  if (threadScheduling && !cpsat.enabled() && (softmaxFragments != frisk::SoftmaxFragmentMode::Off)) {
     AddPass(frisk::createThreadScheduleSoftmaxFragmentsPass(softmaxFragments));
     llvm::outs() << "\n---- after thread scheduleSoftmaxFragments -----\n";
     llvm::outs().flush(); src->dump();
   }
 
-  if (!cpsat.enabled() && (elideBackedgeBarrier)) {
+  if (threadCompute && !cpsat.enabled() && elideBackedgeBarrier) {
     AddFuncPass(frisk::createThreadElideBackedgeBarrierPass());
     llvm::outs() << "\n---- after frisk-thread-elide-backedge-barrier -----\n";
     llvm::outs().flush(); src->dump();
@@ -1745,6 +1795,8 @@ int main(int argc, char** argv) {
     llvm::errs() << "Output stage: --emit=block-ir|llvm (default: llvm)\n";
     llvm::errs() << "Input IR: --input_ir=frisk.graph_ir|frisk.block_ir "
                     "(default: frisk.graph_ir; alias: --input-ir)\n";
+    llvm::errs() << "Ablation (repeat for distinct groups): --ablate=block-compute|block-scheduling|"
+                    "block-layout|block-memory|fragment-scheduling|fragment-compute|thread-scheduling|thread-compute\n";
     llvm::errs() << "MMA scheduling: --qk-interleave=0|1|2|4 (default 0), "
                  << "--pv-guard-group=-1|0..32 (default -1), "
                  << "--qk-guard-group=-1|0..32 (default 2), "
