@@ -7,6 +7,11 @@ target_link_libraries(MyTestAsync PRIVATE
   MLIRBuiltinToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation
   MLIRROCDLToLLVMIRTranslation)
 add_executable(FragmentOptTest fragment_opt_test.cpp)
+add_executable(FriskGraphOpt frisk_graph_opt.cpp)
+llvm_update_compile_flags(FriskGraphOpt)
+target_link_libraries(FriskGraphOpt PRIVATE
+  FriskGraphLowering FriskGraphIR MLIROptLib MLIRTransforms MLIRAffineDialect MLIRArithDialect
+  MLIRFuncDialect MLIRGPUDialect MLIRMemRefDialect MLIRSCFDialect)
 add_executable(ThreadTilingTest thread_tiling_test.cpp)
 add_executable(LowerInfoLayoutTest lower_info_layout_test.cpp)
 add_executable(LowerInfoInferenceTest lower_info_inference_test.cpp)

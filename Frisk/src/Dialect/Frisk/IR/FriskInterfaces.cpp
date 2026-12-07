@@ -2,6 +2,8 @@
 #include "Dialect/Frisk/IR/FriskInterfaces.cpp.inc"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
 
 namespace mlir::frisk {
@@ -21,6 +23,9 @@ ControlUniformity getControlUniformity(Value value, unsigned depth) {
   if (matchPattern(value, m_Constant())) return U::Workgroup;
   auto meet = [](U a, U b) { return static_cast<U>(std::min(int(a), int(b))); };
   if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (auto f = dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp());
+        f && f->hasAttr("thread_num") && value.getType().isIntOrIndex())
+      return U::Workgroup;
     auto loop = dyn_cast<affine::AffineForOp>(arg.getOwner()->getParentOp());
     if (!loop || arg != loop.getInductionVar()) return U::Unknown;
     U result = U::Workgroup;
@@ -29,10 +34,17 @@ ControlUniformity getControlUniformity(Value value, unsigned depth) {
   }
   Operation *op = value.getDefiningOp();
   if (!op) return U::Unknown;
+  if (auto dim = dyn_cast<memref::DimOp>(op)) {
+    auto root = dyn_cast<BlockArgument>(dim.getSource());
+    auto f = root ? dyn_cast<func::FuncOp>(root.getOwner()->getParentOp()) : func::FuncOp{};
+    if (f && f->hasAttr("thread_num") && getControlUniformity(dim.getIndex(), depth + 1) == U::Workgroup)
+      return U::Workgroup;
+  }
   if (isa<WaveAnyOp, SoftmaxRebaseRequiredOp>(op)) return U::Wave;
   if (isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op)) return U::Workgroup;
   if (!value.getType().isIntOrIndex() ||
-      (!isa<affine::AffineApplyOp>(op) && op->getName().getDialectNamespace() != "arith")) return U::Unknown;
+      (!isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(op) &&
+       op->getName().getDialectNamespace() != "arith")) return U::Unknown;
   U result = U::Workgroup;
   for (Value input : op->getOperands()) result = meet(result, getControlUniformity(input, depth + 1));
   return result;

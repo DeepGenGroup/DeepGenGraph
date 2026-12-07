@@ -57,20 +57,30 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     // sizes[d]：第 d 维的 block 数，取自 range 属性；同一维的多个 block_id 必须一致。
     SmallVector<gpu::BlockIdOp> ids;
     int64_t sizes[3] = {0, 0, 0};
+    auto lengths = f->getAttrOfType<DenseI64ArrayAttr>("frisk.seq_len_args");
+    auto queryTile = f->getAttrOfType<IntegerAttr>("frisk.query_tile");
+    bool dynamicQuery = lengths && lengths.size() == 4 && queryTile &&
+        queryTile.getInt() > 0 && lengths[0] >= 0 &&
+        lengths[0] < f.getNumArguments() &&
+        f.getArgument(lengths[0]).getType().isIndex();
     bool invalid = false;
     f.walk([&](gpu::BlockIdOp id) {
       int d = int(id.getDimension());
       if (d != q && d != h) return;
       ids.push_back(id);
       auto range = id->getAttrOfType<IntegerAttr>("range");
+      if (!range && d == q && dynamicQuery) return;
       if (!range || range.getInt() <= 0 ||
           (sizes[d] && sizes[d] != range.getInt())) invalid = true;
       else sizes[d] = range.getInt();
     });
     if (ids.empty()) return; // Host/helper functions have no launch coordinates.
-    if (invalid || !sizes[q] || !sizes[h])
-      return reject("workgroup reorder needs consistent static positive block_id range attributes on both axes");
-    if (sizes[q] > std::numeric_limits<int64_t>::max() / sizes[h])
+    dynamicQuery &= sizes[q] == 0;
+    if (invalid || (!sizes[q] && !dynamicQuery) || !sizes[h])
+      return reject("workgroup reorder needs consistent positive block_id ranges, or frisk.seq_len_args and frisk.query_tile for a dynamic query axis");
+    if ((dynamicQuery ? int64_t(UINT32_MAX) : sizes[q]) >
+        std::numeric_limits<int64_t>::max() / sizes[h] ||
+        groupSize > std::numeric_limits<int64_t>::max() / sizes[h])
       return reject("workgroup grid product overflows index arithmetic");
     // Newly created physical IDs are excluded from replacement. Entry-block
     // definitions dominate every original use, including nested loop bounds.
@@ -78,7 +88,7 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     auto loc = f.getLoc();
     auto id = [&](int d) -> Value {
       auto v = b.create<gpu::BlockIdOp>(loc, gpu::Dimension(d));
-      v->setAttr("range", b.getIndexAttr(sizes[d]));
+      if (sizes[d]) v->setAttr("range", b.getIndexAttr(sizes[d]));
       return v;
     };
     Value pq = id(q), ph = id(h);
@@ -87,24 +97,33 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     auto mul = [&](Value a, Value v) -> Value { return b.create<arith::MulIOp>(loc, a, v); };
     auto div = [&](Value a, Value v) -> Value { return b.create<arith::DivUIOp>(loc, a, v); };
     auto rem = [&](Value a, Value v) -> Value { return b.create<arith::RemUIOp>(loc, a, v); };
+    Value queries = c(sizes[q]);
+    if (dynamicQuery) {
+      Value length = f.getArgument(lengths[0]);
+      // Positive lengths are part of the dynamic attention launch contract.
+      // This ceil division avoids overflowing length + tile - 1.
+      Value beforeLast = b.create<arith::SubIOp>(loc, length, c(1));
+      queries = add(div(beforeLast, c(queryTile.getInt())), c(1));
+    }
     // 按 x + y*X 的方式还原硬件线性编号：维度编号小的是快变维。
     // 这里假设硬件大致按这个顺序派发（优化汇总.py 中标为未确认的前提）。
-    Value linear = q < h ? add(pq, mul(ph, c(sizes[q])))
+    Value linear = q < h ? add(pq, mul(ph, queries))
                          : add(ph, mul(pq, c(sizes[h])));
     // 下面按文件头的公式生成 IR，变量名与公式一一对应。
-    int64_t group = std::min<int64_t>(groupSize, sizes[q]);
+    int64_t group = dynamicQuery ? int64_t(groupSize) : std::min<int64_t>(groupSize, sizes[q]);
     Value groupSpan = c(group * sizes[h]);
     Value start = mul(div(linear, groupSpan), c(group));
     Value width = c(group);
-    if (sizes[q] % group) {
-      Value remaining = b.create<arith::SubIOp>(loc, c(sizes[q]), start);
+    if (dynamicQuery || sizes[q] % group) {
+      Value remaining = b.create<arith::SubIOp>(loc, queries, start);
       width = b.create<arith::MinUIOp>(loc, remaining, width);
     }
     Value within = rem(linear, groupSpan);
     Value logicalQ = add(start, rem(within, width));
     Value logicalH = div(within, width);
     if (reverse)
-      logicalQ = b.create<arith::SubIOp>(loc, c(sizes[q] - 1), logicalQ);
+      logicalQ = b.create<arith::SubIOp>(loc,
+          b.create<arith::SubIOp>(loc, queries, c(1)), logicalQ);
     // 把所有旧 block_id 的使用替换成逻辑坐标。新创建的物理 block_id 不在 ids 中，不会被替换。
     for (auto old : ids) {
       old.replaceAllUsesWith(int(old.getDimension()) == q ? logicalQ : logicalH);

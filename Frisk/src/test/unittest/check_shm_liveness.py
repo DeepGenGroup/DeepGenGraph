@@ -82,6 +82,31 @@ def check(name, source, before, after, barriers):
 
 
 def main():
+    # A checked-IO scope executes synchronously. Its shared destination may
+    # be reused by a following loop even when the loop end is runtime affine.
+    dynamic_masked = '''module {
+      func.func @checked(%g: memref<1x?xf32, 1>, %n: index)
+          attributes {thread_num = 128 : i32} {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %x = arith.constant 1.0 : f32
+        %end = affine.min affine_map<()[s0] -> (s0, 128)>()[%n]
+        %mask = frisk.mem_mask(%c0, %c0, %c1, %n) : tensor<1x16xi1>
+        affine.for %i = 0 to %end {
+          %a = memref.alloc() : memref<16xf32, 3>
+          frisk.masked_io(%g, %mask, %c0, %c0 other %x)
+              : (memref<1x?xf32, 1>, tensor<1x16xi1>, index, index, f32) -> () {
+            memref.store %x, %a[%c0] : memref<16xf32, 3>
+          }
+          %av = memref.load %a[%c0] : memref<16xf32, 3>
+          %b = memref.alloc() : memref<16xf32, 3>
+          memref.store %av, %b[%c0] : memref<16xf32, 3>
+          %bv = memref.load %b[%c0] : memref<16xf32, 3>
+        }
+        return
+      }
+    }'''
+    check('dynamic_affine_masked_scope', dynamic_masked, 128, 64, 2)
     matrix_allocs = '''
       %a = memref.alloc() : memref<512xf16, 3>
       %b = memref.alloc() : memref<512xf16, 3>

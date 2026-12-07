@@ -1,3 +1,4 @@
 add_subdirectory(Deepgengraph)
 add_subdirectory(DeepgengraphTriton)
 add_subdirectory(Frisk)
+add_subdirectory(FriskGraph)

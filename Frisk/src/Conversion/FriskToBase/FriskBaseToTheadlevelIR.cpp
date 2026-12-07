@@ -1214,9 +1214,29 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
     auto initial = loop.getInits()[index].getDefiningOp<arith::ConstantOp>();
     auto splat = initial ? dyn_cast<DenseElementsAttr>(initial.getValue())
                          : DenseElementsAttr{};
+    auto initialBoundary = loop.getInits()[index].getDefiningOp<frisk::ConvertLayoutOp>();
+    bool nativeInitial = false;
+    if (initialBoundary) {
+      auto layout = convertLayoutInfo.find(initialBoundary);
+      auto threads = kernel->getAttrOfType<IntegerAttr>("thread_num");
+      auto shape = dyn_cast<ShapedType>(carrier.getType());
+      auto equivalent = [&](LowerInfo lhs, LowerInfo rhs) {
+        auto l = getFullThreadTileType(carrier, lhs);
+        auto r = getFullThreadTileType(carrier, rhs);
+        return succeeded(l) && succeeded(r) && *l == *r &&
+            sameThreadTileCoordinates(
+                effectiveThreadTileMap(lhs, shape, *l, kernel.getContext()),
+                effectiveThreadTileMap(rhs, shape, *r, kernel.getContext()),
+                *l, threads.getInt());
+      };
+      nativeInitial = layout != convertLayoutInfo.end() && threads && shape &&
+          initialBoundary.getMemref().getType() == carrier.getType() &&
+          equivalent(layout->second.first, found->second.first) &&
+          equivalent(layout->second.second, found->second.second);
+    }
     auto copy = dyn_cast<frisk::CopyOp>(*writeback.getUsers().begin());
     Operation *yield = loop.getBody()->getTerminator();
-    if (!splat || !splat.isSplat() || !copy || copy.getSrc() != writeback ||
+    if ((!(splat && splat.isSplat()) && !nativeInitial) || !copy || copy.getSrc() != writeback ||
         copy.getDst() != carrier || copy->getBlock() != loop.getBody() ||
         !copy->use_empty() || yield->getOperand(index) != carrier)
       continue;
@@ -1296,6 +1316,20 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
       info.op = owner;
       info.pos = pos;
       info.convertFrom = nullptr;
+    }
+    if (nativeInitial) {
+      // The preceding loop already produces this exact native distribution.
+      // Bypass only this init edge; other public consumers keep their boundary.
+      Value native = initialBoundary.getMemref();
+      loop.getInitsMutable()[index].set(native);
+      LowerInfo init = source;
+      init.buffer = native;
+      init.op = loop;
+      init.pos = LowerInfo::BufPos::In;
+      init.convertFrom = nullptr;
+      if (auto *existing = infos.getLowerInfo(native, loop)) *existing = init;
+      else infos.addLowerInfo(loop, init);
+      llvm::errs() << "Loop layout handoff: native initial accumulator retained\n";
     }
     LowerInfo input = source;
     input.buffer = convert.getMemref();
@@ -2300,9 +2334,13 @@ public:
           Value b = transferFragment(rewriter, op.getLoc(), *rhs, type, origins);
           if (emitTypedFragments) {
             StringRef name = FromOp::getOperationName();
-            return elementwiseFragment(rewriter, op.getLoc(), name.drop_front(6),
+            StringRef kind = name.drop_front(6);
+            if (kind == "max" && op->hasAttr("frisk.nan_propagate")) kind = "maximum";
+            return elementwiseFragment(rewriter, op.getLoc(), kind,
                                        ValueRange{a, b}, type);
           }
+          if (isa<frisk::MaxOp>(op) && op->hasAttr("frisk.nan_propagate"))
+            return rewriter.create<arith::MaximumFOp>(op.getLoc(), a, b);
           auto newop = rewriter.create<ToOp>(op.getLoc(), a, b);
           newop->setAttr("origin",rewriter.getStringAttr(op->getName().getStringRef()));
           return newop;
@@ -2611,7 +2649,7 @@ struct MaskTileElement {
       }
 
       Value compactPredicate;
-      auto triangle = causalMask != "off" ? causal_mask::match(body) : std::nullopt;
+      auto triangle = causalMask != "off" ? causal_mask::match(body, /*allowPadding=*/true) : std::nullopt;
       if (triangle) {
         auto row = causal_mask::indexRange(regionArgs[0]);
         auto col = causal_mask::indexRange(regionArgs[1]);
@@ -2631,17 +2669,35 @@ struct MaskTileElement {
           cmp->setAttr("frisk.causal_mask_i32",rewriter.getUnitAttr());
           compactPredicate = cmp;
           ++compactCount;
-          if (causalMask == "finite" && addend && causal_mask::isNegativeInfinityAndZero(*triangle)) {
-            SmallVector<OpFoldResult> positions(tileIvs.begin(),tileIvs.end());
-            Value score = rewriter.create<vector::ExtractOp>(loc,addend,positions);
-            Value masked = rewriter.create<arith::ConstantOp>(loc,
-                triangle->masked.getDefiningOp<arith::ConstantOp>().getValue());
-            auto selected = rewriter.create<arith::SelectOp>(loc,compactPredicate,masked,score);
-            selected->setAttr("frisk.causal_mask_select",rewriter.getUnitAttr());
-            ++selectCount;
-            return selected;
-          }
+
         }
+      }
+
+      // Finite-score fusion is independent of index narrowing. Dynamic
+      // coordinates retain the original unsigned index arithmetic; padding
+      // remains part of the predicate, including in the partial KV tile.
+      if (triangle && causalMask == "finite" && addend &&
+          causal_mask::isNegativeInfinityAndZero(*triangle)) {
+        Value predicate = compactPredicate;
+        if (!predicate) {
+          Value diagonal = rewriter.create<arith::ConstantIndexOp>(loc, triangle->diagonal);
+          Value end = rewriter.create<arith::AddIOp>(loc, regionArgs[0], diagonal);
+          predicate = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule,
+                                                    end, regionArgs[1]);
+        }
+        if (triangle->keyLimit) {
+          Value padding = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge,
+                                                        regionArgs[1], triangle->keyLimit);
+          predicate = rewriter.create<arith::OrIOp>(loc, predicate, padding);
+        }
+        SmallVector<OpFoldResult> positions(tileIvs.begin(), tileIvs.end());
+        Value score = rewriter.create<vector::ExtractOp>(loc, addend, positions);
+        Value masked = rewriter.create<arith::ConstantOp>(loc,
+            triangle->masked.getDefiningOp<arith::ConstantOp>().getValue());
+        auto selected = rewriter.create<arith::SelectOp>(loc, predicate, masked, score);
+        selected->setAttr("frisk.causal_mask_select", rewriter.getUnitAttr());
+        ++selectCount;
+        return selected;
       }
 
       IRMapping mapper;
@@ -2769,7 +2825,7 @@ public:
     // Coordinates are derived from the CONSUMER layout, not a fixed MMA shape.
     frisk::AddOp add;
     Value other;
-    auto triangle = causal_mask::match(&op.getRegion().front());
+    auto triangle = causal_mask::match(&op.getRegion().front(), /*allowPadding=*/true);
     bool finiteFusion = causalMask == "finite" && triangle &&
                         causal_mask::isNegativeInfinityAndZero(*triangle);
     if ((fuseMaskAdd || finiteFusion) && op.getResult().hasOneUse() &&
@@ -2881,7 +2937,7 @@ static FailureOr<Value> createReduceIdentity(Location loc, StringRef kind, Type 
     identity = 1.0;
   } else if (kind == "min") {
     identity = std::numeric_limits<double>::infinity();
-  } else if (kind == "max") {
+  } else if (kind == "max" || kind == "maximum") {
     identity = -std::numeric_limits<double>::infinity();
   } else {
     return failure();
@@ -2903,6 +2959,8 @@ static FailureOr<Value> combineReduceValues(Location loc, StringRef kind, Value 
     return rewriter.create<arith::MinNumFOp>(loc, lhs, rhs)
         .getResult();
   }
+  if (kind == "maximum")
+    return rewriter.create<arith::MaximumFOp>(loc, lhs, rhs).getResult();
   if (kind == "max") {
     return rewriter.create<arith::MaxNumFOp>(loc, lhs, rhs)
         .getResult();
@@ -3228,17 +3286,20 @@ public:
     Value source = toThreadTile(adaptor.getSrc(), *sourceType, *sourceInfo, rewriter, loc);
     int64_t width = getFragmentShape(sourceType->getShape(), *sourceInfo)[dim];
     auto outputFragment = getFragmentShape(shape, *resultInfo);
+    StringRef reductionKind = op.getKind();
+    if (reductionKind == "max" && op->hasAttr("frisk.nan_propagate"))
+      reductionKind = "maximum";
     Value result;
     if (emitTypedFragments) {
       Value reduced = rewriter.create<ReduceFragOp>(loc, localFragmentType(dstType),
           packFragment(rewriter, loc, source, localFragmentType(*sourceType)),
-          op.getKindAttr(), rewriter.getI64IntegerAttr(dim),
+          rewriter.getStringAttr(reductionKind), rewriter.getI64IntegerAttr(dim),
           rewriter.getI64IntegerAttr(lanes), rewriter.getI64IntegerAttr(stride),
           rewriter.getI64IntegerAttr(sourceInfo->warp_threads),
           rewriter.getI64IntegerAttr(width), rewriter.getDenseI64ArrayAttr(outputFragment));
       result = unpackFragment(rewriter, loc, reduced);
     } else {
-      auto reduced = lowerFragmentReduction(rewriter, loc, source, dstType, op.getKind(),
+      auto reduced = lowerFragmentReduction(rewriter, loc, source, dstType, reductionKind,
           dim, lanes, stride, sourceInfo->warp_threads, width, outputFragment);
       if (failed(reduced)) return failure();
       result = *reduced;
@@ -3541,8 +3602,14 @@ public:
       return failure();
     auto srcTy = dyn_cast<ShapedType>(op.getSrc().getType());
     auto dstTy = dyn_cast<ShapedType>(op.getDst().getType());
-    if (!srcTy || !dstTy || !srcTy.hasStaticShape() || !dstTy.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "copy expects static block tiles");
+    auto global = [](ShapedType type) {
+      auto memref = dyn_cast_if_present<MemRefType>(type);
+      return memref && memref.getMemorySpaceAsInt() == 1;
+    };
+    if (!srcTy || !dstTy ||
+        (!srcTy.hasStaticShape() && !global(srcTy)) ||
+        (!dstTy.hasStaticShape() && !global(dstTy)))
+      return rewriter.notifyMatchFailure(op, "copy expects static local block tiles");
     Value source = adaptor.getSrc();
     Value destination = adaptor.getDst();
     Value layoutValue = op.getSrc();
@@ -3567,8 +3634,12 @@ public:
     bool sourceSlice = !sameShape &&
         (srcTy.getRank() != dstTy.getRank()
              ? map.getNumResults() == srcTy.getRank()
-             : srcTy.getNumElements() > dstTy.getNumElements());
+             : srcTy.hasStaticShape() && dstTy.hasStaticShape()
+                 ? srcTy.getNumElements() > dstTy.getNumElements()
+                 : global(srcTy));
     auto copyShape = sourceSlice ? dstTy.getShape() : srcTy.getShape();
+    if (llvm::any_of(copyShape, ShapedType::isDynamic))
+      return rewriter.notifyMatchFailure(op, "copy requires a statically sized tile");
     bool sentinel = map.getNumInputs() == 0 && map.getNumResults() == 1 &&
         isa<AffineConstantExpr>(map.getResult(0)) &&
         cast<AffineConstantExpr>(map.getResult(0)).getValue() == dstTy.getRank();
@@ -5929,6 +6000,7 @@ public:
         else if (kind == "mul") result = b.create<arith::MulFOp>(loc, values[0], values[1]);
         else if (kind == "div") result = b.create<arith::DivFOp>(loc, values[0], values[1]);
         else if (kind == "max") result = b.create<arith::MaxNumFOp>(loc, values[0], values[1]);
+        else if (kind == "maximum") result = b.create<arith::MaximumFOp>(loc, values[0], values[1]);
         else if (kind == "exp2") result = b.create<math::Exp2Op>(loc, values[0]);
         else if (kind == "cast") {
           auto casted = finalizeNumericCast(b, loc, values[0], registers);

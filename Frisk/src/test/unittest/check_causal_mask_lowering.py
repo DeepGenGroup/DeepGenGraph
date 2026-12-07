@@ -69,8 +69,18 @@ def main():
         for name,source in cases.items():
             out,log=run(source,'finite',typed)
             assert 'frisk.causal_mask_i32' not in out,(typed,name,log)
-            assert 'frisk.causal_mask_select' not in out,(typed,name,log)
+            assert ('frisk.causal_mask_select' in out) == (name not in ('signed', 'negative_diagonal')),(typed,name,log)
             print('PASS fallback',typed,name,flush=True)
+        padded = SOURCE.replace('%25 = arith.select %24,',
+            '%padding = arith.cmpi uge, %arg8, %c64 : index\n'
+            '        %both = arith.ori %24, %padding : i1\n'
+            '        %25 = arith.select %both,')
+        for mode in ('off', 'i32', 'finite'):
+            out, _ = run(padded, mode, typed)
+            assert ('frisk.causal_mask_select' in out) == (mode == 'finite')
+            if mode == 'finite':
+                assert 'arith.cmpi uge' in out and 'arith.ori' in out
+        print('PASS padded finite mask retains KV predicate', typed, flush=True)
         for name,replacement in [('finite_mask','-1.000000e+00'),('positive_inf','0x7F800000')]:
             source=SOURCE.replace('0xFF800000',replacement)
             assert source!=SOURCE

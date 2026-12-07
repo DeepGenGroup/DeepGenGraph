@@ -133,7 +133,7 @@ inline Bounds indexRange(Value v, unsigned depth) {
   return {};
 }
 
-struct Triangle { int64_t diagonal; Value masked, clear, predicate; };
+struct Triangle { int64_t diagonal; Value masked, clear, predicate, keyLimit; };
 // Prove the entire logical tile takes the clear arm. This needs only block
 // coordinates, not thread ownership or unrolled register indices. Unsigned
 // wraparound must fall back to the original elementwise predicate.
@@ -160,7 +160,7 @@ inline Value buildClearTileCondition(OpBuilder &b, Location loc,
   return b.create<arith::AndIOp>(loc, safe, past);
 }
 
-inline std::optional<Triangle> match(Block *body) {
+inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
   if (body->getNumArguments()!=2 || body->getTerminator()->getNumOperands()!=1) return {};
   Value yielded = body->getTerminator()->getOperand(0);
   Value condition, masked, clear;
@@ -182,15 +182,27 @@ inline std::optional<Triangle> match(Block *body) {
   // No side effects or nontrivial control flow may be dropped by specialization.
   if (!llvm::all_of(body->without_terminator(),[&](Operation &op) {
         return isa<arith::ConstantOp,arith::AddIOp,arith::CmpIOp,arith::SelectOp>(op) ||
+               (allowPadding && isa<arith::OrIOp>(op)) ||
                (branch && &op == branch.getOperation());
       })) return {};
+  Value keyLimit;
+  if (allowPadding) {
+    if (auto either = condition.getDefiningOp<arith::OrIOp>()) {
+      auto padding = either.getRhs().getDefiningOp<arith::CmpIOp>();
+      if (!padding || padding.getPredicate() != arith::CmpIPredicate::uge ||
+          padding.getLhs() != body->getArgument(1) ||
+          padding.getRhs().getParentBlock() == body) return {};
+      keyLimit = padding.getRhs();
+      condition = either.getLhs();
+    }
+  }
   auto cmp=condition.getDefiningOp<arith::CmpIOp>();
   auto add=cmp ? cmp.getLhs().getDefiningOp<arith::AddIOp>() : arith::AddIOp{};
   APInt diagonal;
   if (!cmp || cmp.getPredicate()!=arith::CmpIPredicate::ule || !add ||
       add.getLhs()!=body->getArgument(0) || cmp.getRhs()!=body->getArgument(1) ||
       !matchPattern(add.getRhs(),m_ConstantInt(&diagonal)) || diagonal.isNegative()) return {};
-  return Triangle{diagonal.getSExtValue(),masked,clear,condition};
+  return Triangle{diagonal.getSExtValue(),masked,clear,condition,keyLimit};
 }
 
 inline bool isNegativeInfinityAndZero(const Triangle &t) {

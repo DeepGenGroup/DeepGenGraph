@@ -51,7 +51,7 @@ class DelayedDMA(LLVMWorkgroupModel):
             self.active = active
         if "v_mmac_" in body and self.pending:
             self.overlapped_mma += 1
-        self.issuing = "buffer_load_dwordx4" in body
+        self.issuing = bool(re.search(r"buffer_load_dwordx[24]\b", body))
         try:
             return super().call(body)
         finally:

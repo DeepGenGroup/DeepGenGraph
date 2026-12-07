@@ -8,6 +8,8 @@
 #include "Conversion/ConvertToLLVM/PrefetchPairedLDS.h"
 #include "Conversion/VectorCanonicalization.h"
 #include "Common.h"
+#include "Conversion/FriskGraphLowering/Passes.h"
+#include "Dialect/FriskGraph/IR/FriskGraphOps.h"
 #include "Conversion/ConvertToLLVM/LLVMExportUtils.h"
 #include "Conversion/ConvertToLLVM/ThreadReductions.h"
 #include "Conversion/ConvertToLLVM/PVInterleaveOptions.h"
@@ -391,13 +393,21 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
                              bool reuseLeaderRead = false,
                              bool dumpPasses = false,
                              bool optimizeLLVM = true,
-                             bool preserveSchedule = false) {
-  if (asmSourceBytes)
-    mlir::frisk::lowerWideAsyncDMAToBufferAsm(module, asmSourceBytes, reuseLeaderRead);
+                             bool preserveSchedule = false,
+                             llvm::ArrayRef<uint64_t> dynamicDMABytesPerSeq = {}) {
+  // Dynamic descriptor proofs need the same canonical integer/GEP form as
+  // late export cleanup. In particular V's affine inverse still contains
+  // redundant casts/selects after address rematerialization. Normalize before
+  // choosing a capacity fallback, while keeping explicit schedules untouched.
+  if (!dynamicDMABytesPerSeq.empty() && canonicalizeExport && !preserveSchedule)
+    mlir::frisk::canonicalizeLLVMExport(module);
+  if (asmSourceBytes || !dynamicDMABytesPerSeq.empty())
+    mlir::frisk::lowerWideAsyncDMAToBufferAsm(module, asmSourceBytes, reuseLeaderRead,
+                                           dynamicDMABytesPerSeq);
   else if (splitPackedDMA)
     mlir::frisk::splitFullWaveAsyncDMAToDwords(module);
   mlir::frisk::protectAsyncDMASourceAddresses(module);
-  if (!splitPackedDMA && !asmSourceBytes)
+  if (!splitPackedDMA && !asmSourceBytes && dynamicDMABytesPerSeq.empty())
     mlir::frisk::lowerWideAsyncDMAToHCU(module);
   dumpLLVMPass(module, dumpPasses, "lowerAsyncDMA");
 
@@ -515,6 +525,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 
   StringRef inputIR = "frisk.graph_ir";
   bool inputIRSpecified = false;
+  bool emitBlockIR = false;
   pipeline::ScheduleJSONOptions cpsat;
   bool cpsatStopAfter = false;
   // Named tuning options do not shift the historical positional interface.
@@ -591,6 +602,14 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
         return 1;
       }
       inputIRSpecified = true;
+      continue;
+    }
+    if (option.consume_front("--emit=")) {
+      if (option != "block-ir" && option != "llvm") {
+        llvm::errs() << "use --emit=block-ir|llvm (default: llvm)\n";
+        return 1;
+      }
+      emitBlockIR = option == "block-ir";
       continue;
     }
     if (option.consume_front("--llvm-cleanup=")) {
@@ -975,6 +994,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     deepgengraph::DeepgengraphDialect,
     deepgengraph::triton::DeepgengraphTritonDialect,
     frisk::FriskDialect,
+    friskgraph::FriskGraphDialect,
     LLVM::LLVMDialect,
     vector::VectorDialect
     >();
@@ -988,6 +1008,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   }
   attachSourceLocationsFromText(*src, arguments[1]);
   unsigned asmSourceBytes = 0;
+  SmallVector<uint64_t> dynamicDMABytesPerSeq;
   if (dmaExport == "asm128") {
     auto function = src->lookupSymbol<func::FuncOp>("Attn");
     if (!function) function = src->lookupSymbol<func::FuncOp>("Attn_p2");
@@ -995,8 +1016,29 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
       llvm::errs() << "asm128 requires statically bounded attention inputs\n";
       return 1;
     }
+    bool dynamicABI = function->hasAttr("frisk.seq_len_args");
+    if (dynamicABI) {
+      // Detailed shape/stride/binding checks run in materializeDynamicAttentionABI.
+      // Mark guarded copy specialization before promotion can introduce DMA.
+      function->setAttr("frisk.dynamic_buffer_dma", UnitAttr::get(ctx.get()));
+    }
     for (Type arg : function.getArgumentTypes().take_front(3)) {
       auto tensor = dyn_cast<ShapedType>(arg);
+      if (dynamicABI) {
+        if (!tensor || !tensor.hasRank() || tensor.getNumDynamicDims() != 1 ||
+            !tensor.getElementType().isF16()) return 1;
+        uint64_t factor = 2;
+        for (int64_t extent : tensor.getShape()) {
+          if (ShapedType::isDynamic(extent)) continue;
+          if (extent <= 0 || uint64_t(extent) > UINT32_MAX / factor) {
+            llvm::errs() << "dynamic asm128 static byte factor exceeds descriptor capacity\n";
+            return 1;
+          }
+          factor *= extent;
+        }
+        dynamicDMABytesPerSeq.push_back(factor);
+        continue;
+      }
       if (!tensor || !tensor.hasStaticShape() || !tensor.getElementType().isF16()) return 1;
       uint64_t bytes = uint64_t(tensor.getNumElements()) * 2;
       if (!bytes || bytes > UINT32_MAX || (asmSourceBytes && asmSourceBytes != bytes)) {
@@ -1038,9 +1080,9 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   DenseI64ArrayAttr attentionTiles;
   Attribute qkPipelineHint;
   Attribute qkSimplifyLoop;
-  Operation *attention = inputIR == "frisk.graph_ir"
-      ? src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation()
-      : src->lookupSymbol<func::FuncOp>("Attn_p2").getOperation();
+  Operation *attention = src->lookupSymbol<func::FuncOp>("Attn_p2").getOperation();
+  if (!attention)
+    attention = src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation();
   if (attention) {
     attentionTiles = attention->getAttrOfType<DenseI64ArrayAttr>("frisk.attention_tiles");
     qkPipelineHint = attention->getAttr("frisk.qk_pipeline_hint");
@@ -1079,7 +1121,23 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     }
   };
 
-  if (inputIR == "frisk.graph_ir") {
+  bool hasFriskGraph = false;
+  src->walk([&](Operation *op) {
+    hasFriskGraph |= op->getName().getDialectNamespace() == "friskgraph";
+  });
+  if (inputIR == "frisk.block_ir" && hasFriskGraph) {
+    llvm::errs() << "FriskGraph operations require --input_ir=frisk.graph_ir\n";
+    return 1;
+  }
+  bool hasLegacyGraph = !src->getOps<deepgengraph::KernelOp>().empty();
+  if (hasFriskGraph && hasLegacyGraph) {
+    llvm::errs() << "Mixed FriskGraph and legacy Deepgengraph kernels are unsupported\n";
+    return 1;
+  }
+  bool newGraphInput = inputIR == "frisk.graph_ir" && !hasLegacyGraph;
+  if (newGraphInput) {
+    AddPass(frisk::createLowerFriskGraphPass());
+  } else if (inputIR == "frisk.graph_ir") {
     pm.addNestedPass<deepgengraph::KernelOp>(frisk::createDeepgenGraphSimplifyPass());
     pm.addPass(frisk::createAddKernelargPermuteInfoPass());
     if (failed(pm.run(src->getOperation()))) return 1;
@@ -1129,7 +1187,19 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
       function->setAttr("frisk.qk_simplify_loop", qkSimplifyLoop);
   });
   if (inputIR == "frisk.graph_ir") {
-    llvm::outs() << "\n---------- after createConvertFriskToBasePass ---------\n"; llvm::outs().flush();src->dump();
+    llvm::outs() << "\n---------- after graph-to-block lowering ---------\n"; llvm::outs().flush();src->dump();
+  }
+  if (emitBlockIR) {
+    std::error_code error;
+    llvm::raw_fd_ostream out(outputPath, error);
+    if (error) {
+      llvm::errs() << "Cannot write BlockIR: " << error.message() << "\n";
+      return 1;
+    }
+    src->print(out);
+    out << "\n";
+    out.close();
+    return out.has_error() ? 1 : 0;
   }
   // frisk.block_ir 的切入点
 
@@ -1166,9 +1236,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     }
     int64_t factor = dma->bytesPerLane / fragmentBytes;
     auto attention = src->lookupSymbol<func::FuncOp>("Attn_p2");
-    if (!attention || attention.getNumArguments() != 4) return 1;
+    if (!attention || (attention.getNumArguments() != 4 &&
+                      attention.getNumArguments() != 6)) return 1;
     auto outputType = dyn_cast<MemRefType>(attention.getArgument(3).getType());
-    if (!outputType || !outputType.hasStaticShape() || outputType.getRank() != 4) return 1;
+    if (!outputType || outputType.getRank() != 4 || outputType.isDynamicDim(3)) return 1;
     int64_t d = outputType.getDimSize(3);
     auto coarsen = [&](int64_t hint) {
       // Invalid hints reach the pass validator unchanged; saturating them at
@@ -1246,7 +1317,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   // transpose; frontend layout/permutation metadata is not needed there.
   // Only older graph fixtures leave launch storage unspecified.
   auto attentionWithLayout = src->lookupSymbol<func::FuncOp>("Attn_p2");
-  if (inputIR == "frisk.graph_ir" &&
+  if (inputIR == "frisk.graph_ir" && !newGraphInput &&
       (!attentionWithLayout || !attentionWithLayout->hasAttr("frisk.arg_layouts"))) {
     AddPass(frisk::createNormalizeAttentionKLayoutPass());
     llvm::outs() << "\n---------- after createNormalizeAttentionKLayoutPass ---------\n";
@@ -1651,7 +1722,8 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   bool exported = printLLVM22CompatibleIR(*llvmModule, os,
       dmaExport == "split32", asmSourceBytes, /*cleanupLate=*/!cpsat.enabled() && mathMode != "strict" &&
           (llvmCleanup == "both" || llvmCleanup == "late"), kLDSPrefetch != 0,
-      hoistLDSBases, dumpLLVMPasses, optimizeLLVM && !cpsat.enabled(), cpsat.enabled());
+      hoistLDSBases, dumpLLVMPasses, optimizeLLVM && !cpsat.enabled(), cpsat.enabled(),
+      dynamicDMABytesPerSeq);
   os.close();
   if (os.has_error()) {
     llvm::errs() << "Failed to write LLVM IR output " << outputPath << "\n";
@@ -1670,6 +1742,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
 int main(int argc, char** argv) {
   bool help = argc == 2 && StringRef(argv[1]) == "--help";
   if (argc < 2 || help) {
+    llvm::errs() << "Output stage: --emit=block-ir|llvm (default: llvm)\n";
     llvm::errs() << "Input IR: --input_ir=frisk.graph_ir|frisk.block_ir "
                     "(default: frisk.graph_ir; alias: --input-ir)\n";
     llvm::errs() << "MMA scheduling: --qk-interleave=0|1|2|4 (default 0), "

@@ -89,7 +89,8 @@ static bool uniform(Value v, func::FuncOp f, unsigned depth = 0) {
   // remapping divisor is dynamic but identical in every lane. Address motion
   // independently checks speculatability before cloning loop-local expressions.
   if (op->getNumRegions() || !isMemoryEffectFree(op) ||
-      !(isa<affine::AffineApplyOp, ViewLikeOpInterface, memref::CastOp>(op) ||
+      !(isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp,
+            ViewLikeOpInterface, memref::CastOp>(op) ||
         op->getName().getDialectNamespace() == "arith")) return false;
   return llvm::all_of(op->getOperands(), [&](Value x) { return uniform(x, f, depth + 1); });
 }

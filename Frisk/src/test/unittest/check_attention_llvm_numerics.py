@@ -18,16 +18,32 @@ from check_gemm_pv_addresses import split_args
 
 class LLVMWorkgroupModel:
 
-    def __init__(self, text, q, k, v, threads=256, head=0, block=0):
+    def __init__(self, text, q, k, v, threads=256, head=0, block=0, scalar_args=()):
         self.t = threads
         self.head = head
         self.block = block
         self.values = {}
         self.mem = {}
         self.active = np.ones(threads, dtype=bool)
+        kernel = text.split('define amdgpu_kernel void ')[1].split('\n}', 1)[0]
+        header, body = kernel.split('\n', 1)
+        # Find the balanced argument list (pointer types contain parentheses).
+        start = header.index('(')
+        depth = 1
+        end = start + 1
+        while depth:
+            depth += (header[end] == '(') - (header[end] == ')')
+            end += 1
+        arguments = split_args(header[start + 1:end - 1])
+        names = [re.search(r'(%[\w.]+)$', arg)[1] for arg in arguments]
+        assert len(names) == 4 + len(scalar_args), 'kernel ABI does not match model inputs'
+        numeric = [int(name[1:]) for name in names if name[1:].isdigit()]
+        self.entry = str(max(numeric, default=-1) + 1)
         for i, x in enumerate([q, k, v, np.full_like(q, np.nan)]):
             self.mem[i + 1 << 32] = x.ravel()
-            self.values['%' + str(i)] = np.full(threads, i + 1 << 32, dtype=np.int64)
+            self.values[names[i]] = np.full(threads, i + 1 << 32, dtype=np.int64)
+        for name, value in zip(names[4:], scalar_args):
+            self.values[name] = np.full(threads, value, dtype=np.int64)
         storages = re.findall(r'^(@[\w.]+) = .*addrspace\(3\) global (\[.*\]) (?:undef|zeroinitializer)', text, re.M)
         assert storages, 'expected explicit shared storage'
         shared_bytes = 0
@@ -37,11 +53,13 @@ class LLVMWorkgroupModel:
             shared_bytes += self.size(storage_type)
         self.mem[0] = np.full(shared_bytes // 2, np.nan, dtype=np.float16)
         self.blocks = {}
-        current = '4'
+        current = self.entry
         self.blocks[current] = []
-        body = text.split('define amdgpu_kernel void ')[1].split('\n}', 1)[0].split('\n', 1)[1]
         for l in body.splitlines():
             if re.match('^[\\w.]+:', l):
+                if not self.blocks[current] and current == self.entry:
+                    del self.blocks[current]
+                    self.entry = l.split(':')[0]
                 current = l.split(':')[0]
                 self.blocks[current] = []
             elif l.startswith('  '):
@@ -202,10 +220,18 @@ class LLVMWorkgroupModel:
             result = (np.sum(args[0], axis=1, dtype=np.int64) if kind == 'add'
                       else np.bitwise_or.reduce(args[0], axis=1))
             return result % (1 << bits) if bits < 64 else result
+        if re.fullmatch(r'llvm\.vector\.reduce\.fadd\.v\d+f32', name):
+            # Without reassoc the intrinsic folds left from its scalar seed.
+            result = args[0].copy()
+            for column in args[1].T:
+                result = (result + column).astype(np.float32)
+            return result
         if name.startswith('llvm.maxnum.'):
             return np.fmax(args[0], args[1])
         if name.startswith('llvm.smin.'):
             return np.minimum(args[0], args[1])
+        if name.startswith('llvm.smax.'):
+            return np.maximum(args[0], args[1])
         if name.startswith('llvm.umin.'):
             bits = int(name.rsplit('i', 1)[1])
             a, b = (x.astype(np.uint64) for x in args)
@@ -274,7 +300,7 @@ class LLVMWorkgroupModel:
     def operation(self, expr):
         expr = re.sub(r'^(?:tail|musttail|notail) ', '', expr)
         op, body = expr.split(' ', 1)
-        body = re.sub('^(?:(?:nsw|nuw|disjoint|nneg|samesign|arcp|reassoc|contract|afn|fast) )*', '', body)
+        body = re.sub('^(?:(?:nsw|nuw|exact|disjoint|nneg|samesign|arcp|reassoc|contract|afn|fast) )*', '', body)
         if op == 'call':
             return self.call(body)
         if op == 'getelementptr':
@@ -299,6 +325,22 @@ class LLVMWorkgroupModel:
             if op == 'fptrunc':
                 return v.astype(np.float16)
             if op == 'bitcast':
+                src_int, dst_int = re.search(r'\bi(\d+)\b', ty), re.search(r'\bi(\d+)\b', dst)
+                if src_int and dst_int:
+                    src_bits, dst_bits = int(src_int[1]), int(dst_int[1])
+                    lanes = v.reshape(self.t, -1).astype(np.uint64)
+                    total_bits = lanes.shape[1] * src_bits
+                    if total_bits <= 64:
+                        # LLVM also packs predicates, e.g. <4 x i1> -> i4;
+                        # NumPy has no native sub-byte integer dtype.
+                        count = int(np.prod(self.shape(dst))) if self.shape(dst) else 1
+                        assert count * dst_bits == total_bits
+                        shifts = np.arange(lanes.shape[1], dtype=np.uint64) * src_bits
+                        packed = np.bitwise_or.reduce(
+                            (lanes & np.uint64((1 << src_bits) - 1)) << shifts, axis=1)
+                        result = (packed[:, None] >> (np.arange(count, dtype=np.uint64) * dst_bits))
+                        result &= np.uint64((1 << dst_bits) - 1)
+                        return result.reshape((self.t,) + self.shape(dst)).astype(np.int64)
                 def storage_dtype(value_type):
                     if 'half' in value_type:
                         return np.dtype('float16')
@@ -353,11 +395,15 @@ class LLVMWorkgroupModel:
             a, b = split_args(body)
             ty, _ = self.parse_type(a)
             a, b = (self.typed(a), self.value(b, ty))
-            if pred[0] == 'u':
-                bits = int(re.search(r'i(\d+)', ty)[1])
+            bits = int(re.search(r'i(\d+)', ty)[1])
+            if bits < 64:
+                # Equality compares bit patterns too: i4 -1 equals i4 15.
+                a, b = a % (1 << bits), b % (1 << bits)
+                if pred[0] == 's':
+                    a, b = [np.where(x >= (1 << (bits - 1)), x - (1 << bits), x)
+                            for x in (a, b)]
+            elif pred[0] == 'u':
                 a, b = a.astype(np.uint64), b.astype(np.uint64)
-                if bits < 64:
-                    a, b = a % (1 << bits), b % (1 << bits)
             return {'eq': np.equal, 'ne': np.not_equal, 'slt': np.less, 'sle': np.less_equal, 'sgt': np.greater, 'sge': np.greater_equal, 'ult': np.less, 'ule': np.less_equal, 'ugt': np.greater, 'uge': np.greater_equal}[pred](a, b)
         a, b = split_args(body)
         ty, _ = self.parse_type(a)
@@ -387,7 +433,7 @@ class LLVMWorkgroupModel:
         return result
 
     def run(self):
-        current = '4'
+        current = self.entry
         previous = np.full(self.t, '', dtype=object)
         steps = 0
         reconverge = []

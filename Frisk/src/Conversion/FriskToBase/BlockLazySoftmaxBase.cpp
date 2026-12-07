@@ -47,12 +47,7 @@ bool constant(Value v, bool negInf = false) {
   return false;
 }
 bool uniform(Value v) {
-  if (matchPattern(v, m_Constant())) return true;
-  auto *op = v.getDefiningOp();
-  if (!op) return false;
-  if (isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op)) return true;
-  if (!isa<affine::AffineApplyOp>(op) && op->getName().getDialectNamespace() != "arith") return false;
-  return llvm::all_of(op->getOperands(), uniform);
+  return getControlUniformity(v) == ControlUniformity::Workgroup;
 }
 // Read through representation casts, but never through memory aliases. Writes
 // are accepted only when explicitly listed by the recurrence matcher.

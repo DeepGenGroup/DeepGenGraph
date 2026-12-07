@@ -95,6 +95,17 @@ def main():
             assert run(source, PASS)[0] == run(source)[0], name
             print('PASS rejection:', name, flush=True)
         assert run(SOURCE, PASS + '=mode=off')[0] == run(SOURCE)[0]
+        # A rectangular causal mask may bypass addition only when both the
+        # triangle and the runtime KV padding predicate are clear.
+        dynamic = (Path(__file__).resolve().parents[4] / 'blockIR_causal_dynshape.mlir').read_text()
+        padded, log = run(dynamic, PASS)
+        assert '1 groups, 16384 additions' in log
+        assert 'arith.cmpi ult' in padded and 'arith.cmpi uge' in padded
+        assert len(list(uniform_branches(padded))) == 1
+        varying = dynamic.replace('uge, %arg9, %kvLen', 'uge, %arg9, %thread_id_x')
+        assert varying != dynamic
+        assert run(varying, PASS)[0] == run(varying)[0]
+        print('PASS dynamic KV padding guard and nonuniform rejection', flush=True)
         for mode in ('legal', 'invalid'):
             _, log = run(SOURCE, PASS + '=mode=' + mode, ok=False)
             assert 'mask-add-bypass must be off or approx' in log

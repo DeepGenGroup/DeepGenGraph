@@ -1,0 +1,354 @@
+"""Regression tests for AST capture, type checking, regions and GraphIR emission."""
+import ast
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+import frisk.language as fr
+
+ROOT = Path(__file__).resolve().parents[3]
+TOOL = ROOT / "Frisk/build/src/test/FriskGraphOpt"
+
+
+class LanguageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="frisk-language-")
+        self.addCleanup(self.directory.cleanup)
+        self.number = 0
+
+    def source(self, body):
+        path = Path(self.directory.name) / f"case_{self.number}.py"
+        self.number += 1
+        path.write_text(
+            "from __future__ import annotations\n"
+            "import frisk.language as fr\n"
+            "from frisk import kernel_global\n"
+            "from frisk.language import _BlockIdx, _ThreadIdx, _BlockDim, _GridDim\n"
+            + textwrap.dedent(body), encoding="utf-8")
+        return path, runpy.run_path(str(path))
+
+    def kernel(self, body):
+        return self.source(body)[1]["test"]
+
+    def compile(self, body):
+        module = fr.compile(self.kernel(body), verify=TOOL.is_file())
+        return module
+
+    def test_capture_without_execution_or_arbitrary_calls(self):
+        path, ns = self.source("""
+            calls = []
+            def forbidden():
+                calls.append("executed")
+                return 1
+            @kernel_global()
+            def test():
+                value = forbidden()
+        """)
+        kernel = ns["test"]
+        self.assertEqual(ns["calls"], [])
+        self.assertIsInstance(kernel.ast, ast.FunctionDef)
+        tree = kernel.ast
+        tree.body.clear()
+        self.assertTrue(kernel.ast.body, "AST mutation must not affect the captured kernel")
+        with self.assertRaisesRegex(RuntimeError, "AST definition"):
+            kernel()
+        with self.assertRaisesRegex(fr.CompileError, "arbitrary Python functions") as error:
+            fr.compile(kernel, verify=False)
+        self.assertIn(str(path), str(error.exception))
+        self.assertIn("value = forbidden()", str(error.exception))
+        self.assertEqual(ns["calls"], [])
+
+    def test_dynamic_attention_end_to_end(self):
+        kernel = runpy.run_path(str(ROOT / "blockIR_causal_dynshape.dsl.py"))["Attn_p2"]
+        module = fr.compile(kernel, verify=TOOL.is_file())
+        text = module.text
+        for op, count in (("friskgraph.load ", 3), ("friskgraph.store ", 1),
+                          ("friskgraph.gemm ", 2), ("friskgraph.online_softmax ", 1),
+                          ("affine.for ", 1), ("scf.if ", 1)):
+            self.assertEqual(text.count(op), count, op)
+        self.assertNotIn("vector<", text)
+        self.assertNotIn("alloc_shm", text)
+        self.assertIn("strided<[?, ?, 1, 128]>", text)
+        self.assertIn("frisk.seq_len_args = array<i64: 4, 5, 5, 4>", text)
+        self.assertIn("friskgraph.buffer_bindings", text)
+        self.assertIn("0xFF800000 : f32", text)
+        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097)["gridDims"], [33, 32, 1])
+        self.assertEqual(module.launch_config(qLen=1, kvLen=1)["gridDims"], [1, 32, 1])
+        with self.assertRaisesRegex(ValueError, "missing runtime"):
+            module.launch_config(qLen=32)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            module.launch_config(qLen=0, kvLen=32)
+        self.assertEqual(fr.compile(kernel, verify=False).text, text)
+        self.assertNotIn(" loc(", fr.compile(kernel, verify=False, locations=False).text)
+        path = Path(self.directory.name) / "attention.mlir"
+        self.assertEqual(module.write(path), path)
+        self.assertEqual(path.read_text(), text)
+        if TOOL.is_file():
+            optimized = subprocess.run([str(TOOL), "--canonicalize", "--cse", "--verify-each"],
+                                       input=text, text=True, capture_output=True, timeout=30)
+            self.assertEqual(optimized.returncode, 0, optimized.stderr)
+            self.assertIn("friskgraph.online_softmax", optimized.stdout)
+
+    def test_scalar_types_and_constants(self):
+        for dtype in ("f16", "bf16", "f32", "f64"):
+            with self.subTest(dtype=dtype):
+                self.compile(f"""
+                    @kernel_global()
+                    def test():
+                        a = fr.constant(0.1, fr.{dtype})
+                        b = fr.constant(float("-inf"), fr.{dtype})
+                        c = fr.constant(float("nan"), fr.{dtype})
+                        x = fr.full((2, 3), a, fr.{dtype})
+                        y = fr.add(x, b)
+                        z = fr.cast(y, fr.f32)
+                        w = fr.add(z, 1.0)
+                """)
+
+    def test_gemm_broadcast_reduce_and_annotation(self):
+        text = self.compile("""
+            @kernel_global()
+            def test():
+                a = fr.zeros((8, 4), fr.f16)
+                b = fr.zeros((16, 8), fr.f16)
+                c = fr.zeros((4, 16), fr.f32)
+                product: fr.tile[(4, 16), fr.f32] = fr.gemm(a, b, c, transA=True, transB=True)
+                rows = fr.reduce(product, axis=1, kind="max")
+                shifted = fr.sub(product, rows)
+                weights = fr.exp2(shifted)
+                total = fr.reduce(weights, axis=0, kind="add")
+                scaled = weights * 0.5
+                normal = fr.div(scaled, total)
+                high = fr.max(normal, 0.0)
+                alias = fr.add
+                result = alias(high, 1.0)
+                p = fr.matmul(fr.zeros((4, 8), fr.bf16), fr.zeros((8, 16), fr.bf16))
+        """).text
+        self.assertIn("transA = true, transB = true", text)
+        self.assertIn("tensor<1x16xf32>", text)
+        self.assertIn("friskgraph.matmul", text)
+
+    def test_dynamic_dimensions_and_shape_queries(self):
+        module = self.compile("""
+            N = fr.dim("N")
+            @kernel_global(grid=(fr.cdiv(N, 4), 1, 1), block=(32, 1, 1))
+            def test(A: fr.global_mem((N, 8), fr.f32), N: fr.index):
+                length = A.shape[0]
+                mask = fr.mem_mask(starts=(0, 0), limits=(length, 8), shape=(4, 8))
+                x = fr.load(A, starts=(0, 0), shape=(4, 8), mask=mask, other=0.0)
+                fr.store(A, x, starts=(0, 0), mask=mask)
+        """)
+        self.assertEqual(module.launch_config(N=9)["gridDims"], [3, 1, 1])
+        self.assertNotIn("frisk.seq_len_args", module.text)
+        self.assertIn("memref<?x8xf32, 1>", module.text)
+        self.assertIn("friskgraph.dim_args = {N = 1 : i64}", module.text)
+
+    def test_all_gpu_builtin_forms(self):
+        text = self.compile("""
+            @kernel_global(block=(32, 2, 1))
+            def test():
+                bx, by, bz = _BlockIdx()
+                tx, ty, tz = _ThreadIdx()
+                dx, dy, dz = _BlockDim()
+                gx, gy, gz = _GridDim()
+                x = _BlockIdx().x
+                y = _ThreadIdx().y
+                z = _GridDim().z
+        """).text
+        for op in ("block_id", "thread_id", "block_dim", "grid_dim"):
+            self.assertIn(f"gpu.{op} x", text)
+            self.assertIn(f"gpu.{op} y", text)
+            self.assertIn(f"gpu.{op} z", text)
+        self.assertIn("thread_num = 64 : i32", text)
+
+    def test_nested_loops_and_scope(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index):
+                init = fr.zeros((2, 3), fr.f32)
+                with fr.affine_for(0, fr.cdiv(N, 4), iter_args=(init,)) as outer:
+                    i = outer.iv
+                    state = outer.iter_args[0]
+                    with fr.affine_for(i, i + 4, iter_args=(state,)) as inner:
+                        value = inner.iter_args[0]
+                        fr.yield_(fr.add(value, 1.0))
+                    fr.yield_(inner.results[0])
+                result = outer.results[0]
+        """).text
+        self.assertEqual(text.count("affine.for "), 2)
+        self.assertIn("ceildiv 4", text)
+
+    def test_if_regions_are_lazy_and_scope_safe(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(A: fr.global_mem((4, 8), fr.f32), cond: fr.i1):
+                value = fr.if_value(cond,
+                    fr.load(A, starts=(0, 0), shape=(4, 8)),
+                    fr.zeros((4, 8), fr.f32))
+                fr.store(A, value, starts=(0, 0))
+                scalar = fr.if_value(cond, 0, fr.constant(1.0, fr.f32))
+        """).text
+        self.assertLess(text.index("scf.if"), text.index("friskgraph.load"))
+        self.assertLess(text.index("friskgraph.load"), text.index("} else {"))
+        self.assertLess(text.index("} else {"), text.index("friskgraph.full"))
+        # f32 is inferred from the other arm; a Python 0 is not made an index.
+        self.assertIn("scf.yield", text)
+
+    def test_mask_uses_global_indices_and_scf_if(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index):
+                bias = fr.mask(starts=(8, 16), sizes=(4, 8), dtype=fr.f32,
+                    body=lambda qi, kj: fr.if_value(
+                        (qi < kj) | fr.uge(kj, N), float("-inf"), 0.0))
+        """).text
+        self.assertIn("arith.cmpi slt", text)
+        self.assertIn("arith.cmpi uge", text)
+        self.assertIn("friskgraph.mask_yield", text)
+
+    def test_explicit_shared_storage(self):
+        text = self.compile("""
+            @kernel_global()
+            def test():
+                b = fr.alloc_buffer(fr.shm[(4, 8), fr.f32], alignment=32)
+                x = fr.full((4, 8), 1.0, fr.f32)
+                fr.store(b, x, starts=(0, 0))
+                y = fr.load(b, starts=(0, 0), shape=(4, 8))
+        """).text
+        self.assertIn("alignment = 32 : i64", text)
+        self.assertIn("memref<4x8xf32, 3>", text)
+
+    def test_closure_and_compile_time_if(self):
+        path, ns = self.source("""
+            def factory():
+                M = 4
+                @kernel_global()
+                def test():
+                    if M == 4:
+                        x = fr.zeros((M, 8), fr.f32)
+                    else:
+                        unsupported_helper()
+                    y = fr.add(x, 1.0)
+                return test
+            test = factory()
+        """)
+        self.assertIn("tensor<4x8xf32>", fr.compile(ns["test"], verify=TOOL.is_file()).text)
+
+    def test_negative_frontend_cases(self):
+        cases = [
+            ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.zeros((3, 1), fr.f32))", "broadcast"),
+            ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.constant(1.0, fr.f16))", "element types"),
+            ("x: fr.tile[(4, 7), fr.f32] = fr.zeros((4, 8), fr.f32)", "annotation expects"),
+            ("x = fr.zeros((N, 8), fr.f32)", "positive static"),
+            ("x = fr.gemm(fr.zeros((4, 8), fr.f16), fr.zeros((7, 8), fr.f16), fr.zeros((4, 8), fr.f32))", "contracting"),
+            ("x = fr.gemm(fr.zeros((4, 8), fr.f16), fr.zeros((8, 8), fr.f16), fr.zeros((5, 8), fr.f32))", "accumulator"),
+            ("x = fr.gemm(fr.zeros((4, 8), fr.f32), fr.zeros((8, 8), fr.f32), fr.zeros((4, 8), fr.f16))", "accumulation"),
+            ("x = fr.online_softmax(fr.zeros((4, 8), fr.f32), fr.zeros((4, 2), fr.f32), fr.zeros((4, 1), fr.f32), fr.zeros((4, 8), fr.f32))", "sum/max"),
+            ("x = fr.cast(A, fr.f16)", "floating-point scalar or tile"),
+            ("x = fr.add(A, 1.0)", "buffer arithmetic"),
+            ("x = fr.load(A, starts=(0,), shape=(4, 8))", "one start"),
+            ("x = fr.load(A, starts=(0, 0), shape=(4, 8), other=0.0)", "unmasked load"),
+            ("m = fr.mem_mask(starts=(0, 0), limits=(N, 8), shape=(4, 8))\nx = fr.load(A, starts=(0, 0), shape=(4, 8), mask=m)", "requires other"),
+            ("m = fr.mem_mask(starts=(0, 0), limits=(N, 8), shape=(4, 7))\nx = fr.load(A, starts=(0, 0), shape=(4, 8), mask=m, other=0.0)", "mask shape"),
+            ("fr.store(A, fr.zeros((4, 8), fr.f16), starts=(0, 0))", "element types"),
+            ("x = fr.alloc_buffer(fr.shm[(4, 8), fr.f32], alignment=3)", "alignment"),
+            ("x = fr.alloc_buffer(fr.global_mem((4, 8), fr.f32))", "static identity-layout"),
+            ("x = fr.reduce(fr.zeros((4, 8), fr.f32), axis=2, kind='max')", "reduce requires"),
+            ("x = fr.cast(fr.zeros((4, 8), fr.f32), fr.shm[(4, 8), fr.f16])", "dtype, not a storage"),
+            ("x = fr.if_value(N, 1.0, 0.0)", "expected i1"),
+            ("x = fr.if_value(N > 0, fr.zeros((4, 8), fr.f32), fr.zeros((4, 7), fr.f32))", "expected tensor"),
+            ("x = fr.mask(starts=(0, 0), sizes=(4, 8), dtype=fr.f32, body=lambda i, j: fr.load(A, starts=(i,j), shape=(4,8)))", "memory-effect-free"),
+            ("x = fr.mask(starts=(0, 0), sizes=(4, 8), dtype=fr.f32, body=lambda i: 0.0)", "exactly two"),
+            ("if N > 0:\n    x = fr.zeros((4, 8), fr.f32)", "runtime 'if'"),
+            ("x = (N > 0) and (N < 8)", "runtime and/or"),
+            ("for i in range(3):\n    pass", "unsupported statement For"),
+            ("x = N / 2", "use //"),
+            ("x = fr.cdiv(N, 0)", "positive constant divisor"),
+            ("fr.yield_()", "only valid inside"),
+            ("return fr.zeros((4, 8), fr.f32)", "return without a value"),
+            ("x = fr.add(unknown_name, 1.0)", "unknown or out-of-scope"),
+            ("x = fr.zeros((4, 8), fr.f32, unexpected=True)", "unexpected keyword"),
+        ]
+        for body, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic, body=body):
+                source = ("@kernel_global()\ndef test(A: fr.global_mem((4, 8), fr.f32), N: fr.index):\n"
+                          + textwrap.indent(body, "    ") + "\n")
+                with self.assertRaisesRegex(fr.CompileError, diagnostic):
+                    fr.compile(self.kernel(source), verify=False)
+
+    def test_negative_loop_cases(self):
+        cases = [
+            ("with fr.affine_for(0, N * N) as loop:\n    pass", "not affine"),
+            ("with fr.affine_for(0, N, step=0) as loop:\n    pass", "positive i64"),
+            ("with fr.affine_for(0, N, iter_args=(init,)) as loop:\n    pass", "final fr.yield_"),
+            ("with fr.affine_for(0, N, iter_args=(init,)) as loop:\n    fr.yield_(fr.zeros((2, 4), fr.f32))", "yield count and types"),
+            ("with fr.affine_for(0, N) as loop:\n    x = loop.results", "available after"),
+            ("with fr.affine_for(0, N) as loop:\n    x = loop.iv\ny = x", "out-of-scope"),
+            ("with fr.affine_for(0, N) as loop:\n    pass\ny = loop.iv", "only inside"),
+            ("with fr.affine_for(0, N) as loop:\n    fr.yield_()\n    x = N + 1", "after region terminator"),
+        ]
+        for body, diagnostic in cases:
+            with self.subTest(body=body):
+                source = ("@kernel_global()\ndef test(N: fr.index):\n"
+                          "    init = fr.zeros((2, 3), fr.f32)\n"
+                          + textwrap.indent(body, "    ") + "\n")
+                with self.assertRaisesRegex(fr.CompileError, diagnostic):
+                    fr.compile(self.kernel(source), verify=False)
+
+    def test_shape_binding_errors_and_type_constructors(self):
+        kernel = self.kernel("""
+            N = fr.dim("N")
+            @kernel_global(grid=(fr.cdiv(N, 4), 1, 1))
+            def test(A: fr.global_mem((N, 8), fr.f32)):
+                pass
+        """)
+        with self.assertRaisesRegex(fr.CompileError, "same-named fr.index"):
+            fr.compile(kernel, verify=False)
+        for shape in ((0, 8), (fr.dim("N"), 8), (8,), (4, 8, 16)):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                fr.tile[shape, fr.f32]
+        with self.assertRaises(ValueError):
+            fr.global_mem((4, 8), fr.f32, strides=(1,))
+        with self.assertRaises(ValueError):
+            fr.dim("invalid name")
+        with self.assertRaises(TypeError):
+            bool(fr.dim("N"))
+        with self.assertRaises(ValueError):
+            fr.cdiv(fr.dim("N"), 0)
+
+    def test_unsupported_stage_and_missing_verifier(self):
+        kernel = self.kernel("@kernel_global()\ndef test():\n    pass\n")
+        with self.assertRaisesRegex(ValueError, "only stage='graph_ir'"):
+            fr.compile(kernel, stage="block_ir")
+        with self.assertRaisesRegex(fr.GraphVerificationError, "cannot run"):
+            fr.compile(kernel, tool="/nonexistent/frisk-graph-opt")
+        with self.assertRaisesRegex(RuntimeError, "only valid inside"):
+            fr.zeros((4, 8), fr.f32)
+
+    @unittest.skipUnless(TOOL.is_file(), "build FriskGraphOpt for CLI integration")
+    def test_cli_outputs(self):
+        source, _ = self.source("""
+            N = fr.dim("N")
+            @kernel_global(grid=(fr.cdiv(N, 4), 1, 1), block=(32, 1, 1))
+            def test(N: fr.index):
+                pass
+        """)
+        output = Path(self.directory.name) / "output.mlir"
+        ast_path = Path(self.directory.name) / "output.ast.txt"
+        launch = Path(self.directory.name) / "launch.json"
+        result = subprocess.run(
+            [sys.executable, "-m", "frisk.language", str(source), "--kernel", "test",
+             "-o", str(output), "--dump-ast", str(ast_path),
+             "--dim", "N=9", "--launch-config", str(launch)],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("func.func @test", output.read_text())
+        self.assertIn("FunctionDef(", ast_path.read_text())
+        self.assertIn('"gridDims"', launch.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -43,6 +43,33 @@ def dynamic_loop_fixture(end='(s0 * 8 + 8)', lower='0', **kwargs):
     return source
 
 
+def runtime_loop_fixture():
+    return '''module {
+      func.func @copy(%q: memref<1x1x?x8xf16, 1>,
+          %k: memref<1x1x8x?xf16, 1>, %v: memref<1x1x?x8xf16, 1>,
+          %o: memref<1x1x?x8xf16, 1>, %qLen: index, %kvLen: index)
+          attributes {thread_num = 64 : i32,
+                      frisk.seq_len_args = array<i64: 4, 5, 5, 4>} {
+        %zero = arith.constant 0 : index
+        %eight = arith.constant 8 : index
+        %other = arith.constant -7.0 : f16
+        %end = affine.min affine_map<()[s0, s1] -> (s0, s1)>()[%qLen, %kvLen]
+        %positive = arith.maxsi %end, %zero : index
+        %full = affine.apply affine_map<()[s0] -> ((s0 floordiv 8) * 8)>()[%positive]
+        affine.for %iv = 0 to %full step 8 {
+          %mask = frisk.mem_mask(%iv, %zero, %kvLen, %eight) : tensor<8x8xi1>
+          %tile = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<8x8xf16, 3>
+          %view = frisk.buffer_view %v[0, 0, %iv, 0], ranges = [8, 8]
+            : memref<1x1x?x8xf16, 1> -> memref<8x8xf16, 1>
+          frisk.copy %view to %tile [affine_map<() -> (2)>]
+            mask %mask : tensor<8x8xi1> other %other
+            : memref<8x8xf16, 1>, memref<8x8xf16, 3>
+        }
+        return
+      }
+    }'''
+
+
 def main():
     # The nonzero fallback is irrelevant only if every lane is proven valid.
     full = fixture(limit=8).replace('memref<1x5xf16, 1>', 'memref<1x8xf16, 1>')
@@ -52,7 +79,9 @@ def main():
     check(full.replace('constant 8 : index', 'constant 7 : index'), 0)
     check(full.replace('constant 0 : index\n        %base_limit',
                        'constant -1 : index\n        %base_limit'), 0)
-    check(full.replace('range = 2 : index', ''), 0)  # Unknown dynamic limit.
+    # Hardware block IDs are nonnegative u32 even without a static grid range:
+    # limit = 8 + block_id still covers this fixed, physically bounded tile.
+    check(full.replace('range = 2 : index', ''), 1)
     check(loop_fixture(), 1)
     check(loop_fixture(end=31), 1)  # Last IV is 24, not 30.
     check(loop_fixture(end=33, limit=33, capacity=33), 0)
@@ -77,6 +106,17 @@ def main():
     # whose eight-element tile crosses 32. Do not round as if every IV starts at 0.
     check(dynamic_loop_fixture(end='(32)', lower='%block'), 0)
     check(dynamic_loop_fixture(lower='affine_map<()[s0] -> (-s0)>()[%block]'), 0)
+    # Runtime lengths require a relational proof; no fixed sequence length or
+    # marker is enough to remove a mask. Negative cases protect head bounds.
+    runtime = runtime_loop_fixture()
+    check(runtime, 1)
+    check(runtime.replace('%iv = 0 to', '%iv = 1 to'), 0)
+    check(runtime.replace('%iv = 0 to %full', '%iv = 0 to %end'), 0)
+    check(runtime.replace('step 8', 'step 7'), 0)
+    check(runtime.replace('%v[0, 0, %iv, 0]', '%v[0, 0, %iv + 1, 0]'), 0)
+    check(runtime.replace('-> (s0, s1)>', '-> (s0)>'), 0)
+    check(runtime.replace('4, 5, 5, 4', '4, 5, 4, 4'), 0)
+    check(runtime.replace(',\n                      frisk.seq_len_args = array<i64: 4, 5, 5, 4>', ''), 0)
     specialized_loop = run(dynamic_loop, '--frisk-specialize-block-io')
     assert ' mask %' not in specialized_loop and 'frisk.full_tile_io' not in specialized_loop
     # Large expression arithmetic must not wrap into a bogus proof.

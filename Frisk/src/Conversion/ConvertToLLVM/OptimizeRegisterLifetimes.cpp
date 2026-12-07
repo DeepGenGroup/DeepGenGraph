@@ -62,6 +62,41 @@ bool isThreadID(llvm::Value *value) {
   }
 }
 
+// Dynamic full/tail diamonds can each materialize the same hardware ID.
+// Their join then hides thread-only address arithmetic behind a PHI. A kernel's
+// required launch dimensions prove a single entry read and its full-axis range
+// valid on every path. Do not hoist a branch-local range assumption.
+unsigned canonicalizeThreadIDs(llvm::Function &function) {
+  if (function.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL) return 0;
+  auto *dimensions = function.getMetadata("reqd_work_group_size");
+  if (!dimensions || dimensions->getNumOperands() != 3) return 0;
+  unsigned changed = 0;
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    auto *constant = llvm::mdconst::dyn_extract<llvm::ConstantInt>(dimensions->getOperand(axis));
+    if (!constant || constant->isZero() || constant->getValue().ugt(1024)) continue;
+    auto intrinsic = axis == 0 ? llvm::Intrinsic::amdgcn_workitem_id_x
+                   : axis == 1 ? llvm::Intrinsic::amdgcn_workitem_id_y
+                               : llvm::Intrinsic::amdgcn_workitem_id_z;
+    llvm::SmallVector<llvm::IntrinsicInst *> ids;
+    for (auto &inst : llvm::instructions(function))
+      if (auto *call = llvm::dyn_cast<llvm::IntrinsicInst>(&inst);
+          call && call->getIntrinsicID() == intrinsic && !call->getNumOperandBundles())
+        ids.push_back(call);
+    if (ids.size() < 2) continue;
+    llvm::IRBuilder<> builder(&*function.getEntryBlock().getFirstInsertionPt());
+    auto *id = builder.CreateCall(ids.front()->getCalledFunction(), {}, "thread.id");
+    id->setMetadata(llvm::LLVMContext::MD_range,
+        llvm::MDBuilder(function.getContext()).createRange(
+            llvm::APInt(32, 0), llvm::APInt(32, constant->getZExtValue())));
+    for (auto *old : ids) {
+      old->replaceAllUsesWith(id);
+      old->eraseFromParent();
+      ++changed;
+    }
+  }
+  return changed;
+}
+
 // Integer/pointer expressions only. Loads, PHIs, calls, divisions and shifts
 // retain their existing control dependencies: divisions/shifts are cloned only
 // where the original already dominated the memory operation, never speculated.
@@ -760,6 +795,14 @@ void optimizeRegisterLifetimes(llvm::Module &module, bool preserveSchedule) {
         function.hasFnAttribute(llvm::Attribute::OptimizeNone) || !isAMDGPU(function)) continue;
     if (preserveSchedule && function.hasFnAttribute(marker)) continue;
     if (!function.hasFnAttribute(marker)) {
+      if (!preserveSchedule) {
+        unsigned ids = canonicalizeThreadIDs(function);
+        if (ids) {
+          analyses.invalidate(function, llvm::PreservedAnalyses::none());
+          llvm::InstCombinePass().run(function, analyses);
+          llvm::errs() << "Canonical thread IDs: " << ids << " branch-local reads merged\n";
+        }
+      }
       unsigned simplified = simplifyThreadExpressions(function);
       llvm::errs() << "Compact thread indices: " << simplified << " proven replacements\n";
       if (preserveSchedule) {

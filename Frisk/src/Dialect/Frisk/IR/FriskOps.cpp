@@ -2338,8 +2338,8 @@ LogicalResult CopyOp::verify() {
     Value root = read ? getSrc() : getDst();
     while (auto view = root.getDefiningOp<BufferViewOp>()) root = view.getSource();
     auto rootType = cast<MemRefType>(root.getType());
-    if (!isa<BlockArgument>(root) || !rootType.hasStaticShape() || rootType.getRank() < 2)
-      return emitOpError("masked copy requires a static global argument or buffer_view chain");
+    if (!isa<BlockArgument>(root) || rootType.getRank() < 2)
+      return emitOpError("masked copy requires a global argument or buffer_view chain");
     auto tile = read ? dst : src;
     auto maskType = cast<RankedTensorType>(getMask().getType());
     if (!tile.hasStaticShape() || tile.getRank() != 2 || tile.getShape() != maskType.getShape())
@@ -2457,37 +2457,21 @@ LogicalResult ReduceOp::verify() {
   if (kind != "add" && kind != "mul" && kind != "min" && kind != "max") {  // 检查 reduce 类型有效性
     return emitOpError("unsupported reduce kind: ") << kind << ". Supported: add, mul, min, max";
   }
-  // 检查源和目标形状兼容性
-  auto srcShape = srcType.getShape();
-  auto dstShape = dstType.getShape();
-  if (srcType.getRank() != dstType.getRank() + 1) {  // 目标 rank 应该比源 rank 少 1
-    if(srcType.getRank() == dstType.getRank()){
-      auto srcShape = srcType.getShape();
-      auto dstShape = dstType.getShape();
-      bool hasOne = false;
-      for(int i=0;i<dstShape.size();++i){
-        if(dstShape[i] == 1){
-          hasOne = true; break;
-        }
-      }
-      if(!hasOne){
-        return emitOpError("src dst rank same, dst shape must contains 1. Got: ")
-               << srcShape << " vs " << dstShape;
-      }
+  bool keepDim = srcType.getRank() == dstType.getRank();
+  if (!keepDim && srcType.getRank() != dstType.getRank() + 1)
+    return emitOpError("destination must retain or remove the reduced dimension");
+  if (keepDim && dstType.getDimSize(dim) != 1)
+    return emitOpError("retained reduction dimension must have extent one");
+  for (int64_t i = 0, j = 0; i < srcType.getRank(); ++i) {
+    if (i == dim) {
+      if (keepDim) ++j;
+      continue;
     }
-    else{
-      return emitOpError("destination rank must be one less than source rank. Got: ")
-             << dstType.getRank() << " vs " << srcType.getRank();
-    }
-  }
-  for (int64_t i = 0, j = 0; i < srcType.getRank(); ++i) {  // 检查非归约维度是否匹配
-    if (i == dim) continue; // 跳过归约维度
-    if (srcShape[i] != dstShape[j]) {
+    if (srcType.getDimSize(i) != dstType.getDimSize(j))
       return emitOpError("non-reduced dimension mismatch: source[")
-             << i << "] = " << srcShape[i] << " vs destination["
-             << j << "] = " << dstShape[j];
-    }
-    j++;
+             << i << "] = " << srcType.getDimSize(i) << " vs destination["
+             << j << "] = " << dstType.getDimSize(j);
+    ++j;
   }
   if (srcType.getElementType() != dstType.getElementType()) {  // 检查元素类型兼容性
     return emitOpError("source and destination must have the same element type");

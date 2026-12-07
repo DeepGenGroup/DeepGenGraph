@@ -107,7 +107,7 @@ LogicalResult ElementwiseFragOp::verify() {
   StringRef kind = getKind();
   unsigned count = (kind == "exp2" || kind == "cast") ? 1 : 2;
   if (kind != "add" && kind != "sub" && kind != "mul" && kind != "div" &&
-      kind != "max" && kind != "exp2" && kind != "cast")
+      kind != "max" && kind != "maximum" && kind != "exp2" && kind != "cast")
     return emitOpError("unsupported elementwise fragment operation");
   if (getInputs().size() != count) return emitOpError("wrong operand count");
   auto result = cast<FragmentType>(getResult().getType());
@@ -151,7 +151,7 @@ LogicalResult ReduceFragOp::verify() {
   if (!isa<FloatType>(src.getElementType()) || src.getElementType() != dst.getElementType() ||
       getDim() < 0 || getDim() >= src.getRank())
     return emitOpError("invalid reduction axis or floating-point element type");
-  if (getKind() != "add" && getKind() != "mul" && getKind() != "min" && getKind() != "max")
+  if (getKind() != "add" && getKind() != "mul" && getKind() != "min" && getKind() != "max" && getKind() != "maximum")
     return emitOpError("unsupported reduction kind");
   SmallVector<int64_t> shape(src.getShape());
   if (dst.getRank() == src.getRank()) shape[getDim()] = 1;

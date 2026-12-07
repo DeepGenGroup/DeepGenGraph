@@ -164,8 +164,9 @@ int main(int argc, char **argv) {
   bool guardDMA = argc == 3 && llvm::StringRef(argv[1]) == "--guard-dma-addresses";
   bool hcuDMA = argc == 3 && llvm::StringRef(argv[1]) == "--hcu-wide-dma";
   bool splitDMA = argc == 3 && llvm::StringRef(argv[1]) == "--split-full-wave-dma";
+  bool dynamicDMA = argc == 3 && llvm::StringRef(argv[1]) == "--dynamic-buffer-asm-dma";
   bool asmDMA = argc == 3 && llvm::StringRef(argv[1]) == "--buffer-asm-dma";
-  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA) {
+  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA && !dynamicDMA) {
     llvm::errs() << "usage: LegacyLLVMExportTest [--export-contracts-only|--cleanup-llvm-only|--canonicalize-lds-geps|--canonicalize-lds-geps-only|--legalize-text|--approx-register-math|--cleanup-register-mma|--optimize-register-lifetimes|--native-exp2|--reciprocal|--prefetch-global-packets|--reuse-lds-fragments|--guard-dma-addresses|--hcu-wide-dma] [--cross-bn-k0=0|1] <input.ll or ->\n";
     return 1;
   }
@@ -212,6 +213,8 @@ int main(int argc, char **argv) {
     mlir::frisk::protectAsyncDMASourceAddresses(*module);
   else if (splitDMA)
     mlir::frisk::splitFullWaveAsyncDMAToDwords(*module);
+  else if (dynamicDMA)
+    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, 0, false, {8192, 8192, 8192});
   else if (asmDMA)
     mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, 33554432);
   else if (hcuDMA) {

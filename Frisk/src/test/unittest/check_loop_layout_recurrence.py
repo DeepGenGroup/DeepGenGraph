@@ -92,6 +92,25 @@ def main():
         fallback = run(tiling, recurrence_fixture(**options))
         assert 'gpu.shuffle' in reduction_body(fallback), str(options) + fallback
     print('PASS loop-result layout conversion and nonuniform/multi-use fallbacks')
+    # A second dynamic loop starts from the first loop's nonconstant result.
+    # Keep both loops native; the public boundary belongs after the last loop.
+    chained = recurrence_fixture().replace('%out: memref<64x64xf32, 1>)',
+        '%out: memref<64x64xf32, 1>, %end: index)')
+    first = chained[chained.index('      %r = affine.for'):chained.index('      frisk.copy %r to %out')]
+    second = first.replace('%r = affine.for', '%tail = affine.for').replace(
+        '0 to 5 iter_args(%acc = %z)', '0 to %end iter_args(%acc = %r)')
+    chained = chained.replace('      frisk.copy %r to %out', second + '      frisk.copy %tail to %out')
+    native = run(tiling, chained)
+    start = re.search(r'affine.for [^\n]* to %[^\n]*\{', native).end()
+    depth = 1
+    for final_loop_yield in range(start, len(native)):
+        depth += (native[final_loop_yield] == '{') - (native[final_loop_yield] == '}')
+        if depth == 0:
+            break
+    assert 'gpu.shuffle' not in native[:final_loop_yield]
+    assert 'gpu.shuffle' in native[final_loop_yield:]
+    print('PASS dynamic loop-to-loop native accumulator handoff')
+
     tail = run(tiling, rebased_tail())
     assert 'gpu.shuffle' not in reduction_body(tail)
     # Only the final output boundary remains; no exchange before tail PV.

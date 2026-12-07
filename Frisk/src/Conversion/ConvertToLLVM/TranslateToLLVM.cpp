@@ -6,8 +6,15 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/ConstantRange.h"
+#include "llvm/ADT/MapVector.h"
 #undef TID
 #include <cassert>
+#include <functional>
 #include <cctype>
 #include <dlfcn.h>
 #include <filesystem>
@@ -15,6 +22,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include <optional>
 #include <regex>
 #include <string>
@@ -274,17 +282,215 @@ void lowerWideAsyncDMAToHCU(llvm::Module &module) {
   if (generic->use_empty()) generic->eraseFromParent();
 }
 
-void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes, bool reuseLeaderRead) {
+namespace {
+// Full-tile legality has already been proved before DMA lowering. The buffer
+// descriptor need only cover this packet window, not the entire allocation.
+// Keep the allocation/loop offset in a uniform 64-bit base and prove the
+// remaining per-thread GEP suffix fits in 32 bits. Unknown cases retain the
+// original capacity guard and synchronous fallback.
+bool uniformDMAValue(llvm::Value *value, llvm::LoopInfo &loops,
+                     llvm::SmallPtrSetImpl<llvm::Value *> &seen) {
+  if (llvm::isa<llvm::Constant, llvm::Argument>(value)) return true;
+  if (!seen.insert(value).second) return true;
+  auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+  if (!inst) return false;
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+    auto *loop = loops.getLoopFor(phi->getParent());
+    if (!loop || loop->getHeader() != phi->getParent() ||
+        phi->getNumIncomingValues() != 2) return false;
+    unsigned back = loop->contains(phi->getIncomingBlock(0)) ? 0 : 1;
+    if (!loop->contains(phi->getIncomingBlock(back)) ||
+        loop->contains(phi->getIncomingBlock(1 - back))) return false;
+    auto *next = llvm::dyn_cast<llvm::BinaryOperator>(phi->getIncomingValue(back));
+    // Only a constant-step induction, not a data-dependent reduction/merge.
+    if (!next || next->getOpcode() != llvm::Instruction::Add ||
+        next->getOperand(0) != phi ||
+        !llvm::isa<llvm::ConstantInt>(next->getOperand(1))) return false;
+    return uniformDMAValue(phi->getIncomingValue(1 - back), loops, seen);
+  }
+  if (auto *call = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+    switch (call->getIntrinsicID()) {
+    case llvm::Intrinsic::amdgcn_workgroup_id_x:
+    case llvm::Intrinsic::amdgcn_workgroup_id_y:
+    case llvm::Intrinsic::amdgcn_workgroup_id_z: return true;
+    case llvm::Intrinsic::smin: case llvm::Intrinsic::smax:
+    case llvm::Intrinsic::umin: case llvm::Intrinsic::umax: break;
+    default: return false;
+    }
+  } else if (!llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::ICmpInst,
+                        llvm::SelectInst, llvm::GetElementPtrInst, llvm::FreezeInst>(inst))
+    return false;
+  return llvm::all_of(inst->operand_values(), [&](llvm::Value *operand) {
+    return uniformDMAValue(operand, loops, seen);
+  });
+}
+
+// Correlated swizzles (x - (x & mask), signed floor-divide expansions)
+// defeat interval bounds even after thread-index simplification. Evaluate the
+// COMPLETE required 1D workgroup domain, never sample runtime shape values.
+std::optional<std::pair<llvm::APInt, llvm::APInt>>
+threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
+  auto *instruction = llvm::dyn_cast<llvm::Instruction>(index);
+  if (!instruction || !index->getType()->isIntegerTy()) return {};
+  auto *dimensions = instruction->getFunction()->getMetadata("reqd_work_group_size");
+  if (!dimensions || dimensions->getNumOperands() != 3) return {};
+  unsigned threads = 0;
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    auto *n = llvm::mdconst::dyn_extract<llvm::ConstantInt>(dimensions->getOperand(axis));
+    if (!n || n->isZero() || n->getValue().ugt(1024) || (axis && !n->isOne())) return {};
+    if (!axis) threads = n->getZExtValue();
+  }
+  std::optional<std::pair<llvm::APInt, llvm::APInt>> bounds;
+  for (unsigned thread = 0; thread < threads; ++thread) {
+    llvm::DenseMap<llvm::Value *, llvm::ConstantInt *> cache;
+    std::function<llvm::ConstantInt *(llvm::Value *)> evaluate = [&](llvm::Value *v) -> llvm::ConstantInt * {
+      if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v)) return constant;
+      if (auto it = cache.find(v); it != cache.end()) return it->second;
+      if (cache.size() >= 256) return nullptr;
+      cache[v] = nullptr; // Cyclic PHIs and unknown inputs are not a proof.
+      auto *op = llvm::dyn_cast<llvm::Instruction>(v);
+      if (!op || !op->getType()->isIntegerTy()) return nullptr;
+      if (auto *call = llvm::dyn_cast<llvm::IntrinsicInst>(op)) {
+        auto id = call->getIntrinsicID();
+        if (id == llvm::Intrinsic::amdgcn_workitem_id_x ||
+            id == llvm::Intrinsic::amdgcn_workitem_id_y || id == llvm::Intrinsic::amdgcn_workitem_id_z)
+          return cache[v] = llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(op->getType()),
+              id == llvm::Intrinsic::amdgcn_workitem_id_x ? thread : 0);
+        return nullptr;
+      }
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(op)) {
+        auto *assembly = llvm::dyn_cast<llvm::InlineAsm>(call->getCalledOperand());
+        if (assembly && assembly->getAsmString().empty() && call->arg_size() == 1 &&
+            assembly->getConstraintString() == "=v,0")
+          return cache[v] = evaluate(call->getArgOperand(0));
+        return nullptr;
+      }
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(op)) {
+        llvm::ConstantInt *common = nullptr;
+        for (auto &incoming : phi->incoming_values()) {
+          auto *value = evaluate(incoming);
+          if (!value || (common && common->getValue() != value->getValue())) return nullptr;
+          common = value;
+        }
+        return cache[v] = common;
+      }
+      if (!llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::ICmpInst, llvm::SelectInst>(op))
+        return nullptr;
+      llvm::SmallVector<llvm::Constant *> operands;
+      for (auto *operand : op->operand_values()) {
+        auto *value = evaluate(operand);
+        if (!value) return nullptr;
+        operands.push_back(value);
+      }
+      return cache[v] = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+          llvm::ConstantFoldInstOperands(op, operands, layout));
+    };
+    auto *value = evaluate(index);
+    if (!value) return {};
+    const auto &point = value->getValue();
+    if (!bounds) bounds = std::make_pair(point, point);
+    else {
+      if (point.slt(bounds->first)) bounds->first = point;
+      if (point.sgt(bounds->second)) bounds->second = point;
+    }
+  }
+  return bounds;
+}
+
+std::optional<std::pair<llvm::Value *, uint32_t>>
+boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
+                 const llvm::DataLayout &layout, llvm::IRBuilder<> &builder) {
+  llvm::Value *base = source;
+  uint64_t maximum = 0;
+  llvm::SmallVector<std::pair<llvm::Value *, llvm::APInt>> uniformTerms;
+  auto uniform = [&](llvm::Value *v) {
+    llvm::SmallPtrSet<llvm::Value *, 32> seen;
+    return uniformDMAValue(v, loops, seen);
+  };
+  std::function<bool(llvm::Value *, llvm::APInt, unsigned)> collect =
+      [&](llvm::Value *index, llvm::APInt scale, unsigned depth) {
+    if (depth > 32) return false;
+    if (uniform(index)) {
+      uniformTerms.emplace_back(index, scale);
+      return true;
+    }
+    // Only split 64-bit additions: distributing through a narrow index's
+    // sign extension would change wrapping/sign semantics. All arithmetic
+    // here is modulo the pointer index width, just like the original GEP.
+    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(index);
+        add && add->getOpcode() == llvm::Instruction::Add &&
+        add->getType()->isIntegerTy(64))
+      return collect(add->getOperand(0), scale, depth + 1) &&
+             collect(add->getOperand(1), scale, depth + 1);
+    // Element-size scaling may wrap an already merged uniform/lane sum.
+    if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(index);
+        binary && binary->getType()->isIntegerTy(64)) {
+      auto *factor = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+      if (factor && binary->getOpcode() == llvm::Instruction::Mul)
+        return collect(binary->getOperand(0), scale * factor->getValue(), depth + 1);
+      if (factor && binary->getOpcode() == llvm::Instruction::Shl &&
+          factor->getValue().ult(64))
+        return collect(binary->getOperand(0), scale.shl(factor->getZExtValue()), depth + 1);
+    }
+    auto range = llvm::computeConstantRangeIncludingKnownBits(
+        index, true, llvm::SimplifyQuery(layout));
+    llvm::APInt low = range.getSignedMin(), high = range.getSignedMax();
+    if (range.isFullSet() || low.isNegative()) {
+      auto exact = threadOffsetBounds(index, layout);
+      if (!exact) return false;
+      low = exact->first; high = exact->second;
+    }
+    if (low.isNegative() || scale.isNegative()) return false;
+    llvm::APInt product = high.zextOrTrunc(128) * scale.zext(128);
+    if (product.ugt(UINT32_MAX - maximum - width)) return false;
+    maximum += product.getZExtValue();
+    return true;
+  };
+  for (unsigned depth = 0; depth < 32; ++depth) {
+    if (uniform(base)) {
+      llvm::Value *offset = builder.getInt64(0);
+      for (auto &[index, scale] : uniformTerms) {
+        auto *term = builder.CreateSExtOrTrunc(index, builder.getInt64Ty());
+        offset = builder.CreateAdd(offset, builder.CreateMul(term,
+            llvm::ConstantInt::get(builder.getContext(), scale)));
+      }
+      base = builder.CreateGEP(builder.getInt8Ty(), base, offset, "dma.window.base");
+      // A common power-of-two capacity lets packets in the same logical tile
+      // share a descriptor. Only actual requested packets need be in bounds.
+      uint64_t capacity = llvm::PowerOf2Ceil(maximum + width);
+      return std::pair<llvm::Value *, uint32_t>{base,
+          uint32_t(std::min<uint64_t>(capacity, UINT32_MAX))};
+    }
+    auto *gep = llvm::dyn_cast<llvm::GEPOperator>(base);
+    if (!gep || layout.getIndexTypeSizeInBits(gep->getType()) != 64) return {};
+    llvm::SmallMapVector<llvm::Value *, llvm::APInt, 4> variables;
+    llvm::APInt constant(64, 0);
+    if (!gep->collectOffset(layout, 64, variables, constant) || constant.isNegative()) return {};
+    uint64_t next = constant.getZExtValue();
+    if (next > UINT32_MAX - maximum - width) return {};
+    maximum += next;
+    for (auto &[index, scale] : variables)
+      if (!collect(index, scale, 0)) return {};
+    base = gep->getPointerOperand();
+  }
+  return {};
+}
+} // namespace
+
+void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
+    bool reuseLeaderRead, llvm::ArrayRef<uint64_t> dynamicBytesPerSeq) {
   auto *generic = module.getFunction("llvm.amdgcn.global.load.async.lds");
   auto *planned = module.getFunction(PlannedAsyncDMA);
   if (!generic && !planned) return;
-  if (!sourceBytes) llvm::report_fatal_error("buffer DMA requires a nonzero tensor byte range");
+  if (!sourceBytes && dynamicBytesPerSeq.size() != 3)
+    llvm::report_fatal_error("buffer DMA requires static bounds or dynamic Q/K/V byte factors");
   SmallVector<llvm::CallInst *> copies;
   for (auto *function : {generic, planned}) {
     if (!function) continue;
     for (llvm::User *user : function->users())
       if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) copies.push_back(call);
   }
+  unsigned rebased = 0, guarded = 0;
   SmallVector<llvm::Function *> functions;
   for (auto *call : copies) {
     auto *width = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
@@ -307,13 +513,32 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes, bo
     b.SetCurrentDebugLocation(call->getDebugLoc());
     auto *i32 = b.getInt32Ty();
     auto *v4i32 = llvm::FixedVectorType::get(i32, 4);
-    auto *baseBits = b.CreatePtrToInt(base, b.getInt64Ty());
+    std::optional<std::pair<llvm::Value *, uint32_t>> window;
+    if (!dynamicBytesPerSeq.empty()) {
+      llvm::DominatorTree dominators(*call->getFunction());
+      llvm::LoopInfo loops(dominators);
+      window = boundedDMAWindow(source, width->getZExtValue(), loops, module.getDataLayout(), b);
+      window ? ++rebased : ++guarded;
+    }
+    auto *baseBits = b.CreatePtrToInt(window ? window->first : base, b.getInt64Ty());
     auto *srcBits = b.CreatePtrToInt(source, b.getInt64Ty());
     auto *byteOffset = b.CreateTrunc(b.CreateSub(srcBits, baseBits), i32, "dma.buffer.offset");
     llvm::Value *rsrc = llvm::PoisonValue::get(v4i32);
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(baseBits, i32), uint64_t(0));
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(b.CreateLShr(baseBits, 32), i32), 1);
-    rsrc = b.CreateInsertElement(rsrc, b.getInt32(sourceBytes), 2);
+    llvm::Value *byteRange = b.getInt32(window ? window->second : sourceBytes);
+    if (!window && !dynamicBytesPerSeq.empty()) {
+      auto *function = call->getFunction();
+      unsigned arg = base->getArgNo();
+      if (arg >= 3 || function->arg_size() != 6 ||
+          !function->getArg(4)->getType()->isIntegerTy(64) ||
+          !function->getArg(5)->getType()->isIntegerTy(64))
+        llvm::report_fatal_error("dynamic buffer DMA requires the Q/K/V/O,qLen,kvLen ABI");
+      auto *bytes = b.CreateMul(function->getArg(arg == 0 ? 4 : 5),
+                                b.getInt64(dynamicBytesPerSeq[arg]));
+      byteRange = b.CreateTrunc(bytes, i32, "dma.buffer.bytes");
+    }
+    rsrc = b.CreateInsertElement(rsrc, byteRange, 2);
     // CK's gfx9 raw byte-addressed buffer descriptor: stride=0, no swizzle.
     rsrc = b.CreateInsertElement(rsrc, b.getInt32(0x00020000), 3, "dma.buffer.rsrc");
     auto *readFirst = llvm::Intrinsic::getOrInsertDeclaration(&module,
@@ -328,6 +553,29 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes, bo
     }
     if (!lds)
       lds = b.CreateCall(readFirst, {b.CreatePtrToInt(call->getArgOperand(1), i32)}, "dma.buffer.lds");
+    if (!window && !dynamicBytesPerSeq.empty()) {
+      unsigned arg = base->getArgNo();
+      auto *fits = b.CreateICmpULE(call->getFunction()->getArg(arg == 0 ? 4 : 5),
+          b.getInt64(UINT32_MAX / dynamicBytesPerSeq[arg]), "dma.buffer.fits");
+      llvm::Instruction *yes, *no;
+      llvm::SplitBlockAndInsertIfThenElse(fits, call, &yes, &no);
+      // Capacity is an export detail, independent of the logical full-tile
+      // proof. Keep it out of BlockIR so K/V scheduling sees unconditional
+      // full copies. Huge allocations use full-width synchronous loads with
+      // the original 64-bit pointer, followed by the same publication wait.
+      llvm::IRBuilder<> fallback(no);
+      auto *lo = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::amdgcn_mbcnt_lo);
+      auto *hi = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::amdgcn_mbcnt_hi);
+      auto *lane = fallback.CreateCall(hi, {fallback.getInt32(-1),
+          fallback.CreateCall(lo, {fallback.getInt32(-1), fallback.getInt32(0)})});
+      unsigned bytes = width->getZExtValue();
+      auto *packetType = llvm::FixedVectorType::get(fallback.getHalfTy(), bytes / 2);
+      auto *packet = fallback.CreateAlignedLoad(packetType, source, llvm::Align(bytes));
+      auto *address = fallback.CreateAdd(lds, fallback.CreateMul(lane, fallback.getInt32(bytes)));
+      auto *destination = fallback.CreateIntToPtr(address, call->getArgOperand(1)->getType());
+      fallback.CreateAlignedStore(packet, destination, llvm::Align(bytes));
+      b.SetInsertPoint(yes);
+    }
     // M0 is an explicit output (its post-asm value is the LDS base), not an
     // opaque reserved-register clobber. The unused result still describes the
     // register definition to codegen and avoids the reserved clobber warning.
@@ -340,6 +588,8 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes, bo
     issue->setDoesNotThrow();
     call->eraseFromParent();
   }
+  if (!dynamicBytesPerSeq.empty())
+    llvm::errs() << "Dynamic DMA windows: rebased=" << rebased << ", capacity-guarded=" << guarded << "\n";
   // Inline asm is opaque to asyncmark bookkeeping. This path only accepts
   // drain-all waits, and emits an explicit hardware wait before publication.
   for (auto *function : functions) {

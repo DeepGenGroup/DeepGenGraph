@@ -56,7 +56,7 @@ public:
         Operation *producer = score.getDefiningOp();
         if (!producer || !producer->hasTrait<ComputedTile>()) continue;
       }
-      auto triangle = causal_mask::match(&mask.getRegion().front());
+      auto triangle = causal_mask::match(&mask.getRegion().front(), /*allowPadding=*/true);
       if (!triangle) continue;
       auto constant = triangle->clear.getDefiningOp<arith::ConstantOp>();
       auto clear = constant ? dyn_cast<FloatAttr>(constant.getValue()) : FloatAttr{};
@@ -64,11 +64,20 @@ public:
       if (!llvm::all_of(mask.getStarts(), [](Value v) {
             return getControlUniformity(v) == ControlUniformity::Workgroup;
           })) continue;
+      if (triangle->keyLimit &&
+          getControlUniformity(triangle->keyLimit) != ControlUniformity::Workgroup) continue;
       OpBuilder b(mask);
       auto loc = mask.getLoc();
       Value complete = causal_mask::buildClearTileCondition(
           b, loc, tile, mask.getStarts(), triangle->diagonal);
       if (!complete) continue;
+      if (triangle->keyLimit) {
+        Value last = b.create<arith::AddIOp>(loc, mask.getStarts()[1],
+            b.create<arith::ConstantIndexOp>(loc, tile.getDimSize(1) - 1));
+        Value validKeys = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                               last, triangle->keyLimit);
+        complete = b.create<arith::AndIOp>(loc, complete, validKeys);
+      }
       auto branch = b.create<scf::IfOp>(loc, TypeRange{result}, complete, true);
       branch->setAttr("frisk.block_tile_if", b.getUnitAttr());
       branch->setAttr("frisk.uniform_mask", b.getUnitAttr());

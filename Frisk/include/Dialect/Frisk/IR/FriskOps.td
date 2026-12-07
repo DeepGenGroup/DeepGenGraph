@@ -829,6 +829,8 @@ class Frisk_UnaryArithmeticOp<string mnemonic, list<Trait> traits = []> :
 def Frisk_AddOp : Frisk_ArithmeticOp<"add", [Commutative]>; // 加法支持交换律 Trait
 def Frisk_SubOp : Frisk_ArithmeticOp<"sub">;
 // Floating-point maxNum, also used to combine reduce(max) with its init.
+// The unit attribute frisk.nan_propagate selects arith.maximumf instead,
+// preserving the IEEE NaN/signed-zero contract of FriskGraph.
 def Frisk_MaxOp : Frisk_ArithmeticOp<"max", [Commutative]>;
 def Frisk_MulOp : Frisk_ArithmeticOp<"mul", [Commutative]>; // 乘法支持交换律 Trait
 def Frisk_DivOp : Frisk_ArithmeticOp<"div">;
@@ -992,7 +994,8 @@ def MaskOp: Frisk_Op<"mask", [Frisk_ComputedTile, Pure, SingleBlockImplicitTermi
 }
 
 
-// reduceOp
+// reduceOp: kind="max" with frisk.nan_propagate uses maximumf at every
+// tree combine; an absent marker retains the legacy maxnumf behavior.
 def Frisk_ReduceOp: Frisk_Op<"reduce", [MemoryEffects<[MemWrite]>, MemoryEffects<[MemRead]>]> {
   let summary = "reduce";
   let description = [{

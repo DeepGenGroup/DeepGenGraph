@@ -9,9 +9,16 @@ import tempfile
 
 import numpy as np
 from check_attention_llvm_numerics import LLVMWorkgroupModel
-from check_split_dma_export import fixture
+from check_split_dma_export import fixture as dma_fixture
 
 HERE = Path(__file__).resolve().parent
+
+
+def fixture(participants):
+    # "exit" is the interpreter's virtual postdominator; use a distinct name
+    # for the real return block when checking partial active waves.
+    return dma_fixture(participants).replace('label %exit', 'label %return_block').replace(
+        'exit:', 'return_block:')
 
 
 def main():
@@ -96,7 +103,8 @@ def main():
         for bad in [fixture(256).replace('i32 16, i32 0, i32 0)', 'i32 16, i32 32, i32 0)'),
                     fixture(256).replace('wait.asyncmark(i16 0)', 'wait.asyncmark(i16 1)')]:
             rejected = export(bad, check=False)
-            assert rejected.returncode != 0 and 'asm128 requires' in rejected.stderr
+            assert rejected.returncode != 0 and ('asm128 requires' in rejected.stderr or
+                                                'buffer asm requires' in rejected.stderr)
         print('PASS rejects unsupported DMA controls and nonzero async group waits')
 
 

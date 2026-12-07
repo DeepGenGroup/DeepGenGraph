@@ -94,6 +94,23 @@ def main():
     def with_conditional(body):
         return base.replace('%src0 =', body + '\n%src0 =')
     check(with_conditional(conditional), 1)
+    mask = """
+%masked = scf.if %first -> (memref<32x32xf32>) {
+  %m = frisk.mask starts = [%zero, %bn], sizes = [32, 32], type = f32 {
+  ^bb0(%row: index, %col: index):
+    %limit = arith.constant 127 : index
+    %pad = arith.cmpi uge, %col, %limit : index
+    %neg = arith.constant 0xFF800000 : f32
+    %clear = arith.constant 0.0 : f32
+    %value = arith.select %pad, %neg, %clear : f32
+    frisk.mask_yield %value : f32
+  } : (index, index) -> memref<32x32xf32>
+  scf.yield %m : memref<32x32xf32>
+} else { scf.yield %acc : memref<32x32xf32> }
+"""
+    check(with_conditional(conditional + mask), 1)
+    check(with_conditional(conditional + mask.replace('%limit =', 'gpu.barrier\n    %limit =')), 0)
+
     for effect in ('gpu.barrier', '"test.unknown"() : () -> ()',
                    'frisk.copy %acc to %acc [affine_map<() -> (2)>] : memref<32x32xf32>, memref<32x32xf32>'):
         check(with_conditional(conditional.replace('%sum =', effect + '\n%sum =')), 0)

@@ -412,10 +412,17 @@ public:
     
     for(auto kernel : validKernels){
       std::array<int32_t, 3> gridDims = {1,1,1};
+      bool dynamicGrid = false;
       auto walkResult = kernel->walk([&](mlir::gpu::BlockIdOp bid){
         auto dim = bid.getDimension();
         auto ub = GetBlockIdRange(bid);
         if (!ub) {
+          if (kernel->hasAttr("frisk.seq_len_args")) {
+            // The host supplies ceildiv(qLen, BM). Do not invent a static
+            // bound for a runtime-sized launch grid.
+            dynamicGrid = true;
+            return WalkResult::advance();
+          }
           bid.emitOpError("requires a static 'range' or 'upper_bound' attribute");
           return WalkResult::interrupt();
         }
@@ -430,7 +437,8 @@ public:
         return signalPassFailure();
       }
       OpBuilder b{module->getContext()};
-      kernel->setAttr("gridDim", b.getI32ArrayAttr(gridDims));
+      if (dynamicGrid) kernel->removeAttr("gridDim");
+      else kernel->setAttr("gridDim", b.getI32ArrayAttr(gridDims));
     }
     
     // --------- step 2 ： AllocOp创建shm 改为分配 global shm var 并 get_global

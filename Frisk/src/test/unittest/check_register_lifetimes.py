@@ -113,6 +113,37 @@ define <2 x half> @unknown_math(float %x) {
   ret <2 x half> %h
 }
 '''
+    diamond = """define amdgpu_kernel void @dynamic_ids(ptr addrspace(1) %out, i1 %full) "amdgpu-flat-work-group-size"="256,256" !reqd_work_group_size !3 {
+entry:
+  br i1 %full, label %yes, label %no
+yes:
+  %a = call i32 @llvm.amdgcn.workitem.id.x(), !range !4
+  call void @opaque()
+  br label %join
+no:
+  %b = call i32 @llvm.amdgcn.workitem.id.x(), !range !5
+  call void @opaque()
+  br label %join
+join:
+  %thread = phi i32 [ %a, %yes ], [ %b, %no ]
+  %index = zext i32 %thread to i64
+  %ptr = getelementptr float, ptr addrspace(1) %out, i64 %index
+  store volatile float 1.0, ptr addrspace(1) %ptr
+  ret void
+}
+!3 = !{i32 256, i32 1, i32 1}
+!4 = !{i32 0, i32 128}
+!5 = !{i32 128, i32 256}
+"""
+    merged = run([tool, '--optimize-register-lifetimes', '-'], source + diamond)
+    section = body(merged, 'dynamic_ids')
+    assert section.count('call i32 @llvm.amdgcn.workitem.id.x()') == 1
+    assert 'phi i32' not in section
+    assert '!{i32 0, i32 256}' in merged
+    unbounded = run([tool, '--optimize-register-lifetimes', '-'],
+                    source + diamond.replace(' !reqd_work_group_size !3', ''))
+    assert body(unbounded, 'dynamic_ids').count('call i32 @llvm.amdgcn.workitem.id.x()') == 2
+    print('PASS dynamic full/tail thread-ID join; full launch range and unknown-launch fallback')
     output = run([tool, '--optimize-register-lifetimes', '-'], source)
     run([llvm / 'opt', '-passes=verify', '-disable-output', '-'], output)
     repeated = run([tool, '--optimize-register-lifetimes', '-'], output)
@@ -144,6 +175,10 @@ define <2 x half> @unknown_math(float %x) {
     print('PASS: local addresses survive O3; volatile loads/PHIs/control flow preserved; uniform, strictfp and unknown-call fallbacks; idempotence')
 
     legacy = run([tool, '--legalize-text', '-'], output)
+    # LLVM 24 upgrades intrinsic return ranges; LLVM 15 only understands the
+    # instruction metadata spelling, which remains on the calls below.
+    legacy = re.sub(r'\brange\([^)]*\)\s*', '', legacy)
+    legacy = legacy.replace('nocreateundeforpoison ', '')
     failed, error = load_parser(ctypes.util.find_library('LLVM-15'))(legacy)
     assert not failed, error
     # Real backend acceptance of the tied register constraints at O3. External

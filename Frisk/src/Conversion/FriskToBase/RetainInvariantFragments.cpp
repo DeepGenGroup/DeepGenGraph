@@ -368,7 +368,14 @@ public:
         warps[0] != threads.getInt() / 64) return;
     unsigned count = 0;
     for (auto loop : f.front().getOps<Loop>()) {
-      if (!nonempty(loop) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
+      // The dynamic main loop can be empty. Its complete-tile/checked-IO
+      // pair independently proves every speculative input address safe.
+      // Only this guarded block-input path may hoist from an empty loop;
+      // unconditional fragment DMA retention still requires nonempty().
+      bool checkedDynamic = f->hasAttr("frisk.seq_len_args") &&
+          loop->hasAttr("frisk.peeled_tail") && loop.hasConstantLowerBound() &&
+          loop.getConstantLowerBound() == 0;
+      if ((!nonempty(loop) && !checkedDynamic) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
           !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;
       unsigned used = 0;
       SmallVector<scf::IfOp> guards;
@@ -385,6 +392,7 @@ public:
         auto fallback = dyn_cast<CopyOp>(no.front());
         if (!copy || !wait || !fallback || wait.getToken() != copy.getToken() ||
             !copy.getToken().hasOneUse() || fallback.hasValueResult() ||
+            (checkedDynamic && !fallback.getMask()) ||
             fallback.getSrc() != copy.getSrc() || fallback.getDst() != copy.getDst()) continue;
         auto storage = copy.getDst().getDefiningOp<AllocBufferOp>();
         auto shape = dyn_cast<MemRefType>(copy.getDst().getType());
@@ -423,7 +431,8 @@ public:
           if (!op || op->getBlock() != loop.getBody() || !visiting.insert(op).second ||
               hasAnyScheduleAttr(op)) return false;
           if (op != guard && op != storage && op != scale &&
-              (op->getNumRegions() || !isMemoryEffectFree(op))) return false;
+              (op->getNumRegions() || !isMemoryEffectFree(op) ||
+               (checkedDynamic && !isSpeculatable(op)))) return false;
           for (Value v : captures(op)) {
             if (!inside(v, loop)) continue;
             if (!select(v.getDefiningOp())) return false;

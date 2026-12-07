@@ -116,6 +116,20 @@ static bool readOnlyTileConditional(Operation *op) {
           if (!readOnlyTileConditional(&nested)) return false;
           continue;
         }
+        if (auto mask = dyn_cast<MaskOp>(nested)) {
+          // A score mask computes a fresh register tile. Its scalar region
+          // (including the dynamic KV padding predicate) is not an IO guard.
+          // Check every nested operation; effectful masks still block motion.
+          bool pure = true;
+          mask.getRegion().walk([&](Operation *scalar) {
+            if (hasAnyScheduleAttr(scalar) ||
+                (!isa<scf::IfOp, scf::YieldOp, MaskYieldOp>(scalar) &&
+                 (scalar->getNumRegions() || !isMemoryEffectFree(scalar))))
+              pure = false;
+          });
+          if (!pure) return false;
+          continue;
+        }
         if (nested.getNumRegions()) return false;
         if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp>(nested))
           continue;

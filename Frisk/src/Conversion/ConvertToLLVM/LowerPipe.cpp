@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/CSE.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
@@ -298,8 +299,90 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInit
   return true;
 }
 
+// External attention ABI: four allocation pointers followed by qLen/kvLen
+// (index, lowered to i64). The explicit binding is independent of SSA names.
+// Only sequence-major dense BHSD storage is supported; K exposes its logical
+// BHDS transpose. Local tiles remain static throughout the pipeline.
+static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
+  for (auto function : module.getOps<func::FuncOp>()) {
+    auto lengths = function->getAttrOfType<DenseI64ArrayAttr>("frisk.seq_len_args");
+    bool dynamic = llvm::any_of(function.getArgumentTypes(), [](Type type) {
+      auto memref = dyn_cast<MemRefType>(type);
+      return memref && !memref.hasStaticShape();
+    });
+    if (!lengths && !dynamic) continue;
+    auto reject = [&](StringRef message) { return function.emitError(message); };
+    if (!lengths || lengths.asArrayRef() != ArrayRef<int64_t>({4, 5, 5, 4}) ||
+        function.isDeclaration() || function.getNumArguments() != 6 ||
+        function.getNumResults() || !function->hasAttr("thread_num") ||
+        !function.getArgument(4).getType().isIndex() ||
+        !function.getArgument(5).getType().isIndex())
+      return reject("dynamic attention ABI requires Q/K/V/O, qLen/kvLen index arguments and frisk.seq_len_args = array<i64: 4, 5, 5, 4>");
+    if (!SymbolTable::symbolKnownUseEmpty(function, module))
+      return reject("dynamic attention ABI requires an externally launched kernel without symbol uses");
+
+    SmallVector<MemRefType> types;
+    for (unsigned arg = 0; arg < 4; ++arg) {
+      auto type = dyn_cast<MemRefType>(function.getArgument(arg).getType());
+      unsigned sequenceDim = arg == 1 ? 3 : 2;
+      unsigned channelDim = arg == 1 ? 2 : 3;
+      if (!type || type.getRank() != 4 || type.getMemorySpaceAsInt() != 1 ||
+          !type.getElementType().isF16() || type.getNumDynamicDims() != 1 ||
+          !type.isDynamicDim(sequenceDim) || type.getDimSize(0) <= 0 ||
+          type.getDimSize(1) <= 0 || type.getDimSize(channelDim) <= 0)
+        return reject("dynamic attention ABI expects rank-four global FP16 Q/V/O BHSD and K BHDS with only S dynamic");
+      SmallVector<int64_t> strides;
+      int64_t offset;
+      if (failed(type.getStridesAndOffset(strides, offset)) || offset != 0 ||
+          !ShapedType::isDynamic(strides[0]) || !ShapedType::isDynamic(strides[1]) ||
+          strides[sequenceDim] != type.getDimSize(channelDim) || strides[channelDim] != 1)
+        return reject("dynamic attention ABI requires zero-offset dense sequence-major strides [?, ?, D, 1] (K: [?, ?, 1, D])");
+      if (!types.empty() && (type.getDimSize(0) != types[0].getDimSize(0) ||
+          type.getDimSize(1) != types[0].getDimSize(1) ||
+          type.getDimSize(channelDim) != types[0].getDimSize(3)))
+        return reject("dynamic attention ABI requires matching static batch, head and channel dimensions");
+      types.push_back(type);
+    }
+
+    OpBuilder b(&function.front(), function.front().begin());
+    Location loc = function.getLoc();
+    SmallVector<Type> inputs(function.getArgumentTypes());
+    for (unsigned arg = 0; arg < 4; ++arg) {
+      auto type = types[arg];
+      unsigned sequenceDim = arg == 1 ? 3 : 2;
+      unsigned channelDim = arg == 1 ? 2 : 3;
+      Value length = function.getArgument(lengths[arg]);
+      Value channels = b.create<arith::ConstantIndexOp>(loc, type.getDimSize(channelDim));
+      Value heads = b.create<arith::ConstantIndexOp>(loc, type.getDimSize(1));
+      Value headStride = b.create<arith::MulIOp>(loc, length, channels);
+      Value batchStride = b.create<arith::MulIOp>(loc, heads, headStride);
+      SmallVector<OpFoldResult> sizes, strides{batchStride, headStride};
+      for (unsigned dim = 0; dim < 4; ++dim)
+        sizes.push_back(dim == sequenceDim ? OpFoldResult(length)
+                                          : OpFoldResult(b.getIndexAttr(type.getDimSize(dim))));
+      strides.push_back(b.getIndexAttr(arg == 1 ? 1 : type.getDimSize(channelDim)));
+      strides.push_back(b.getIndexAttr(arg == 1 ? type.getDimSize(channelDim) : 1));
+      // A static one-element memref is only a pointer carrier for MLIR's bare
+      // pointer conversion. No allocation or access uses its nominal extent;
+      // reinterpret_cast supplies all actual sizes and strides below.
+      auto carrier = MemRefType::get({1}, type.getElementType(), AffineMap(),
+                                     type.getMemorySpace());
+      BlockArgument pointer = function.getArgument(arg);
+      pointer.setType(carrier);
+      inputs[arg] = carrier;
+      auto descriptor = b.create<memref::ReinterpretCastOp>(
+          loc, type, pointer, b.getIndexAttr(0), sizes, strides);
+      pointer.replaceAllUsesExcept(descriptor.getResult(), descriptor);
+    }
+    function.setType(FunctionType::get(module.getContext(), inputs, {}));
+    function->removeAttr("frisk.seq_len_args");
+  }
+  return success();
+}
+
 bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
                     Target target, bool coalesceWaits, bool nativeExp2) {
+  if (failed(materializeDynamicAttentionABI(mod))) return false;
   mlir::PassManager pm(context);
   bool preserveSchedule = false;
   mod.walk([&](mlir::func::FuncOp f) {

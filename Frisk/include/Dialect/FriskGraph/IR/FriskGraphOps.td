@@ -2,177 +2,269 @@
 #define FRISK_GRAPH_OPS
 
 include "Dialect/FriskGraph/IR/FriskGraphDialect.td"
+include "Dialect/FriskGraph/IR/FriskGraphTypes.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 
-// Op Base
 class FriskGraph_Op<string mnemonic, list<Trait> traits = []> :
   Op<FriskGraph_Dialect, mnemonic, traits>;
 
+// Reuse arith for scalar constants/arithmetic/comparisons, func.func,
+// gpu.block_id/thread_id, affine.for/yield and scf.if/yield. The frontend binds
+// shape symbols to index arguments and records launch/ABI attributes.
+// No vector or default-space memref is a computational graph value.
+
+def FriskGraph_FullOp : FriskGraph_Op<"full", [Pure]> {
+  let summary = "Splat a scalar into an immutable tile";
+  let description = [{
+    The scalar and result element types must match; there is no implicit cast.
+    fr.zeros lowers to a zero scalar plus full. This is a value constructor,
+    not a memory allocation or an in-place fill.
+  }];
+  let arguments = (ins AnyFloat:$value);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def FriskGraph_CastOp : FriskGraph_Op<"cast", [Pure]> {
+  let summary = "Convert scalar or tile floating-point element type";
+  let description = [{
+    Preserves scalar versus tile category and exact tile shape. Narrowing uses
+    round-to-nearest, ties-to-even; widening preserves values. Identical types
+    are a no-op. This never changes placement, allocates a buffer or converts
+    a buffer to a tile. Storage conversion is a separate lowering concern.
+  }];
+  let arguments = (ins FriskGraph_FloatValue:$input);
+  let results = (outs FriskGraph_FloatValue:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
+class FriskGraph_BinaryOp<string mnemonic> : FriskGraph_Op<mnemonic, [Pure]> {
+  let summary = "Elementwise floating-point " # mnemonic # " with tile broadcasting";
+  let description = [{
+    At least one operand is a tile. A scalar broadcasts over both dimensions;
+    a tile dimension of one broadcasts to the corresponding other dimension.
+    Non-unit dimensions must agree; result shape is exactly the broadcast shape.
+    All element types match; promotion requires an explicit cast. The result
+    is a fresh logical value, with no mutation of either operand.
+    max has arith.maximumf semantics (NaNs propagate, +0 is greater than -0).
+  }];
+  let arguments = (ins FriskGraph_FloatValue:$lhs, FriskGraph_FloatValue:$rhs);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+def FriskGraph_AddOp : FriskGraph_BinaryOp<"add">;
+def FriskGraph_SubOp : FriskGraph_BinaryOp<"sub">;
+def FriskGraph_MulOp : FriskGraph_BinaryOp<"mul">;
+def FriskGraph_DivOp : FriskGraph_BinaryOp<"div">;
+def FriskGraph_MaxOp : FriskGraph_BinaryOp<"max">;
+
+def FriskGraph_Exp2Op : FriskGraph_Op<"exp2", [Pure, SameOperandsAndResultType]> {
+  let summary = "Compute elementwise base-two exponential of a tile";
+  let arguments = (ins FriskGraph_FloatTile:$input);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def FriskGraph_ReduceOp : FriskGraph_Op<"reduce", [Pure]> {
+  let summary = "Reduce a tile axis while retaining the dimension";
+  let description = [{
+    axis is 0 or 1 and kind is "max" or "add". The result has the same element
+    type, with the reduced extent replaced by one. max propagates NaNs as
+    arith.maximumf does. Lowering selects a reduction tree; addition is not
+    promised to follow sequential floating-point element order.
+  }];
+  let arguments = (ins FriskGraph_FloatTile:$input, I64Attr:$axis, StrAttr:$kind);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def FriskGraph_GemmOp : FriskGraph_Op<"gemm", [Pure]> {
+  let summary = "Multiply two tiles and add an explicit accumulator tile";
+  let description = [{
+    result = op(lhs) @ op(rhs) + accumulator. After optional transposes, lhs
+    is [M,K], rhs is [K,N], and accumulator/result are [M,N]. lhs/rhs have
+    identical floating-point element types; accumulator and result types are
+    identical. Accumulation may widen (for example f16 -> f32), but cannot
+    narrow the input element type. Transposes are logical, without mutation.
+    Physical storage and matrix instructions are lowering decisions. No
+    particular reduction tree or FMA contraction is promised. An already
+    transposed K buffer view needs transB=false.
+  }];
+  let arguments = (ins FriskGraph_FloatTile:$lhs, FriskGraph_FloatTile:$rhs,
+      FriskGraph_FloatTile:$accumulator,
+      DefaultValuedAttr<BoolAttr, "false">:$transA,
+      DefaultValuedAttr<BoolAttr, "false">:$transB);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+
+// Retain zero-accumulator shorthand for existing graph producers.
 def FriskGraph_MatmulOp : FriskGraph_Op<"matmul", [Pure]> {
-  let summary = "Matrix multiplication with result-typed accumulation";
-
+  let summary = "Zero-accumulator matrix multiplication of two tiles";
   let description = [{
-    Computes lhs [M, K] @ rhs [K, N] -> result [M, N], starting
-    from a zero accumulator. The operands have the same floating-point
-    element type; accumulation uses the result element type. In particular,
-    f16 inputs and an f32 result describe the mixed-precision QK and PV
-    products in FlashAttention. Transpose is explicit in the input graph.
+    Equivalent to gemm(lhs, rhs, full(0), transA=false, transB=false), with
+    result-typed accumulation. Shape and precision rules match gemm. New DSL
+    code uses gemm to make the accumulator explicit.
   }];
-
-  let arguments = (ins
-    AnyRankedTensor:$lhs,
-    AnyRankedTensor:$rhs
-  );
-
-  let results = (outs
-    AnyRankedTensor:$result
-  );
-
+  let arguments = (ins FriskGraph_FloatTile:$lhs, FriskGraph_FloatTile:$rhs);
+  let results = (outs FriskGraph_FloatTile:$result);
   let hasVerifier = 1;
-
-  let assemblyFormat =
-      "operands attr-dict `:` "
-      "functional-type(operands, results)";
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
-def FriskGraph_OnlineSoftmaxOp
-    : FriskGraph_Op<"online_softmax", [Pure]> {
-
-  let summary =
-      "Incrementally update row-wise online softmax state";
-
+def FriskGraph_OnlineSoftmaxOp : FriskGraph_Op<"online_softmax", [Pure]> {
+  let summary = "Update online softmax and rescale the previous output tile";
   let description = [{
-    Computes an online softmax update over a score tile.
+    Matches DSL inputs (scores, prev_sum, prev_max, prev_acc) and results
+    (weights, next_sum, next_max, scaled_acc). All values are f32 tiles:
+    scores/weights [BM,BN], sums/maxima [BM,1], accumulators [BM,D].
+    axis must be 1; exp_mode must be "exp2-v1". Scores already contain the
+    log2(e) scale and additive causal/KV-tail mask. No scaling or masking is
+    added. Reductions retain dimensions and row values broadcast:
 
-    Inputs:
-      scores   : [BM, BN]
-      prev_max : [BM]
-      prev_sum : [BM]
+      next_max   = max(reduce_max(scores, axis=1), prev_max)
+      shifted    = scores - next_max
+      delta      = prev_max - next_max
+      alpha      = exp2(delta)
+      scaled_sum = prev_sum * alpha
+      weights    = exp2(shifted)
+      next_sum   = reduce_sum(weights, axis=1) + scaled_sum
+      scaled_acc = prev_acc * alpha
 
-    Outputs:
-      next_max : [BM]
-      next_sum : [BM]
-      weights  : [BM, BN]
-      rescale  : [BM]
-
-    The weights are unnormalized exponential weights.
-    The rescale factor updates a separate attention
-    accumulator.
-
-    All inputs and outputs have the same floating-point element type.
-    exp_base is "e" for exp or "2" for exp2. Scores must already include
-    scaling and masking; exp2 scores include the log2(e) scale factor.
-    For each row, with E(x) = exp(x) or exp2(x):
-
-      next_max = max(prev_max, reduce_max(scores))
-      rescale  = E(prev_max - next_max)
-      weights  = E(scores - next_max)
-      next_sum = prev_sum * rescale + reduce_sum(weights)
-
-    Initialize prev_max to -inf and prev_sum to zero. Each row must have
-    a finite next_max (at least one finite current or preceding score).
-    The separate output accumulator is updated as
-      next_acc = prev_acc * rescale[:, None] + weights @ value_tile
-    and normalized by next_sum[:, None] after the final key tile.
+    Initialize prev_max=-inf and prev_sum/prev_acc=0. There is no special
+    all-masked-row rule: -inf - -inf can produce NaN, as in the source BlockIR.
+    Weights remain unnormalized f32; the caller casts for PV GEMM, adds PV to
+    scaled_acc, and divides by next_sum only after the final iteration.
+    No input is mutated. Lowering expands the computations and preserves
+    frisk.online_softmax="exp2-v1" and the seven frisk.softmax_role values:
+    running_max, score_shift, rescale_exponent, rescale, scale_sum, weights,
+    scale_output. Shared reduction buffers and vector loop state are hidden.
   }];
-
-  let arguments = (ins
-    AnyRankedTensor:$scores,
-    AnyRankedTensor:$prev_max,
-    AnyRankedTensor:$prev_sum,
-    StrAttr:$exp_base
-  );
-
-  let results = (outs
-    AnyRankedTensor:$next_max,
-    AnyRankedTensor:$next_sum,
-    AnyRankedTensor:$weights,
-    AnyRankedTensor:$rescale
-  );
-
+  let arguments = (ins FriskGraph_F32Tile:$scores,
+      FriskGraph_F32Tile:$prev_sum, FriskGraph_F32Tile:$prev_max,
+      FriskGraph_F32Tile:$prev_acc,
+      DefaultValuedAttr<I64Attr, "1">:$axis,
+      DefaultValuedAttr<StrAttr, "\"exp2-v1\"">:$exp_mode);
+  let results = (outs FriskGraph_F32Tile:$weights, FriskGraph_F32Tile:$next_sum,
+      FriskGraph_F32Tile:$next_max, FriskGraph_F32Tile:$scaled_acc);
   let hasVerifier = 1;
-
-  let assemblyFormat =
-      "operands attr-dict `:` "
-      "functional-type(operands, results)";
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
-def FriskGraph_LoadOp : FriskGraph_Op<"load", [
-    AllShapesMatch<["source", "result"]>,
-    AllElementTypesMatch<["source", "result"]>]> {
-  let summary = "Read a memref view into an immutable tensor value";
+def FriskGraph_MemMaskOp : FriskGraph_Op<"mem_mask", [Pure]> {
+  let summary = "Construct a rectangular memory-validity mask";
   let description = [{
-    Reads every logical element of source, respecting its offset and strides.
-    Use memref.subview to select a tile (and drop unit dimensions) before load;
-    load itself does not slice, transpose, broadcast or convert element types.
-    Source and result must have identical ranked shapes and element types.
-    Dynamic dimensions in the result take their extents from source.
-
-    The result is a snapshot at this point in program order: subsequent stores
-    to source or an alias do not change it. Its physical storage is unspecified;
-    lowering may eliminate materialization only if snapshot semantics survive.
-    This is a memory read, not a pure operation or a bufferization.to_tensor
-    alias. All source elements must be in bounds and initialized. There is no
-    implicit masking, padding or out-of-bounds handling.
+    result[i,j] = (0 <= row_origin+i < row_limit &&
+                   0 <= col_origin+j < col_limit).
+    Origins and limits are runtime index values; the boolean tile shape is
+    static. Limits describe valid data, not physical allocation capacity.
+    No memory is read or allocated. A D x S K view uses transposed mask axes
+    relative to S x D V. Each load/store explicitly consumes its mask.
   }];
-  let arguments = (ins Arg<AnyMemRef, "storage to read", [MemRead]>:$source);
-  let results = (outs AnyRankedTensor:$result);
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let arguments = (ins Index:$row_origin, Index:$col_origin,
+      Index:$row_limit, Index:$col_limit);
+  let results = (outs FriskGraph_MaskTile:$result);
+  let assemblyFormat = "`(` $row_origin `,` $col_origin `,` $row_limit `,` $col_limit `)` attr-dict `:` type($result)";
 }
 
-def FriskGraph_StoreOp : FriskGraph_Op<"store", [
-    AllShapesMatch<["value", "destination"]>,
-    AllElementTypesMatch<["value", "destination"]>]> {
-  let summary = "Write a tensor value to a memref view";
+def FriskGraph_MaskYieldOp : FriskGraph_Op<"mask_yield", [
+    Pure, Terminator, HasParent<"MaskOp">]> {
+  let summary = "Yield one scalar additive score-mask element";
+  let arguments = (ins AnyFloat:$value);
+  let assemblyFormat = "$value attr-dict `:` type($value)";
+}
+
+def FriskGraph_MaskOp : FriskGraph_Op<"mask", [
+    RecursiveMemoryEffects, SingleBlock]> {
+  let summary = "Generate an additive score tile from global logical coordinates";
   let description = [{
-    Writes every logical element of value to destination, respecting the
-    destination offset and strides. Other elements of the underlying allocation
-    are untouched. Destination must be writable and in bounds; its logical
-    elements must not overlap each other. Aliases observe the write, but
-    previously loaded tensor values remain unchanged.
-
-    Value and destination must have identical ranked shapes and element types;
-    corresponding dynamic extents must also be equal at runtime. No implicit
-    cast, broadcast, masking or allocation occurs. Use memref.subview to select
-    the destination tile. The operation returns no value: memory effects carry
-    the mutation, while tensor SSA values continue to describe computation.
+    For result [i,j], evaluate body(row_start+i, col_start+j). The region has
+    two index arguments and terminates with mask_yield of one scalar matching
+    the result element type. All nested operations must be memory-effect-free.
+    Scalar arith and scf.if express causal/KV-tail predicates and choose -inf
+    or zero. Unlike mem_mask, this generates numeric score values and does
+    not make global memory access safe.
   }];
-  let arguments = (ins AnyRankedTensor:$value,
-      Arg<AnyMemRef, "storage to write", [MemWrite]>:$destination);
-  let assemblyFormat =
-      "$value `,` $destination attr-dict `:` type($value) `,` type($destination)";
+  let arguments = (ins Index:$row_start, Index:$col_start);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let regions = (region SizedRegion<1>:$body);
+  let hasRegionVerifier = 1;
+  let assemblyFormat = "`(` $row_start `,` $col_start `)` $body attr-dict `:` type($result)";
 }
 
-// Start with static, contiguous allocations. Views may have arbitrary strides;
-// dynamic shared-memory sizing and custom allocation layouts are not modeled.
-def FriskGraph_SharedMemRef : ConfinedType<AnyStaticShapeMemRef, [
-    CPred<"::llvm::cast<::mlir::MemRefType>($_self).getLayout().isIdentity()">,
-    CPred<"::llvm::isa_and_nonnull<::mlir::IntegerAttr>("
-          "::llvm::cast<::mlir::MemRefType>($_self).getMemorySpace()) && "
-          "::llvm::cast<::mlir::IntegerAttr>("
-          "::llvm::cast<::mlir::MemRefType>($_self).getMemorySpace()).getInt() == 3">
-  ], "static identity-layout memref in shared memory space 3">;
+def FriskGraph_LoadOp : FriskGraph_Op<"load", [AttrSizedOperandSegments]> {
+  let summary = "Load a possibly masked tile from a strided buffer";
+  let description = [{
+    starts has one index per source dimension. Leading dimensions select one
+    element; tile [i,j] adds i/j to the last two starts. Source layout controls
+    physical addressing, including a logical BHDS view of BHSD K. Result type
+    supplies the static shape and matches the source element type. There is
+    no implicit transpose, broadcast or dtype conversion.
+
+    An optional mask must be a same-shaped mem_mask result. A masked load
+    requires scalar other of the element type. False lanes do not read memory
+    and return other. Lowering also checks allocation bounds for masked
+    accesses and fills other for out-of-allocation lanes. An unmasked load
+    requires every addressed element in bounds and has no other operand.
+    All actually read elements must be initialized.
+
+    The result is an immutable snapshot: later writes to source/aliases cannot
+    change it. This is a read, not a pure op or an aliasing tensor view.
+    Global-to-shared staging is a lowering decision, not a tile type property.
+  }];
+  let arguments = (ins Arg<FriskGraph_Buffer, "storage to read", [MemRead]>:$source,
+      Variadic<Index>:$starts, Optional<FriskGraph_MaskTile>:$mask,
+      Optional<AnyFloat>:$other);
+  let results = (outs FriskGraph_FloatTile:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "$source `[` $starts `]` (`mask` $mask^ `:` type($mask))? (`other` $other^ `:` type($other))? attr-dict `:` type($source) `->` type($result)";
+}
+
+def FriskGraph_StoreOp : FriskGraph_Op<"store", [AttrSizedOperandSegments]> {
+  let summary = "Store a tile to a possibly masked region of a strided buffer";
+  let description = [{
+    Addressing follows load: one start per dimension, with tile coordinates
+    added to the trailing two. Element types match. An optional same-shaped
+    mem_mask suppresses false lanes; masked stores also skip out-of-allocation
+    lanes. There is no other operand. Unmasked stores require the entire tile
+    in bounds. Addressed logical elements must not overlap each other, and
+    destination must be writable.
+
+    Aliases observe writes, but previously loaded tiles remain unchanged. This
+    op does not cast, broadcast or allocate. DSL store(buffer, tile) uses the
+    conventional MLIR value,destination operand order here.
+  }];
+  let arguments = (ins FriskGraph_FloatTile:$value,
+      Arg<FriskGraph_Buffer, "storage to write", [MemWrite]>:$destination,
+      Variadic<Index>:$starts, Optional<FriskGraph_MaskTile>:$mask);
+  let hasVerifier = 1;
+  let assemblyFormat = "$value `,` $destination `[` $starts `]` (`mask` $mask^ `:` type($mask))? attr-dict `:` type($value) `,` type($destination)";
+}
 
 def FriskGraph_AllocShmOp : FriskGraph_Op<"alloc_shm"> {
-  let summary = "Allocate uninitialized storage private to one GPU block";
+  let summary = "Advanced explicit allocation of block-local shared storage";
   let description = [{
-    Allocates fresh shared storage with the shape and element type specified by
-    the result memref. The initial contents are undefined: each element must be
-    written before being loaded. The result has a static shape, identity layout
-    and integer memory space 3. Use memref.subview for slices of the allocation.
+    Returns fresh uninitialized static identity-layout storage in memory space
+    3, with positive extents. alignment is a positive power of two in bytes.
+    The result is a buffer, never a computation tile: use store/load to access
+    it, initializing before reading. There are no dynamic-size operands,
+    implicit transfers or synchronization in this op.
 
-    The allocation belongs to the enclosing logical GPU block invocation and
-    is implicitly reclaimed when that invocation ends. It must not escape that
-    invocation or be explicitly freed with memref.dealloc. Each execution of
-    alloc_shm produces a distinct allocation; place it outside a loop to reuse
-    one buffer across iterations. Lowering may reuse physical storage only
-    when doing so preserves lifetimes, aliasing and snapshot semantics.
-
-    This is an allocation effect on the result, not a pure tensor constructor.
-    It does not initialize memory, synchronize threads or transfer data.
+    Storage lives within the enclosing logical block invocation and must not
+    escape or be explicitly freed. Each execution creates a distinct logical
+    allocation; put it outside a loop to reuse it across iterations. Physical
+    reuse must preserve lifetimes, aliases and load snapshot semantics.
   }];
+  let arguments = (ins DefaultValuedAttr<I64Attr, "16">:$alignment);
   let results = (outs Res<FriskGraph_SharedMemRef,
       "new block-local shared storage", [MemAlloc]>:$result);
+  let hasVerifier = 1;
   let assemblyFormat = "attr-dict `:` type($result)";
 }
 

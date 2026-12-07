@@ -2,6 +2,8 @@
 #define DEEPGENGRAPH_CONVERSION_CONVERTTOLLVM_LLVMEXPORTUTILS_H
 
 #include <string>
+#include "llvm/ADT/ArrayRef.h"
+#include <cstdint>
 
 namespace llvm {
 class Module;
@@ -56,7 +58,13 @@ void splitFullWaveAsyncDMAToDwords(llvm::Module &module);
 /// Replaces wait.asyncmark(0) with an explicit VMEM wait for opaque asm loads.
 // With reuseLeaderRead, an LDS base that is already a readfirstlane is passed
 // straight to M0 instead of being read a second time at the DMA.
-void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes, bool reuseLeaderRead = false);
+// For the six-argument dynamic ABI, pass the three static bytes-per-sequence
+// factors instead. Prefer a proven bounded GEP window with a uniform 64-bit
+// base; its capacity is independent of the full allocation. Unproved windows
+// use the qLen/kvLen capacity guard and synchronous 64-bit fallback. Both paths
+// require the same logical full-tile proof.
+void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
+    bool reuseLeaderRead = false, llvm::ArrayRef<uint64_t> dynamicBytesPerSeq = {});
 
 /// Generic instruction cleanup; does not recognize MMA or restore contracts.
 /// Runs two InstCombine passes, optionally preceded by SimplifyCFG after late

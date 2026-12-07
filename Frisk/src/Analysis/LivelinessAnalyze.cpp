@@ -179,7 +179,7 @@ Operation *getTopLevelUser(Operation *op, Block *entry) {
   while (op->getBlock() != entry) {
     op = op->getParentOp();
     if (!op || !isa<scf::ForOp, scf::IfOp, affine::AffineForOp,
-                    affine::AffineIfOp>(op))
+                    affine::AffineIfOp, MaskedIOScopeOp>(op))
       return nullptr;
   }
   return op;
@@ -358,7 +358,7 @@ bool isBlockUniform(Value value, Block *entry) {
       isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op))
     return true;
   if (op->getNumRegions() || !isMemoryEffectFree(op) ||
-      !(isa<affine::AffineApplyOp>(op) ||
+      !(isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(op) ||
         op->getName().getDialectNamespace() == "arith"))
     return false;
   return llvm::all_of(op->getOperands(),
