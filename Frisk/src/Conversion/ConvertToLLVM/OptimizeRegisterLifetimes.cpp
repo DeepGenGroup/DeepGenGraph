@@ -39,6 +39,7 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/Scalar/DCE.h"
+#include "llvm/Transforms/Scalar/Reassociate.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 
 namespace mlir::frisk {
@@ -796,6 +797,14 @@ void optimizeRegisterLifetimes(llvm::Module &module, bool preserveSchedule) {
     if (preserveSchedule && function.hasFnAttribute(marker)) continue;
     if (!function.hasFnAttribute(marker)) {
       if (!preserveSchedule) {
+        // Group thread-only terms before enumerating their complete domain.
+        // InstCombine can interleave a dynamic row origin with a layout's
+        // inverse permutation, hiding the cheap local index behind that
+        // unknown origin. Reassociation exposes the local sum without making
+        // assumptions about sequence lengths or narrowing global addresses.
+        // Run before lifetime anchors, and leave explicit schedules alone.
+        llvm::ReassociatePass().run(function, analyses);
+        analyses.invalidate(function, llvm::PreservedAnalyses::none());
         unsigned ids = canonicalizeThreadIDs(function);
         if (ids) {
           analyses.invalidate(function, llvm::PreservedAnalyses::none());

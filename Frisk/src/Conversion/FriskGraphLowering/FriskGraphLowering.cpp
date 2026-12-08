@@ -2,6 +2,7 @@
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "Dialect/FriskGraph/IR/FriskGraphOps.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Verifier.h"
@@ -283,12 +284,21 @@ struct LowerFriskGraphPass : PassWrapper<LowerFriskGraphPass, OperationPass<Modu
       // remain symbolic and must never be replaced by a guessed upper bound.
       auto block = function->getAttrOfType<DenseI64ArrayAttr>("friskgraph.block");
       auto grid = function->getAttrOfType<ArrayAttr>("friskgraph.grid");
+      int64_t threadExtents[3] = {};
+      bool hasThreadId[3] = {};
+      for (unsigned axis = 0; axis < 3; ++axis)
+        if (block && axis < block.size()) threadExtents[axis] = block[axis];
+      // Older GraphIR specifies only a one-dimensional thread count.
+      if (!block)
+        if (auto threads = function->getAttrOfType<IntegerAttr>("thread_num"))
+          threadExtents[0] = threads.getInt();
       function.walk([&](Operation *op) {
         std::optional<unsigned> axis;
         int64_t extent = 0;
         if (auto id = dyn_cast<gpu::ThreadIdOp>(op)) {
           axis = unsigned(id.getDimension());
-          if (block && *axis < block.size()) extent = block[*axis];
+          hasThreadId[*axis] = true;
+          extent = threadExtents[*axis];
         } else if (auto id = dyn_cast<gpu::BlockIdOp>(op)) {
           axis = unsigned(id.getDimension());
           if (grid && *axis < grid.size())
@@ -297,6 +307,16 @@ struct LowerFriskGraphPass : PassWrapper<LowerFriskGraphPass, OperationPass<Modu
         }
         if (extent > 0) op->setAttr("range", IntegerAttr::get(IndexType::get(&getContext()), extent));
       });
+      // Graph kernels need not explicitly use thread IDs. Materialize missing
+      // launch dimensions at function entry for downstream BlockIR lowering.
+      if (!function.isExternal()) {
+        OpBuilder builder(&function.getBody().front(), function.getBody().front().begin());
+        for (unsigned axis = 0; axis < 3; ++axis) {
+          if (hasThreadId[axis] || threadExtents[axis] <= 0) continue;
+          auto id = builder.create<gpu::ThreadIdOp>(function.getLoc(), gpu::Dimension(axis));
+          id->setAttr("range", builder.getIndexAttr(threadExtents[axis]));
+        }
+      }
     }
     bool illegal = false;
     converted->walk([&](Operation *op) {

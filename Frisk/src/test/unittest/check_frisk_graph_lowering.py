@@ -30,13 +30,44 @@ def main():
     def lower(source, error=None):
         text = run(args.tool, source, '--lower-frisk-graph', '--verify-each', error=error)
         if error is None:
-            assert not re.search(r'\bfriskgraph\.\w+\s', text), text
+            # Launch metadata remains as attributes after graph ops are lowered.
+            assert not re.search(r'\bfriskgraph\.\w+\s+(?![=\s])', text), text
             assert 'unrealized_conversion_cast' not in text
             assert not re.search(r'tensor<[^>]*xf(?:16|32|64)>', text), text
             # Pass registration loads the target dialect; repeat to check both
             # printed assembly and idempotence without relying on unregistered ops.
             assert run(args.tool, text, '--lower-frisk-graph') == text
         return text
+
+    def thread_ids(text):
+        return re.findall(r'gpu\.thread_id ([xyz]) \{range = (\d+) : index\}', text)
+
+    def launch(body='', attrs='friskgraph.block = array<i64: 32, 4, 1>'):
+        return f'module {{ func.func @launch() attributes {{{attrs}}} {{\n{body}\nreturn\n}} }}'
+
+    # Missing IDs come from launch metadata, including unit dimensions. Existing
+    # IDs are preserved and the lower() helper also checks pass idempotence.
+    text = lower(launch())
+    assert thread_ids(text) == [('x', '32'), ('y', '4'), ('z', '1')], text
+    text = lower(launch('%y = gpu.thread_id y {range = 2 : index}'))
+    assert sorted(thread_ids(text)) == [('x', '32'), ('y', '4'), ('z', '1')], text
+    text = lower(launch('%x = gpu.thread_id x\n%y = gpu.thread_id y\n%z = gpu.thread_id z'))
+    assert thread_ids(text) == [('x', '32'), ('y', '4'), ('z', '1')], text
+    text = lower(launch('%p = arith.constant true\nscf.if %p {\n%y = gpu.thread_id y\n}'))
+    assert sorted(thread_ids(text)) == [('x', '32'), ('y', '4'), ('z', '1')], text
+    for body in ('', '%x = gpu.thread_id x'):
+        text = lower(launch(body, 'thread_num = 128 : i32'))
+        assert thread_ids(text) == [('x', '128')], text
+    text = lower(launch(attrs='friskgraph.block = array<i64: 32, 4, 1>, thread_num = 128 : i32'))
+    assert thread_ids(text) == [('x', '32'), ('y', '4'), ('z', '1')], text
+    assert 'gpu.thread_id' not in lower(function('', ''))
+    text = lower('''module {
+      func.func private @external() attributes {friskgraph.block = array<i64: 64, 1, 1>}
+      func.func @first() attributes {thread_num = 64 : i32} { return }
+      func.func @second() attributes {thread_num = 128 : i32} { return }
+    }''')
+    assert thread_ids(text) == [('x', '64'), ('x', '128')], text
+    print('PASS missing/existing thread IDs, launch ranges, legacy counts and external functions')
 
     fixture = (ROOT / 'Frisk/src/test/frisk_graph_causal_dynshape.mlir').read_text()
     attention = lower(fixture)
@@ -138,14 +169,19 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         input_path = Path(directory) / 'input.mlir'
         output_path = Path(directory) / 'output.mlir'
-        input_path.write_text(fixture)
+        input_path.write_text(fixture.replace('    %tx = gpu.thread_id x\n', ''))
         command = [str(args.compiler), '--input_ir=frisk.graph_ir', f'--input={input_path}',
                    '--emit=block-ir', f'--output={output_path}']
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stderr[-8000:]
         output = output_path.read_text()
         assert output.count('frisk.softmax_role =') == 7
+        assert thread_ids(output) == [('x', '256')], output
         run(args.tool, output, '--lower-frisk-graph', '--verify-each')
+        result = subprocess.run([*command, '--threads=128'], capture_output=True,
+                                text=True, timeout=120)
+        assert result.returncode == 0, result.stderr[-8000:]
+        assert thread_ids(output_path.read_text()) == [('x', '128')]
         result = subprocess.run([x.replace('=frisk.graph_ir', '=frisk.block_ir') for x in command],
                                 capture_output=True, text=True, timeout=120)
         assert result.returncode != 0 and 'require --input_ir=frisk.graph_ir' in result.stderr
@@ -165,6 +201,9 @@ def check_llvm(text):
                 return np.full(self.t, self.block, dtype=np.int64)
             if '@llvm.amdgcn.workgroup.id.y(' in body:
                 return np.full(self.t, self.head, dtype=np.int64)
+            if '@llvm.vector.reduce.fmaximum.' in body:
+                operands = re.search(r'@llvm\.vector\.reduce\.fmaximum\.[\w.]+\((.*)\)', body)[1]
+                return np.maximum.reduce(self.typed(operands), axis=1)
             if '@llvm.maximum.' in body:
                 operands = re.search(r'@llvm\.maximum\.[\w.]+\((.*)\)', body)[1]
                 a, b = [self.typed(x) for x in split_args(operands)]

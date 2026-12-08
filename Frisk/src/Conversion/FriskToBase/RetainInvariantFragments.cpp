@@ -171,12 +171,12 @@ static bool space(Value v, unsigned n) {
 // producer between iterations (or before its original first execution).
 // 能否证明循环执行期间，source 指向的 GM（全局内存）数据不会被修改。
 // 这是把 DMA 外提到循环外的前提：只有源数据不变，才可以只搬运一次，在后续迭代中复用。
-static bool immutableSource(Loop loop, Value source, AliasAnalysis &aa) {
+static bool immutableSource(Operation *scope, Value source, AliasAnalysis &aa) {
   bool safe = true;
   // barrier、wait、写 LDS 的 DMA 都不会改变 GM 源，可以放行。
   // 其它 op：无法获知副作用就判不安全；写操作必须能证明与 source 不别名（LDS 目标除外）。
-  loop.walk([&](Operation *op) {
-    if (!safe || op == loop.getOperation()) return;
+  scope->walk([&](Operation *op) {
+    if (!safe) return;
     if (isa<gpu::BarrierOp, WaitBufferReadyOp>(op)) return;
     // Block computed tiles (including GEMM) return fresh values; historical
     // unqualified MemWrite effects do not denote a write through an operand.
@@ -208,6 +208,63 @@ static bool immutableSource(Loop loop, Value source, AliasAnalysis &aa) {
     }
   });
   return safe;
+}
+
+// Tail peeling clones address/mask expressions. Compare their SSA trees, not
+// just the two buffer_view results. Never equate loads or mutable tile values.
+static bool equivalentInput(Value a, Value b, unsigned depth = 0) {
+  if (a == b) return true;
+  if (!a || !b || a.getType() != b.getType() || depth > 32) return false;
+  auto x = dyn_cast<OpResult>(a), y = dyn_cast<OpResult>(b);
+  if (!x || !y || x.getResultNumber() != y.getResultNumber()) return false;
+  Operation *lhs = x.getOwner(), *rhs = y.getOwner();
+  if (lhs->getNumRegions() || rhs->getNumRegions() ||
+      !isMemoryEffectFree(lhs) || !isMemoryEffectFree(rhs)) return false;
+  return OperationEquivalence::isEquivalentTo(lhs, rhs,
+      [&](Value u, Value v) { return success(equivalentInput(u, v, depth + 1)); },
+      nullptr, OperationEquivalence::IgnoreLocations);
+}
+
+struct RetainedBlockInput {
+  Loop loop;
+  scf::IfOp guard;
+  AsyncCopyGmToShmOp copy;
+  CopyOp fallback;
+  MulOp scale;
+};
+
+static bool canReuseInput(RetainedBlockInput input, Loop tail,
+                         scf::IfOp guard, AsyncCopyGmToShmOp copy,
+                         CopyOp fallback, MulOp scale, AliasAnalysis &aa) {
+  // Reuse only across the main/tail SSA handoff, not across unrelated loops
+  // whose retained-register budgets could overlap.
+  if (!tail->hasAttr("frisk.peeled_tail") || tail.getInits().empty() ||
+      input.loop->getBlock() != tail->getBlock() ||
+      !input.loop->isBeforeInBlock(tail) ||
+      !llvm::all_of(tail.getInits(), [&](Value v) {
+        return v.getDefiningOp() == input.loop.getOperation();
+      })) return false;
+  auto same = [&](Operation *a, Operation *b) {
+    return OperationEquivalence::isEquivalentTo(a, b,
+        [&](Value u, Value v) {
+          if (u == input.copy.getDst() && v == copy.getDst()) return success();
+          return success(equivalentInput(u, v));
+        }, nullptr, OperationEquivalence::IgnoreLocations);
+  };
+  if (!equivalentInput(input.guard.getCondition(), guard.getCondition()) ||
+      !same(input.copy, copy) || !same(input.fallback, fallback) ||
+      !same(input.scale, scale)) return false;
+  bool scheduled = false;
+  guard.walk([&](Operation *op) { scheduled |= hasAnyScheduleAttr(op); });
+  if (scheduled || hasAnyScheduleAttr(scale)) return false;
+  // Both loops and everything between the completed retained load and the
+  // tail must preserve its global source. This also rejects opaque calls and
+  // writes through aliases; matching coordinates alone is insufficient.
+  for (Operation *op = input.guard->getNextNode(); op; op = op->getNextNode()) {
+    if (!immutableSource(op, input.copy.getSrc(), aa)) return false;
+    if (op == tail.getOperation()) return true;
+  }
+  return false;
 }
 
 // 一个可外提的候选：循环 loop 中的一条 async_copy 及其相关计算。
@@ -366,7 +423,8 @@ public:
     // placement currently has the exact distributed budget used below.
     if (!warps || warps.size() != 2 || warps[1] != 1 || threads.getInt() % 64 ||
         warps[0] != threads.getInt() / 64) return;
-    unsigned count = 0;
+    unsigned count = 0, reused = 0;
+    SmallVector<RetainedBlockInput> retained;
     for (auto loop : f.front().getOps<Loop>()) {
       // The dynamic main loop can be empty. Its complete-tile/checked-IO
       // pair independently proves every speculative input address safe.
@@ -375,7 +433,8 @@ public:
       bool checkedDynamic = f->hasAttr("frisk.seq_len_args") &&
           loop->hasAttr("frisk.peeled_tail") && loop.hasConstantLowerBound() &&
           loop.getConstantLowerBound() == 0;
-      if ((!nonempty(loop) && !checkedDynamic) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
+      bool mayHoist = nonempty(loop) || checkedDynamic;
+      if ((!mayHoist && !loop->hasAttr("frisk.peeled_tail")) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
           !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;
       unsigned used = 0;
       SmallVector<scf::IfOp> guards;
@@ -422,8 +481,20 @@ public:
         }
         uint64_t bits = uint64_t(shape.getNumElements()) * shape.getElementTypeBitWidth();
         uint64_t divisor = uint64_t(threads.getInt()) * 32;
-        if (!valid || bits % divisor || bits / divisor > maxWords - used) continue;
+        if (!valid) continue;
         AliasAnalysis aa(f);
+        bool shared = false;
+        for (auto input : retained) {
+          if (!canReuseInput(input, loop, guard, copy, fallback, scale, aa)) continue;
+          scale.replaceAllUsesWith(input.scale.getResult());
+          scale.erase();
+          guard.erase();
+          storage.erase();
+          ++reused;
+          shared = true;
+          break;
+        }
+        if (shared || !mayHoist || bits % divisor || bits / divisor > maxWords - used) continue;
         if (!immutableSource(loop, copy.getSrc(), aa)) continue;
         llvm::SmallPtrSet<Operation *, 32> selected, visiting;
         std::function<bool(Operation *)> select = [&](Operation *op) {
@@ -444,12 +515,14 @@ public:
           if (selected.contains(&op)) op.moveBefore(loop);
         used += bits / divisor;
         ++count;
+        retained.push_back({loop, guard, copy, fallback, scale});
       }
       if (used) loop->setAttr("frisk.retained_words", IntegerAttr::get(
           IntegerType::get(&getContext(), 32), used));
     }
     llvm::errs() << "Invariant block inputs: " << count << " guarded tiles retained; budget "
                  << maxWords << " words/thread\n";
+    llvm::errs() << "Invariant tail inputs: " << reused << " tiles reuse retained values\n";
   }
 private:
   unsigned maxWords;

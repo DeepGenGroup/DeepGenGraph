@@ -1093,8 +1093,9 @@ static void foldInverseLayoutConversions(func::FuncOp kernel, LowerInfoMap &info
 // carrier in the producer's layout and convert only the loop result. Support
 // both GEMM + Add and the explicit GEMM acc recurrence, without changing their
 // respective FP grouping or requiring an Add to recover the public contract.
-// Match the legacy whole-vector writeback explicitly; do not move physical
-// memory, partial updates, extra carrier reads, or nonuniform initial values.
+// Match whole-vector copy writeback or an SSA cast/yield backedge explicitly;
+// do not move physical memory, partial updates, extra carrier reads, or
+// nonuniform initial values.
 // 优化汇总.py 第 14 项记录的“布局转换移出循环”，实际在第 6 项调用。
 //   before:  for { pv = mmac(...); s = convert(pv); O = alpha * O + s; copy(O) }
 //   after:   for { pv = mmac(...); O = alpha * O + pv; copy(O) }  然后 convert(O)
@@ -1236,24 +1237,44 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
     }
     auto copy = dyn_cast<frisk::CopyOp>(*writeback.getUsers().begin());
     Operation *yield = loop.getBody()->getTerminator();
-    if ((!(splat && splat.isSplat()) && !nativeInitial) || !copy || copy.getSrc() != writeback ||
-        copy.getDst() != carrier || copy->getBlock() != loop.getBody() ||
-        !copy->use_empty() || yield->getOperand(index) != carrier)
-      continue;
-    auto map = copy.getOffsetMap();
-    if (map.getNumInputs() || map.getNumResults() != 1 ||
-        map.getResult(0) != getAffineConstantExpr(2, kernel.getContext()))
-      continue;
+    if (!(splat && splat.isSplat()) && !nativeInitial) continue;
+    SmallVector<Value> backedgeCasts;
+    if (copy) {
+      if (copy.getSrc() != writeback || copy.getDst() != carrier ||
+          copy->getBlock() != loop.getBody() || !copy->use_empty() ||
+          yield->getOperand(index) != carrier)
+        continue;
+      auto map = copy.getOffsetMap();
+      if (map.getNumInputs() || map.getNumResults() != 1 ||
+          map.getResult(0) != getAffineConstantExpr(2, kernel.getContext()))
+        continue;
+    } else {
+      // Graph lowering uses immutable SSA states. Only representation casts
+      // may intervene, with no observer or second yielded state on this edge.
+      Value edge = writeback;
+      while (edge.hasOneUse()) {
+        auto castOp = dyn_cast<frisk::CastOp>(*edge.getUsers().begin());
+        if (!castOp || castOp->getBlock() != loop.getBody()) break;
+        auto src = dyn_cast<ShapedType>(edge.getType());
+        auto dst = dyn_cast<ShapedType>(castOp.getResult().getType());
+        if (!src || !dst || src.getShape() != dst.getShape() ||
+            src.getElementType() != dst.getElementType()) break;
+        edge = castOp.getResult();
+        backedgeCasts.push_back(edge);
+      }
+      if (!edge.hasOneUse() || *edge.getUsers().begin() != yield ||
+          yield->getOperand(index) != edge)
+        continue;
+    }
     if (llvm::any_of(carrier.getUses(), [&](OpOperand &use) {
           return use.getOwner() != (scale ? scale.getOperation() : recurrence) &&
                  !(conditional && use.getOwner() == (bypassCast ? bypassCast.getOperation()
                                                          : conditional.elseYield().getOperation())) &&
-                 use.getOwner() != copy &&
-                 use.getOwner() != yield;
+                 !(copy && (use.getOwner() == copy || use.getOwner() == yield));
         }))
       continue;
     // No carrier may be yielded in a second result with a different layout.
-    if (llvm::count(yield->getOperands(), carrier) != 1)
+    if (llvm::count(yield->getOperands(), carrier) != (copy ? 1 : 0))
       continue;
     auto [source, target] = found->second;
     auto type = cast<ShapedType>(carrier.getType());
@@ -1301,6 +1322,7 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
     for (auto &entry : infos) {
       auto &info = entry.second;
       if (info.buffer != carrier && info.buffer != writeback &&
+          !llvm::is_contained(backedgeCasts, info.buffer) &&
           !(seedCast && info.buffer == seedCast->getResult(0)) &&
           !(scale && info.buffer == scale.getResult()) &&
           !(conditionalState && info.buffer == conditionalState) &&
@@ -1334,7 +1356,7 @@ static void sinkLoopLayoutConversions(func::FuncOp kernel, LowerInfoMap &infos) 
     LowerInfo input = source;
     input.buffer = convert.getMemref();
     input.pos = LowerInfo::BufPos::In;
-    Operation *inputUser = add ? add.getOperation() : copy.getOperation();
+    Operation *inputUser = add ? add.getOperation() : *writeback.getUsers().begin();
     input.op = inputUser;
     input.convertFrom = nullptr;
     // addLowerInfo appends inference candidates; it does not overwrite an
@@ -2635,6 +2657,9 @@ struct MaskTileElement {
   Value clear;
   StringRef causalMask = "off";
   unsigned compactCount = 0, selectCount = 0;
+  Value sameTile, futureTile, wrappingTile;
+  int64_t relativeExtent = 0;
+  unsigned relativeCount = 0;
   // 计算 mask 中一个线程拥有的元素；IRMapping 仅用于本次 region 克隆。
   Value emit(ArrayRef<Value> tileIvs, Value initVector) {
     Value scalar = clear;
@@ -2650,7 +2675,28 @@ struct MaskTileElement {
 
       Value compactPredicate;
       auto triangle = causalMask != "off" ? causal_mask::match(body, /*allowPadding=*/true) : std::nullopt;
-      if (triangle) {
+      if (triangle && triangle->diagonal == 1 && relativeExtent) {
+        auto row = causal_mask::indexRange(accessIndices[0]);
+        auto col = causal_mask::indexRange(accessIndices[1]);
+        if (row && col && row->lo >= 0 && col->lo >= 0 &&
+            row->hi < relativeExtent && col->hi < relativeExtent) {
+          // Aligned origins occupy disjoint unsigned intervals. Compare the
+          // tile origins once, and compare only local coordinates per score.
+          // Preserve (qi + 1) wrapping to zero at the unsigned index maximum.
+          Value r = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), accessIndices[0]);
+          Value c = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), accessIndices[1]);
+          auto local = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, r, c);
+          local->setAttr("frisk.causal_mask_relative", rewriter.getUnitAttr());
+          Value last = rewriter.create<arith::ConstantIntOp>(loc, relativeExtent - 1, 32);
+          Value wraps = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, r, last);
+          wraps = rewriter.create<arith::AndIOp>(loc, wrappingTile, wraps);
+          Value diagonal = rewriter.create<arith::AndIOp>(loc, sameTile, local);
+          Value masked = rewriter.create<arith::OrIOp>(loc, futureTile, diagonal);
+          compactPredicate = rewriter.create<arith::OrIOp>(loc, masked, wraps);
+          ++relativeCount;
+        }
+      }
+      if (triangle && !compactPredicate) {
         auto row = causal_mask::indexRange(regionArgs[0]);
         auto col = causal_mask::indexRange(regionArgs[1]);
         auto shifted = causal_mask::combine(row,
@@ -2743,6 +2789,20 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
     MaskTileElement element{rewriter, loc,     &resultInfo, tidx,
                             resultTy, starts, body,       yieldOp,
                             addend, maskOnLhs, {}, causalMask};
+    auto triangle = causalMask != "off" ? causal_mask::match(body, /*allowPadding=*/true) : std::nullopt;
+    if (triangle && triangle->diagonal == 1 && resultTy.getRank() == 2 &&
+        resultTy.getDimSize(0) == resultTy.getDimSize(1)) {
+      int64_t extent = resultTy.getDimSize(0);
+      if (extent > 0 && extent <= INT32_MAX && llvm::isPowerOf2_64(extent) &&
+          starts.size() == 2 && causal_mask::alignedOrigin(starts[0], extent) &&
+          causal_mask::alignedOrigin(starts[1], extent)) {
+        element.relativeExtent = extent;
+        element.sameTile = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, starts[0], starts[1]);
+        element.futureTile = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, starts[0], starts[1]);
+        Value lastOrigin = rewriter.create<arith::ConstantIndexOp>(loc, -extent);
+        element.wrappingTile = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, starts[0], lastOrigin);
+      }
+    }
     auto emitMask = [&]() -> Value {
       return
         FragmentTileLoopNest(rewriter, loc, vectorShape, {"tiled", "mask_fragment"},
@@ -2784,6 +2844,7 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
     if (causalMask != "off")
       llvm::errs() << "Causal mask lowering: mode=" << causalMask
                    << ", i32-elements=" << element.compactCount
+                   << ", relative-elements=" << element.relativeCount
                    << ", direct-selects=" << element.selectCount << "\n";
     return resultVector;
 }
@@ -4781,6 +4842,7 @@ public:
     // FromThreadTile 仍有 block-tile 使用者时必须保留。
     foldThreadTilePairs(kernel);
 
+    foldIncompleteTileIO(kernel);
     eraseTriviallyDeadOps(kernel);
     promoteSingleIterationAffineFors(kernel);
     // Shared storage planning is deferred until after fragment scheduling.

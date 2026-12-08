@@ -89,8 +89,16 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
     return fail("missing running-max carrier");
   p.baseIndex = base.getArgNumber() - 1;
   auto *backedge = p.loop.getBody()->getTerminator();
-  if (backedge->getOperand(p.baseIndex) != base ||
-      llvm::count(backedge->getOperands(), base) != 1)
+  // Graph lowering carries immutable tile values through representation
+  // casts. Legacy BlockIR instead writes into a vector carrier and yields it.
+  // Match both without introducing mutation into the SSA recurrence.
+  bool ssa = peel(backedge->getOperand(p.baseIndex)) == maximum;
+  auto uniqueYield = [&](Value value) {
+    return llvm::count_if(backedge->getOperands(),
+                         [&](Value v) { return peel(v) == value; }) == 1;
+  };
+  if (ssa ? !uniqueYield(maximum) :
+      (backedge->getOperand(p.baseIndex) != base || !uniqueYield(base)))
     return fail("invalid running-max backedge");
   auto rowType = dyn_cast<VectorType>(base.getType());
   if (!rowType || rowType.getRank() != 2 || rowType.getDimSize(1) != 1 ||
@@ -114,15 +122,22 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
       else if (peel(sub.getLhs()) == p.scores) { if (p.shift) return fail("duplicate score shift"); p.shift = sub; }
       else return fail("unknown max subtraction");
     } else if (auto copy = dyn_cast<CopyOp>(u); copy && copy.getDst() == base && whole(copy)) {
+      if (ssa) return fail("mixed SSA and mutable max updates");
       if (p.maxWrite) return fail("duplicate max update"); p.maxWrite = copy;
+    } else if (ssa && (u == backedge ||
+               (isa<CastOp>(u) && peel(u->getResult(0)) == maximum &&
+                usesOnly(u->getResult(0), llvm::SmallPtrSet<Operation *, 4>{backedge})))) {
+      // The unique maximum backedge was checked above.
     } else return fail("escaped maximum");
   }
-  if (!p.diff || !p.shift || !p.maxWrite || !p.diff->hasOneUse()) return fail("incomplete max recurrence");
+  if (!p.diff || !p.shift || (!ssa && !p.maxWrite) || !p.diff->hasOneUse()) return fail("incomplete max recurrence");
   p.alpha = dyn_cast<Exp2Op>(*p.diff->getUsers().begin());
   if (!p.alpha) return fail("rescale is not exp2");
-  llvm::SmallPtrSet<Operation *, 16> baseUses{maximum, p.diff, p.maxWrite, p.loop.getBody()->getTerminator()};
+  llvm::SmallPtrSet<Operation *, 16> baseUses{maximum, p.diff};
+  if (!ssa) { baseUses.insert(p.maxWrite); baseUses.insert(backedge); }
   if (!usesOnly(base, baseUses)) return fail("escaped base state");
-  llvm::SmallPtrSet<Operation *, 8> states;
+  llvm::SmallPtrSet<void *, 8> states;
+  SmallVector<std::pair<Value, Operation *>> updates;
   for (Operation *u : p.alpha->getUsers()) {
     auto scale = dyn_cast<MulOp>(u);
     if (!scale || scale->getBlock() != p.loop.getBody() || scale.getRhs() != p.alpha)
@@ -136,18 +151,23 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
         !constant(p.loop.getInits()[state.getArgNumber() - 1])) return fail("invalid scaled state");
     CopyOp writer;
     for (Operation *use : state.getUsers()) {
-      if (use == scale || use == p.loop.getBody()->getTerminator()) continue;
+      if (use == scale || (!ssa && use == backedge)) continue;
+      if (ssa) return fail("escaped SSA state");
       auto copy = dyn_cast<CopyOp>(use);
       if (!copy || copy.getDst() != state || !whole(copy) || writer) return fail("partial or escaped state");
       writer = copy;
     }
-    if (!writer || !states.insert(writer).second) return fail("missing or duplicate state update");
-    if (backedge->getOperand(state.getArgNumber() - 1) != state ||
-        llvm::count(backedge->getOperands(), state) != 1)
+    if (!states.insert(state.getAsOpaquePointer()).second || (!ssa && !writer))
+      return fail("missing or duplicate state update");
+    Value yielded = backedge->getOperand(state.getArgNumber() - 1);
+    if (ssa ? !uniqueYield(peel(yielded)) :
+        (yielded != state || !uniqueYield(state)))
       return fail("invalid scaled-state backedge");
     // State is fed back only after its scaled version has been consumed.
-    if (!scale->isBeforeInBlock(writer)) return fail("state overwritten before rescale");
+    if (!ssa && !scale->isBeforeInBlock(writer)) return fail("state overwritten before rescale");
     p.scales.push_back(scale);
+    updates.emplace_back(peel(ssa ? yielded : writer.getSrc()),
+                         ssa ? backedge : writer.getOperation());
   }
   if (p.scales.size() < 2) return fail("missing denominator/output states");
   if (!p.shift->hasOneUse()) return fail("escaped shifted scores");
@@ -156,12 +176,11 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
   unsigned denominator = ~0u;
   SmallVector<unsigned> outputs;
   llvm::SmallPtrSet<Operation *, 16> weightUsers;
-  for (auto scale : p.scales) {
+  llvm::SmallPtrSet<Operation *, 16> weightedProducts;
+  SmallVector<Value> probabilityCasts;
+  for (auto [i, scale] : llvm::enumerate(p.scales)) {
     auto state = cast<BlockArgument>(peel(scale.getLhs()));
-    CopyOp writer;
-    for (Operation *use : state.getUsers())
-      if (auto copy = dyn_cast<CopyOp>(use); copy && copy.getDst() == state) writer = copy;
-    Value update = peel(writer.getSrc());
+    auto [update, writer] = updates[i];
     auto add = update.getDefiningOp<AddOp>();
     Value increment;
     if (add) {
@@ -176,6 +195,10 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
           (add ? !constant(gemm.getAcc()) : peel(gemm.getAcc()) != scale))
         return fail("output is not a weighted PV recurrence");
       weightUsers.insert(probabilities);
+      weightedProducts.insert(gemm);
+      probabilityCasts.push_back(probabilities.getResult());
+      if (add && !usesOnly(gemm, llvm::SmallPtrSet<Operation *, 4>{add}))
+        return fail("weighted product escapes accumulation");
       outputs.push_back(state.getArgNumber() - 1);
     } else {
       if (!add || !increment.getDefiningOp<AllocBufferOp>() || denominator != ~0u)
@@ -198,6 +221,10 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
   }
   if (denominator == ~0u || outputs.empty() || !usesOnly(weights, weightUsers))
     return fail("incomplete or escaped weighted recurrence");
+  for (Value probabilities : probabilityCasts)
+    for (OpOperand &use : probabilities.getUses())
+      if (!weightedProducts.contains(use.getOwner()) || use.getOperandNumber() != 0)
+        return fail("converted weights escape weighted recurrence");
   llvm::SmallPtrSet<Operation *, 8> normalizers;
   for (unsigned index : outputs) {
     Value result = p.loop.getResult(index);
@@ -251,7 +278,22 @@ void uniformAttrs(scf::IfOp op, bool block, OpBuilder &b) {
   op->setAttr("frisk.lazy_rebase", b.getUnitAttr());
   op->setAttr("frisk.block_tile_if", b.getUnitAttr());
 }
-void apply(Plan &p, float threshold) {
+void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
+  // match() proves the complete recurrence, including *all* observers of the
+  // weights, running maximum, denominator and unnormalized output. A NaN
+  // score survives subtraction/exp2 and poisons the row's sum. The sum remains
+  // NaN through either lazy branch (multiply/add or forwarding) and every
+  // subsequent iteration, so final output/denominator is NaN regardless of
+  // whether the peak propagated it. The maximum itself is never observable.
+  // All-masked rows and infinities keep their arithmetic behavior; this is not
+  // an nnan/ninf assumption and must not add those fast-math flags.
+  // Lazy rebasing already permits approximate finite arithmetic: ignoring a
+  // NaN row's peak can change a wave's rebase vote and hence rounding in other
+  // rows. Keep this elimination within that existing approximate transform.
+  if (eliminateNaNGuards && p.peak->hasAttr("frisk.nan_propagate")) {
+    p.peak->removeAttr("frisk.nan_propagate");
+    llvm::errs() << "Whole softmax NaN elimination: row-max=1, propagation=denominator\n";
+  }
   auto loc = p.maximum.getLoc();
   Value base = p.loop.getRegionIterArgs()[p.baseIndex];
   Type row = base.getType();
@@ -323,7 +365,9 @@ void apply(Plan &p, float threshold) {
   for (auto [i, scale] : llvm::enumerate(p.scales)) {
     scale.replaceAllUsesWith(branch.getResult(i + 1)); scale.erase();
   }
-  p.maxWrite.getSrcMutable().assign(branch.getResults().back());
+  // Preserve either the SSA cast/yield boundary or the legacy copy writer.
+  // The subtraction users are erased immediately below.
+  p.maximum.replaceAllUsesWith(branch.getResults().back());
   p.shift.erase(); p.alpha.erase(); p.diff.erase(); p.maximum.erase();
 }
 class BlockLazySoftmaxBasePass : public PassWrapper<BlockLazySoftmaxBasePass, OperationPass<func::FuncOp>> {
@@ -333,6 +377,8 @@ public:
   BlockLazySoftmaxBasePass(float t) { threshold = t; }
   BlockLazySoftmaxBasePass(const BlockLazySoftmaxBasePass &p) : PassWrapper(p) {}
   Option<float> threshold{*this, "threshold", llvm::cl::init(8.0f)};
+  Option<bool> eliminateNaNGuards{*this, "eliminate-nan-guards", llvm::cl::init(true),
+      llvm::cl::desc("Eliminate redundant peak NaN guards after proving the complete normalized recurrence")};
   StringRef getArgument() const final { return "frisk-block-lazy-softmax-base"; }
   StringRef getDescription() const final { return "Delay annotated online-softmax rebasing after attention tiling"; }
   void getDependentDialects(DialectRegistry &r) const override {
@@ -373,7 +419,7 @@ public:
         llvm::errs() << "Block lazy softmax base: skipped, " << why << '\n'; continue;
       }
       unsigned states = p.scales.size();
-      apply(p, threshold);
+      apply(p, threshold, eliminateNaNGuards);
       // The replaced -inf/zero initializers are logical computed tiles with
       // conservative memref read effects. Generic DCE cannot remove them;
       // leaving them behind would introduce unanchored layout components.

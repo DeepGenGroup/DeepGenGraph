@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseSet.h"
@@ -39,7 +40,8 @@ unsigned classify(Operation *op, const LocalReductionOptions &options) {
   using O = LocalReductionOptions;
   unsigned kind = llvm::StringSwitch<unsigned>(op->getName().getStringRef())
       .Case("arith.addf", O::Add).Case("arith.mulf", O::Mul)
-      .Case("arith.minnumf", O::Min).Case("arith.maxnumf", O::Max).Default(0);
+      .Case("arith.minnumf", O::Min).Case("arith.minimumf", O::Min)
+      .Case("arith.maxnumf", O::Max).Case("arith.maximumf", O::Max).Default(0);
   if (!(kind & options.operations)) return 0;
   if (!options.approximate) {
     auto attr = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
@@ -108,15 +110,43 @@ unsigned rewrite(Operation *root, const LocalReductionOptions &options,
   std::reverse(positions.begin(), positions.end());
   if (leaves.size() < options.minInputs) return 0;
 
+  // Factor NaN propagation out of a local minimum/maximum reduction. Otherwise
+  // LLVM's SLP pass folds even a split tree into vector.reduce.fmaximum, which
+  // older AMD targets expand to a serial max/ordered-compare/select per input.
+  // Only the internal, guarded numeric path gets nnan. Keep maximum/minimum
+  // (not maxnum/minnum or nsz), so signed-zero ordering is still required.
+  bool guardNaNs = isa<arith::MaximumFOp, arith::MinimumFOp>(root);
+  Value ordered;
+  if (guardNaNs) {
+    for (unsigned i = 0; i < leaves.size(); ++i) {
+      OpBuilder builder(positions[i]);
+      if (leaves[i].getDefiningOp() == positions[i])
+        builder.setInsertionPointAfter(positions[i]);
+      // The check and the numeric path must observe the same value even when
+      // an input is undef. Freezing poison is a valid refinement too.
+      leaves[i] = builder.create<LLVM::FreezeOp>(root->getLoc(), leaves[i]);
+    }
+    for (unsigned i = 0; i < leaves.size(); i += 2) {
+      unsigned j = std::min<unsigned>(i + 1, leaves.size() - 1);
+      OpBuilder builder(positions[j]);
+      Value pair = builder.create<arith::CmpFOp>(root->getLoc(),
+          arith::CmpFPredicate::ORD, leaves[i], leaves[j]);
+      ordered = ordered ? builder.create<arith::AndIOp>(root->getLoc(), ordered, pair)
+                       : pair;
+    }
+  }
+
   auto emit = [&](Value lhs, Value rhs, Operation *before) {
     OpBuilder builder(before);
     OperationState state(before->getLoc(), root->getName());
     state.addOperands({lhs, rhs});
     state.addTypes(lhs.getType());
     // Permission was checked on every original node. Do not carry assumptions
-    // such as nnan/ninf onto newly regrouped partial sums/products.
+    // onto regrouped sums/products. For guarded min/max, a NaN can poison only
+    // this numeric path: the final select then returns a quiet NaN instead.
     state.addAttribute("fastmath", arith::FastMathFlagsAttr::get(
-        builder.getContext(), arith::FastMathFlags::none));
+        builder.getContext(), guardNaNs ? arith::FastMathFlags::nnan
+                                       : arith::FastMathFlags::none));
     state.addAttribute(Rewritten, builder.getUnitAttr());
     return builder.create(state)->getResult(0);
   };
@@ -132,7 +162,16 @@ unsigned rewrite(Operation *root, const LocalReductionOptions &options,
                     : emit(partials[i], partials[i + 1], root));
     partials = std::move(next);
   }
-  root->getResult(0).replaceAllUsesWith(partials.front());
+  Value result = partials.front();
+  if (guardNaNs) {
+    OpBuilder builder(root);
+    auto type = cast<FloatType>(result.getType());
+    Value nan = builder.create<arith::ConstantOp>(root->getLoc(),
+        FloatAttr::get(type, llvm::APFloat::getQNaN(type.getFloatSemantics())));
+    result = builder.create<arith::SelectOp>(root->getLoc(), ordered, result, nan);
+    result.getDefiningOp()->setAttr("frisk.nan_guard", builder.getUnitAttr());
+  }
+  root->getResult(0).replaceAllUsesWith(result);
   for (Operation *op : chain) {
     live.erase(op);
     if (op != current || !seed) op->erase();
@@ -211,7 +250,7 @@ public:
     return "Split tagged scalar thread reductions into fixed-count chains";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect>();
+    registry.insert<arith::ArithDialect, LLVM::LLVMDialect>();
   }
 
 private:
@@ -257,7 +296,8 @@ public:
     return "Split local reduction chains and defer loop-carried lane sums";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, gpu::GPUDialect, vector::VectorDialect>();
+    registry.insert<arith::ArithDialect, gpu::GPUDialect, vector::VectorDialect,
+                    LLVM::LLVMDialect>();
   }
 
 private:

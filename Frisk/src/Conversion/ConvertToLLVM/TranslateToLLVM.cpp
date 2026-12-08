@@ -23,6 +23,7 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <optional>
 #include <regex>
 #include <string>
@@ -61,6 +62,79 @@
 
 namespace mlir::frisk{
 using namespace llvm;
+
+// SLP packs all/any predicates into tiny integers. On wave64 this turns
+// naturally scalar lane masks into per-lane cndmask/shift/or work. Recover the
+// original comparisons, including shuffles of signed/unsigned bounds checks.
+// Keep poison shuffle lanes and arbitrary bit masks on the generic path.
+static bool collectGuardComparisons(
+    llvm::Value *value, unsigned lane,
+    SmallVectorImpl<std::pair<CmpInst *, unsigned>> &comparisons,
+    unsigned depth = 0) {
+  if (depth > 16) return false;
+  if (auto *shuffle = dyn_cast<ShuffleVectorInst>(value)) {
+    int index = shuffle->getMaskValue(lane);
+    if (index < 0) return false;
+    unsigned width = cast<llvm::FixedVectorType>(shuffle->getOperand(0)->getType())
+                         ->getNumElements();
+    return collectGuardComparisons(shuffle->getOperand(index >= int(width)),
+                                   index % width, comparisons, depth + 1);
+  }
+  auto *compare = dyn_cast<CmpInst>(value);
+  if (!compare || (!isa<ICmpInst>(compare) &&
+      compare->getPredicate() != CmpInst::FCMP_ORD &&
+      compare->getPredicate() != CmpInst::FCMP_UNO)) return false;
+  comparisons.emplace_back(compare, lane);
+  return true;
+}
+
+void scalarizeVectorGuards(llvm::Module &module) {
+  unsigned nanGroups = 0, integerGroups = 0;
+  for (Function &function : module) {
+    if (function.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+        function.hasFnAttribute(llvm::Attribute::StrictFP)) continue;
+    for (BasicBlock &block : function)
+      for (Instruction &inst : make_early_inc_range(block)) {
+        auto *test = dyn_cast<ICmpInst>(&inst);
+        if (!test || !test->isEquality()) continue;
+        auto *pack = dyn_cast<BitCastInst>(test->getOperand(0));
+        auto *constant = dyn_cast<ConstantInt>(test->getOperand(1));
+        if (!pack || !pack->hasOneUse() || !constant ||
+            (!constant->isZero() && !constant->isMinusOne())) continue;
+        auto *type = dyn_cast<llvm::FixedVectorType>(pack->getSrcTy());
+        if (!type || !type->getElementType()->isIntegerTy(1) ||
+            type->getNumElements() < 2 || type->getNumElements() > 64) continue;
+        SmallVector<std::pair<CmpInst *, unsigned>> comparisons;
+        bool supported = true;
+        for (unsigned i = 0; i < type->getNumElements(); ++i)
+          supported &= collectGuardComparisons(pack->getOperand(0), i, comparisons);
+        if (!supported) continue;
+        // bitcast(vXi1) == 0 is !any(v); == -1 is all(v). With only
+        // these two constants the result is independent of bit endianness.
+        IRBuilder<> builder(test);
+        builder.SetCurrentDebugLocation(test->getDebugLoc());
+        bool all = constant->isMinusOne(), integer = false;
+        llvm::Value *reduced = builder.getInt1(all);
+        for (auto [compare, lane] : comparisons) {
+          llvm::Value *lhs = builder.CreateExtractElement(compare->getOperand(0), lane);
+          llvm::Value *rhs = builder.CreateExtractElement(compare->getOperand(1), lane);
+          llvm::Value *pair = builder.CreateCmp(compare->getPredicate(), lhs, rhs,
+                                              "guard.pair");
+          integer |= isa<ICmpInst>(compare);
+          reduced = all ? builder.CreateAnd(reduced, pair, "guard.all")
+                        : builder.CreateOr(reduced, pair, "guard.any");
+        }
+        if ((test->getPredicate() == CmpInst::ICMP_EQ) != all)
+          reduced = builder.CreateNot(reduced, "guard.test");
+        test->replaceAllUsesWith(reduced);
+        test->eraseFromParent();
+        RecursivelyDeleteTriviallyDeadInstructions(pack);
+        ++(integer ? integerGroups : nanGroups);
+      }
+  }
+  if (nanGroups) llvm::errs() << "Scalar NaN guards: " << nanGroups << " groups\n";
+  if (integerGroups) llvm::errs() << "Scalar integer guards: " << integerGroups << " groups\n";
+}
 
 void canonicalizeLLVMExport(llvm::Module &module) {
   LoopAnalysisManager loops;
@@ -397,12 +471,18 @@ threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
   return bounds;
 }
 
-std::optional<std::pair<llvm::Value *, uint32_t>>
+struct DMAWindow {
+  llvm::Value *base;
+  llvm::Value *offset;
+  uint32_t capacity;
+};
+
+std::optional<DMAWindow>
 boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
                  const llvm::DataLayout &layout, llvm::IRBuilder<> &builder) {
   llvm::Value *base = source;
-  uint64_t maximum = 0;
-  llvm::SmallVector<std::pair<llvm::Value *, llvm::APInt>> uniformTerms;
+  uint64_t maximum = 0, constantOffset = 0;
+  llvm::SmallVector<std::pair<llvm::Value *, llvm::APInt>> uniformTerms, localTerms;
   auto uniform = [&](llvm::Value *v) {
     llvm::SmallPtrSet<llvm::Value *, 32> seen;
     return uniformDMAValue(v, loops, seen);
@@ -410,16 +490,26 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
   std::function<bool(llvm::Value *, llvm::APInt, unsigned)> collect =
       [&](llvm::Value *index, llvm::APInt scale, unsigned depth) {
     if (depth > 32) return false;
-    if (uniform(index)) {
-      uniformTerms.emplace_back(index, scale);
-      return true;
+    // Small packet constants belong in the bounded offset, not in a new
+    // 64-bit descriptor base for every packet. Large/negative constants stay
+    // in the uniform base, preserving the original full-width addressing.
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(index);
+        constant && !constant->getValue().isNegative() && !scale.isNegative()) {
+      auto product = constant->getValue().zextOrTrunc(128) * scale.zext(128);
+      if (product.ule(UINT32_MAX - maximum - width)) {
+        maximum += product.getZExtValue();
+        constantOffset += product.getZExtValue();
+        return true;
+      }
     }
     // Only split 64-bit additions: distributing through a narrow index's
     // sign extension would change wrapping/sign semantics. All arithmetic
     // here is modulo the pointer index width, just like the original GEP.
     if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(index);
-        add && add->getOpcode() == llvm::Instruction::Add &&
-        add->getType()->isIntegerTy(64))
+        add && add->getType()->isIntegerTy(64) &&
+        (add->getOpcode() == llvm::Instruction::Add ||
+         (add->getOpcode() == llvm::Instruction::Or &&
+          llvm::cast<llvm::PossiblyDisjointInst>(add)->isDisjoint())))
       return collect(add->getOperand(0), scale, depth + 1) &&
              collect(add->getOperand(1), scale, depth + 1);
     // Element-size scaling may wrap an already merged uniform/lane sum.
@@ -431,6 +521,10 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
       if (factor && binary->getOpcode() == llvm::Instruction::Shl &&
           factor->getValue().ult(64))
         return collect(binary->getOperand(0), scale.shl(factor->getZExtValue()), depth + 1);
+    }
+    if (uniform(index)) {
+      uniformTerms.emplace_back(index, scale);
+      return true;
     }
     auto range = llvm::computeConstantRangeIncludingKnownBits(
         index, true, llvm::SimplifyQuery(layout));
@@ -444,10 +538,13 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
     llvm::APInt product = high.zextOrTrunc(128) * scale.zext(128);
     if (product.ugt(UINT32_MAX - maximum - width)) return false;
     maximum += product.getZExtValue();
+    localTerms.emplace_back(index, scale);
     return true;
   };
   for (unsigned depth = 0; depth < 32; ++depth) {
-    if (uniform(base)) {
+    // Also inspect uniform GEPs: their indices may contain per-packet
+    // constants (including disjoint ORs) that should share the tile base.
+    if (!llvm::isa<llvm::GEPOperator>(base) && uniform(base)) {
       llvm::Value *offset = builder.getInt64(0);
       for (auto &[index, scale] : uniformTerms) {
         auto *term = builder.CreateSExtOrTrunc(index, builder.getInt64Ty());
@@ -455,10 +552,21 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
             llvm::ConstantInt::get(builder.getContext(), scale)));
       }
       base = builder.CreateGEP(builder.getInt8Ty(), base, offset, "dma.window.base");
+      // Keep the proven decomposition instead of reconstructing the local
+      // offset as ptrtoint(source)-ptrtoint(base). After LLVM reassociation,
+      // scaled/disjoint-OR source expressions can hide the cancellation of
+      // the loop IV and tensor strides. That leaves add/sub pairs and extra
+      // inductions in every DMA packet in the hot loop.
+      llvm::Value *local = builder.getInt32(constantOffset);
+      for (auto &[index, scale] : localTerms) {
+        auto *term = builder.CreateSExtOrTrunc(index, builder.getInt32Ty());
+        local = builder.CreateAdd(local, builder.CreateMul(term,
+            builder.getInt32(scale.getZExtValue())), "dma.window.offset");
+      }
       // A common power-of-two capacity lets packets in the same logical tile
       // share a descriptor. Only actual requested packets need be in bounds.
       uint64_t capacity = llvm::PowerOf2Ceil(maximum + width);
-      return std::pair<llvm::Value *, uint32_t>{base,
+      return DMAWindow{base, local,
           uint32_t(std::min<uint64_t>(capacity, UINT32_MAX))};
     }
     auto *gep = llvm::dyn_cast<llvm::GEPOperator>(base);
@@ -469,6 +577,7 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
     uint64_t next = constant.getZExtValue();
     if (next > UINT32_MAX - maximum - width) return {};
     maximum += next;
+    constantOffset += next;
     for (auto &[index, scale] : variables)
       if (!collect(index, scale, 0)) return {};
     base = gep->getPointerOperand();
@@ -515,23 +624,23 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     b.SetCurrentDebugLocation(call->getDebugLoc());
     auto *i32 = b.getInt32Ty();
     auto *v4i32 = llvm::FixedVectorType::get(i32, 4);
-    std::optional<std::pair<llvm::Value *, uint32_t>> window;
+    std::optional<DMAWindow> window;
     if (!dynamicBytesPerSeq.empty()) {
       llvm::DominatorTree dominators(*call->getFunction());
       llvm::LoopInfo loops(dominators);
       window = boundedDMAWindow(source, width->getZExtValue(), loops, module.getDataLayout(), b);
       window ? ++rebased : ++guarded;
     }
-    auto *baseBits = b.CreatePtrToInt(window ? window->first : base, b.getInt64Ty());
-    auto *srcBits = b.CreatePtrToInt(source, b.getInt64Ty());
-    auto *byteOffset = b.CreateTrunc(b.CreateSub(srcBits, baseBits), i32, "dma.buffer.offset");
+    auto *baseBits = b.CreatePtrToInt(window ? window->base : base, b.getInt64Ty());
+    auto *byteOffset = window ? window->offset : b.CreateTrunc(
+        b.CreateSub(b.CreatePtrToInt(source, b.getInt64Ty()), baseBits),
+        i32, "dma.buffer.offset");
     llvm::Value *rsrc = llvm::PoisonValue::get(v4i32);
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(baseBits, i32), uint64_t(0));
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(b.CreateLShr(baseBits, 32), i32), 1);
-    llvm::Value *byteRange;
-    if (window) {
-      byteRange = b.getInt32(window->second);
-    } else if (!dynamicBytesPerSeq.empty()) {
+
+    llvm::Value *byteRange = b.getInt32(window ? window->capacity : sourceBytes);
+    if (!window && !dynamicBytesPerSeq.empty()) {
       auto *function = call->getFunction();
       if (arg >= 3 || function->arg_size() != 6 ||
           !function->getArg(4)->getType()->isIntegerTy(64) ||
@@ -832,6 +941,7 @@ void legalizeLLVMTextForLegacyLLVM(std::string &text) {
 }
 
 static void printLLVM22CompatibleIR(Module &module, raw_ostream &os) {
+  scalarizeVectorGuards(module);
   protectAsyncDMASourceAddresses(module);
   lowerWideAsyncDMAToHCU(module);
   std::string text;

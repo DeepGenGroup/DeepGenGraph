@@ -206,15 +206,32 @@ def main():
                          '--frisk-op-fuse=allow-reassociation=true',
                          '--convert-friskbase-to-thread')
             assert ('"loop_result"' in fused_log) == (factor_shape == '32x1'), fused_log[-6000:]
-        print('PASS legacy/fused row-scaled loop layout sinking in both orders; column-scale fallback')
+            ssa = source.replace(
+                '    frisk.copy %next to %acc [affine_map<() -> (2)>] : memref<32x32xf32>, vector<32x32xf32>\n'
+                '    affine.yield %acc : vector<32x32xf32>',
+                '    %edge = frisk.cast %next : memref<32x32xf32> -> vector<32x32xf32>\n'
+                '    affine.yield %edge : vector<32x32xf32>')
+            for fuse in (False, True):
+                passes = (['--frisk-op-fuse=allow-reassociation=true'] if fuse else [])
+                _, ssa_log = run(directory, f'ssa-{reverse}-{factor_shape}-{fuse}', ssa,
+                                 *passes, '--convert-friskbase-to-thread')
+                assert ('"loop_result"' in ssa_log) == (factor_shape == '32x1'), ssa_log[-6000:]
+            # An additional old-state observer cannot adopt the native layout.
+            observed = 'module {\nfunc.func private @observe(vector<32x32xf32>)\n' + ssa.replace(
+                '    %next =', '    func.call @observe(%acc) : (vector<32x32xf32>) -> ()\n'
+                '    %next =') + '\n}'
+            _, rejected = run(directory, f'observed-{reverse}-{factor_shape}', observed,
+                              '--convert-friskbase-to-thread')
+            assert '"loop_result"' not in rejected, rejected[-6000:]
+        print('PASS copy/SSA and fused row-scaled loop layout sinking; column-scale/extra-read fallback')
 
-        attention, _ = run(directory, "attention", (HERE / "test_friskBaseDebug.mlir").read_text(),
+        attention, _ = run(directory, "attention", (HERE.parent / "test_friskBaseDebug.mlir").read_text(),
                            "--convert-friskbase-to-thread", "--finalize-thread-tiling",
                            "--frisk-frag-ir-reorder", "--lower-frisk-fragments")
         assert 'frisk.layout_role = "wmmaC"' in attention
         assert not re.search(r"frisk\.(?:to_threadTile|from_threadTile|convert_layout)\b", attention)
         fused_attention, _ = run(directory, "fused-attention",
-                           (HERE / "test_friskBaseDebug.mlir").read_text(),
+                           (HERE.parent / "test_friskBaseDebug.mlir").read_text(),
                            "--frisk-op-fuse=allow-reassociation=true",
                            "--convert-friskbase-to-thread", "--finalize-thread-tiling",
                            "--frisk-frag-ir-reorder", "--lower-frisk-fragments")

@@ -137,7 +137,8 @@ class Compiler:
         raise CompileError(f"{self.kernel.filename}:{line}:{col + 1}: {message}\n"
                            f"  {excerpt}\n  {' ' * col}^")
 
-    def build(self):
+    def signature(self):
+        """Validate the declaration and collect metadata without visiting the body."""
         args = self.tree.args
         if args.vararg or args.kwarg or args.kwonlyargs or args.defaults or args.posonlyargs:
             self.error("kernel parameters must be positional named arguments without defaults", self.tree)
@@ -161,6 +162,10 @@ class Compiler:
             role = f" {{frisk.shared_role = {quote(typ.role)}}}" if isinstance(typ, ty.BufferType) and typ.role else ""
             declarations.append(f"{name}: {typ}{role}")
         attributes, metadata, symbols = self.function_metadata()
+        return declarations, attributes, metadata, symbols
+
+    def build(self):
+        declarations, attributes, metadata, symbols = self.signature()
         self.statements(self.tree.body)
         if not self.returned:
             self.builder.line("return", location=True)

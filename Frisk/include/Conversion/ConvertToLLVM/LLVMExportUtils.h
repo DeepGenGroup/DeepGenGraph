@@ -38,6 +38,11 @@ void prepareRegisterMMAForLLVM(llvm::Module &module);
 /// EarlyCSE/InstCombine cleanup only; no fragment or LDS scheduling.
 void canonicalizeLLVMExport(llvm::Module &module);
 
+/// Keep all/any NaN and integer bounds predicates in scalar i1 form for GPU export.
+/// Undo targetless SLP's vector-i1 bit packing after the final host optimizer;
+/// AMDGPU can then retain the comparisons/combines in wave predicate registers.
+void scalarizeVectorGuards(llvm::Module &module);
+
 /// Pin each complete global-to-LDS DMA source address before final export.
 /// Prevent backend source-offset folding from also shifting the LDS address.
 /// Retains DMA and synchronization; safe to call repeatedly.

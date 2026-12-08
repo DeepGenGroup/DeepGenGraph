@@ -272,6 +272,29 @@ def main():
     assert result.count('scf.if') == source.count('scf.if') == 1
     assert run(result, SOFT+'pv') == result
     export(result)
+    # Dynamic full-tile IO has a workgroup-uniform outer branch containing
+    # checked loads, shared stores and a readiness barrier. Keep the branch
+    # intact while sinking register softmax packets across its reconvergence.
+    def dynamic_io(capture=False):
+        return checked_tail(capture=capture).replace('%loaded = scf.if',
+            'scf.if %condition {\n      %loaded = scf.if').replace(
+            'vector.store %loaded, %sm[%i] : memref<64xf16, 3>, vector<4xf16>',
+            'vector.store %loaded, %sm[%i] : memref<64xf16, 3>, vector<4xf16>\n'
+            'gpu.barrier\n      } {frisk.full_tile_io}')
+    source = run(dynamic_io())
+    result = run(source, SOFT+'pv')
+    assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
+    assert result.index('gpu.barrier') < result.index('math.exp2')
+    assert result.count('scf.if') == source.count('scf.if') == 2
+    assert result.count('gpu.shuffle') == source.count('gpu.shuffle') == 1
+    assert run(result, SOFT+'pv') == result
+    export(result)
+    for blocked in (dynamic_io(capture=True),
+                    dynamic_io().replace('{frisk.full_tile_io}', ''),
+                    dynamic_io().replace('gpu.barrier', 'func.call @unknown() : () -> ()'),
+                    dynamic_io().replace('%condition = arith.cmpi eq, %i, %i : index',
+                        '%tid = gpu.thread_id x\n%condition = arith.cmpi eq, %tid, %i : index')):
+        assert run(blocked, SOFT+'pv') == run(blocked)
     # Unknown nested effects, captured moving values and hard guards must
     # not be bypassed; unrecognized collectives keep their original position.
     for source in (checked_tail(capture=True),

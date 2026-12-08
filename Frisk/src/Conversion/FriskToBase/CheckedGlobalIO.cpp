@@ -448,6 +448,49 @@ bool completeLoopTile(Value origin, Value limit, int64_t extent) {
   return false;
 }
 
+// The peeled interval [floor(max(limit, 0)/step)*step, max(limit, 0))
+// contains at most one, necessarily incomplete tile. Prove the relation from
+// SSA bounds rather than trusting a peeled-tail marker. A causal min with a
+// different limiting dimension is insufficient: KV may still have a full
+// physical tile even when the causal loop ends partway through it.
+bool incompleteLoopTile(Value origin, Value limit, int64_t extent) {
+  auto loop = affine::getForInductionVarOwner(origin);
+  if (!loop || extent <= 0 || extent != loop.getStepAsInt()) return false;
+  auto identityOperand = [](AffineMap map, ValueRange operands) -> Value {
+    if (map.getNumResults() != 1 || operands.size() != 1) return {};
+    auto x = map.getNumDims() ? getAffineDimExpr(0, map.getContext())
+                              : getAffineSymbolExpr(0, map.getContext());
+    return map.getResult(0) == x ? operands.front() : Value{};
+  };
+  Value low = identityOperand(loop.getLowerBoundMap(), loop.getLowerBoundOperands());
+  Value end = identityOperand(loop.getUpperBoundMap(), loop.getUpperBoundOperands());
+  if (!low || !end) return false;
+  auto rounded = low.getDefiningOp<affine::AffineApplyOp>();
+  if (!rounded || rounded.getMapOperands().size() != 1 ||
+      rounded.getMapOperands().front() != end ||
+      rounded.getAffineMap().getNumResults() != 1) return false;
+  auto map = rounded.getAffineMap();
+  auto x = map.getNumDims() ? getAffineDimExpr(0, map.getContext())
+                            : getAffineSymbolExpr(0, map.getContext());
+  if (map.getResult(0) != x.floorDiv(extent) * extent) return false;
+  auto clamped = end.getDefiningOp<arith::MaxSIOp>();
+  APInt zero;
+  if (!clamped || !matchPattern(clamped.getRhs(), m_ConstantInt(&zero)) ||
+      !zero.isZero()) return false;
+  Value length = clamped.getLhs();
+  if (auto minimum = length.getDefiningOp<affine::AffineMinOp>())
+    length = identityOperand(minimum.getAffineMap(), minimum.getMapOperands());
+  return length == limit;
+}
+
+bool cannotFillCopyTile(CopyOp copy) {
+  auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
+  if (!mask) return false;
+  auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+  return incompleteLoopTile(mask.getRowOrigin(), mask.getRowLimit(), shape[0]) ||
+         incompleteLoopTile(mask.getColOrigin(), mask.getColLimit(), shape[1]);
+}
+
 bool sameOrigin(ArrayRef<OriginTerm> terms, Value value) {
   SmallVector<Value> operands;
   auto *ctx = value.getContext();
@@ -857,31 +900,56 @@ bool foldScoreMask(MaskOp mask, bool bypassZeroAdd, unsigned &bypassed) {
   auto yield = dyn_cast<MaskYieldOp>(body.getTerminator());
   if (!yield || yield->getNumOperands() != 1) return false;
   Value selected = yield->getOperand(0);
-  while (auto select = selected.getDefiningOp<arith::SelectOp>()) {
-    auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  while (true) {
+    Value condition, onTrue, onFalse;
+    if (auto select = selected.getDefiningOp<arith::SelectOp>()) {
+      condition = select.getCondition();
+      onTrue = select.getTrueValue(); onFalse = select.getFalseValue();
+    } else if (auto branch = selected.getDefiningOp<scf::IfOp>()) {
+      // GraphIR's if_value may lower to a scalar if instead of select. Only
+      // accept forwarding arms: no speculative computation or side effects.
+      if (branch.getNumResults() != 1 || branch.getElseRegion().empty() ||
+          !llvm::hasSingleElement(branch.getThenRegion().front()) ||
+          !llvm::hasSingleElement(branch.getElseRegion().front())) return false;
+      condition = branch.getCondition();
+      onTrue = branch.thenYield().getOperand(0);
+      onFalse = branch.elseYield().getOperand(0);
+    } else break;
+    auto cmp = condition.getDefiningOp<arith::CmpIOp>();
     if (!cmp) return false;
-    auto a = bounds.value(cmp.getLhs()), b = bounds.value(cmp.getRhs());
-    if (!a || !b) return false;
     std::optional<bool> truth;
-    switch (cmp.getPredicate()) {
-    case arith::CmpIPredicate::uge:
-      if (a->low < 0 || b->low < 0) break;
-      [[fallthrough]];
-    case arith::CmpIPredicate::sge:
-      if (a->low >= b->high) truth = true;
-      else if (a->high < b->low) truth = false;
-      break;
-    case arith::CmpIPredicate::ult:
-      if (a->low < 0 || b->low < 0) break;
-      [[fallthrough]];
-    case arith::CmpIPredicate::slt:
-      if (a->high < b->low) truth = true;
-      else if (a->low >= b->high) truth = false;
-      break;
-    default: break;
+    // Intervals cannot express the correlation between a dynamic key length
+    // and its rounded loop bound. Reuse the IO proof for a padding-only mask;
+    // it deliberately rejects the peeled tail and unrelated length values.
+    if (type.getRank() == 2 && body.getNumArguments() == 2 &&
+        cmp.getLhs() == body.getArgument(1) &&
+        completeLoopTile(mask.getStarts()[1], cmp.getRhs(), type.getDimSize(1))) {
+      if (cmp.getPredicate() == arith::CmpIPredicate::uge) truth = false;
+      if (cmp.getPredicate() == arith::CmpIPredicate::ult) truth = true;
+    }
+    if (!truth.has_value()) {
+      auto a = bounds.value(cmp.getLhs()), b = bounds.value(cmp.getRhs());
+      if (!a || !b) return false;
+      switch (cmp.getPredicate()) {
+      case arith::CmpIPredicate::uge:
+        if (a->low < 0 || b->low < 0) break;
+        [[fallthrough]];
+      case arith::CmpIPredicate::sge:
+        if (a->low >= b->high) truth = true;
+        else if (a->high < b->low) truth = false;
+        break;
+      case arith::CmpIPredicate::ult:
+        if (a->low < 0 || b->low < 0) break;
+        [[fallthrough]];
+      case arith::CmpIPredicate::slt:
+        if (a->high < b->low) truth = true;
+        else if (a->low >= b->high) truth = false;
+        break;
+      default: break;
+      }
     }
     if (!truth) return false;
-    selected = *truth ? select.getTrueValue() : select.getFalseValue();
+    selected = *truth ? onTrue : onFalse;
   }
   auto constant = selected.getDefiningOp<arith::ConstantOp>();
   if (!constant || !isa<FloatAttr, IntegerAttr>(constant.getValue())) return false;
@@ -959,10 +1027,11 @@ struct SpecializeBlockIOPass
     SmallVector<MaskOp> scores;
     kernel.walk([&](CopyOp copy) { if (copy.getMask()) copies.push_back(copy); });
     kernel.walk([&](MaskOp mask) { scores.push_back(mask); });
-    unsigned removed = 0, split = 0, folded = 0, bypassed = 0, padding = 0;
+    unsigned removed = 0, split = 0, folded = 0, bypassed = 0, padding = 0, partial = 0;
     for (auto copy : copies) {
       if (canOmitCopyMask(copy)) { clearMask(copy); ++removed; continue; }
       if (copy->hasAttr("frisk.tail_copy")) continue;
+      bool incomplete = cannotFillCopyTile(copy);
       OpBuilder b(copy);
       Value complete = fullCopyCondition(copy, b);
       if (!complete) continue;
@@ -973,6 +1042,13 @@ struct SpecializeBlockIOPass
       branch->setAttr("frisk.block_uniform", b.getBoolAttr(true));
       branch->setAttr("frisk.wave_uniform", b.getBoolAttr(true));
       branch->setAttr("frisk.full_tile_io", b.getUnitAttr());
+      if (incomplete) {
+        // Keep the alternative through shared-layout planning: deleting it
+        // now can change the synchronous fallback's physical layout and make
+        // its inverse addressing much more expensive. Fold after tiling.
+        branch->setAttr("frisk.incomplete_tile_io", b.getUnitAttr());
+        ++partial;
+      }
       b.setInsertionPointToStart(&branch.getThenRegion().front());
       auto fast = cast<CopyOp>(b.clone(*copy));
       clearMask(fast);
@@ -993,12 +1069,25 @@ struct SpecializeBlockIOPass
                  << ", tail-branches=" << split << ", score-masks-folded=" << folded
                  << ", score-padding-folded=" << padding
                  << ", zero-score-adds-bypassed=" << bypassed << '\n';
+    llvm::errs() << "Incomplete tile IO: " << partial << " full-copy alternatives proven unreachable\n";
   }
 };
 } // namespace
 
 std::unique_ptr<Pass> createSpecializeBlockIOPass() {
   return std::make_unique<SpecializeBlockIOPass>();
+}
+
+void foldIncompleteTileIO(func::FuncOp kernel) {
+  unsigned folded = 0;
+  kernel.walk([&](scf::IfOp branch) {
+    if (!branch->hasAttr("frisk.incomplete_tile_io")) return;
+    OpBuilder b(branch);
+    branch.getConditionMutable().assign(b.create<arith::ConstantIntOp>(branch.getLoc(), 0, 1));
+    branch->removeAttr("frisk.incomplete_tile_io");
+    ++folded;
+  });
+  llvm::errs() << "Incomplete tile IO: " << folded << " planned alternatives folded\n";
 }
 
 std::unique_ptr<Pass> createPeelMaskedLoopTailsPass() {

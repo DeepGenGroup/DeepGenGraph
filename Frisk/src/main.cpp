@@ -85,6 +85,7 @@
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"       // 包含 translateModuleToLLVMIR
+#include "mlir/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Instructions.h"
@@ -531,6 +532,10 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
   }
   llvm::errs() << "LLVM export optimization: "
                << (optimizeLLVM ? "default<O3>" : "disabled") << '\n';
+
+  mlir::frisk::scalarizeVectorGuards(*exportModule);
+  if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
+  dumpLLVMPass(*exportModule, dumpPasses, "scalarizeVectorGuards");
 
   std::string text;
   llvm::raw_string_ostream buffer(text);
@@ -1188,6 +1193,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   }
   bool newGraphInput = inputIR == "frisk.graph_ir" && !hasLegacyGraph;
   if (newGraphInput) {
+    AddPass(mlir::createCSEPass());
     AddPass(frisk::createLowerFriskGraphPass());
   } else if (inputIR == "frisk.graph_ir") {
     pm.addNestedPass<deepgengraph::KernelOp>(frisk::createDeepgenGraphSimplifyPass());

@@ -42,6 +42,7 @@ static void replaceLegacyExp2(llvm::Module &module) {
 int main(int argc, char **argv) {
   bool crossBNK0 = false, crossBNK0Specified = false;
   bool softmaxCvtPack = false;
+  bool nanGuards = false;
   llvm::StringRef localReduce;
   mlir::frisk::LocalReductionOptions localReductionOptions;
   llvm::StringRef deferLaneSum;
@@ -49,6 +50,7 @@ int main(int argc, char **argv) {
   llvm::SmallVector<char *> positional{argv[0]};
   for (int i = 1; i < argc; ++i) {
     llvm::StringRef option(argv[i]);
+    if (option == "--scalarize-nan-guards" || option == "--scalarize-vector-guards") { nanGuards = true; continue; }
     bool consumed = false;
     if (option.starts_with("--softmax-fragments") ||
         option.starts_with("--k-lds-prefetch") ||
@@ -112,7 +114,7 @@ int main(int argc, char **argv) {
   }
   // Exact standalone A/B path: do not prepare MMA attributes, change LDS
   // descriptors or run unrelated optimizations on an already-exported IR.
-  if (!localReduce.empty() || !deferLaneSum.empty() || crossBNK0Specified) {
+  if (!localReduce.empty() || !deferLaneSum.empty() || crossBNK0Specified || nanGuards) {
     if (argc != 2) {
       llvm::errs() << "usage: LegacyLLVMExportTest [--local-reduce=off|legal|approx] [--defer-lane-sum=off|legal|approx] [--defer-lane-sum-wave-size=0|32|64] [--cross-bn-k0=0|1] <input.ll>\n";
       return 1;
@@ -129,6 +131,7 @@ int main(int argc, char **argv) {
     if (!deferLaneSum.empty() && deferLaneSum != "off")
       mlir::frisk::deferLaneSums(*module, deferLaneSumOptions);
     mlir::frisk::prefetchNextK(*module, crossBNK0);
+    if (nanGuards) mlir::frisk::scalarizeVectorGuards(*module);
     if (llvm::verifyModule(*module, &llvm::errs())) return 1;
     module->print(llvm::outs(), nullptr);
     return 0;

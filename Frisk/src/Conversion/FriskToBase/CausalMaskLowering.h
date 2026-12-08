@@ -134,6 +134,39 @@ inline Bounds indexRange(Value v, unsigned depth) {
 }
 
 struct Triangle { int64_t diagonal; Value masked, clear, predicate, keyLimit; };
+
+// Only prove alignment from the actual index expression. In particular, a
+// dynamic loop IV is aligned only if its lower bound and step both are.
+inline bool alignedOrigin(Value value, int64_t alignment, unsigned depth = 0) {
+  if (depth > 32 || !value.getType().isIndex()) return false;
+  APInt c;
+  if (matchPattern(value, m_ConstantInt(&c)))
+    return c.srem(APInt(c.getBitWidth(), alignment)).isZero();
+  auto mapAligned = [&](AffineMap map, ValueRange operands) {
+    return llvm::all_of(map.getResults(), [&](AffineExpr expr) {
+      if (expr.isMultipleOf(alignment)) return true;
+      if (auto d = dyn_cast<AffineDimExpr>(expr))
+        return alignedOrigin(operands[d.getPosition()], alignment, depth + 1);
+      if (auto s = dyn_cast<AffineSymbolExpr>(expr))
+        return alignedOrigin(operands[map.getNumDims() + s.getPosition()], alignment, depth + 1);
+      return false;
+    });
+  };
+  if (auto loop = affine::getForInductionVarOwner(value))
+    return loop.getStepAsInt() % alignment == 0 &&
+           mapAligned(loop.getLowerBoundMap(), loop.getLowerBoundOperands());
+  if (auto apply = value.getDefiningOp<affine::AffineApplyOp>())
+    return mapAligned(apply.getAffineMap(), apply.getMapOperands());
+  if (auto mul = value.getDefiningOp<arith::MulIOp>()) {
+    for (Value operand : mul->getOperands())
+      if (matchPattern(operand, m_ConstantInt(&c)) &&
+          c.srem(APInt(c.getBitWidth(), alignment)).isZero()) return true;
+  }
+  if (auto *op = value.getDefiningOp(); op && isa<arith::AddIOp, arith::SubIOp>(op))
+    return alignedOrigin(op->getOperand(0), alignment, depth + 1) &&
+           alignedOrigin(op->getOperand(1), alignment, depth + 1);
+  return false;
+}
 // Prove the entire logical tile takes the clear arm. This needs only block
 // coordinates, not thread ownership or unrolled register indices. Unsigned
 // wraparound must fall back to the original elementwise predicate.

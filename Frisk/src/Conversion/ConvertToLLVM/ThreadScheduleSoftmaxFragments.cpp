@@ -2,6 +2,7 @@
 // Keep the existing FP32 sum DAG; no lifetime-asm pattern matching is required.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "ThreadScheduleUtils.h"
+#include "Dialect/Frisk/IR/FriskInterfaces.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -76,10 +77,35 @@ bool checkedLoadIf(Operation *op) {
     return WalkResult::interrupt();
   }).wasInterrupted();
 }
+// Dynamic BlockIR IO keeps a complete-tile DMA arm and a checked-load arm.
+// This whole workgroup-uniform branch stays fixed, including its waits and
+// barriers. Register-only softmax may cross it after reconvergence, provided
+// none of the moving values is captured by either arm (checked by schedule).
+bool fullTileIOIf(Operation *op) {
+  auto branch = dyn_cast<scf::IfOp>(op);
+  if (!branch || !branch->hasAttr("frisk.full_tile_io") ||
+      branch->getNumResults() ||
+      getControlUniformity(branch.getCondition()) != ControlUniformity::Workgroup)
+    return false;
+  return !op->walk<WalkOrder::PreOrder>([&](Operation *nested) {
+    if (nested == op) return WalkResult::advance();
+    if (isa<scf::IfOp>(nested))
+      return checkedLoadIf(nested) ? WalkResult::skip() : WalkResult::interrupt();
+    if (nested->getNumRegions()) return WalkResult::interrupt();
+    if (isa<scf::YieldOp, memref::LoadOp, vector::LoadOp, memref::StoreOp,
+            vector::StoreOp, gpu::BarrierOp, SyncThreadsInBlockOp>(nested) ||
+        pure(nested)) return WalkResult::advance();
+    StringRef name = nested->getName().getStringRef();
+    if (name == "frisk.async_copy_gm_to_shm" || name == "frisk.wait_buffer_ready")
+      return WalkResult::advance();
+    return WalkResult::interrupt();
+  }).wasInterrupted();
+}
 bool knownFixed(Operation *op) {
   if (op->hasTrait<OpTrait::IsTerminator>()) return true;
   if (crossIterationIssue(op)) return true;
   if (checkedLoadIf(op)) return true;
+  if (fullTileIOIf(op)) return true;
   if (op->getNumRegions()) return false;
   if (pure(op) || mma(op)) return true;
   if (isScheduleBarrier(op)) return true;
@@ -94,8 +120,9 @@ bool preservesFixedSchedule(ArrayRef<Operation *> original,
                             ArrayRef<Operation *> order,
                             const llvm::SmallPtrSetImpl<Operation *> &moving) {
   // Only the register softmax/sum DAG moves. Row-sum shuffles stay in the same
-  // block with the same participating lanes; checked loads always reconverge
-  // and cannot contain collectives or exits. Memory, MMA and guards stay fixed.
+  // block with the same participating lanes. Checked loads reconverge without
+  // collectives; full-tile IO reconverges after workgroup-uniform readiness
+  // barriers. Memory, MMA, guards and the whole IO branches stay fixed.
   if (!llvm::all_of(moving, [](Operation *op) {
         return pure(op) || rowSumShuffle(op);
       })) return false;

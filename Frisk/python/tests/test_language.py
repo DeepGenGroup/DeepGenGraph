@@ -63,7 +63,7 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(ns["calls"], [])
 
     def test_dynamic_attention_end_to_end(self):
-        kernel = runpy.run_path(str(ROOT / "blockIR_causal_dynshape.dsl.py"))["Attn_p2"]
+        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mhd_attention_causal_dynshape.py"))["Attn_p2"]
         module = fr.compile(kernel, verify=TOOL.is_file())
         text = module.text
         for op, count in (("friskgraph.load ", 3), ("friskgraph.store ", 1),
@@ -92,6 +92,23 @@ class LanguageTests(unittest.TestCase):
                                        input=text, text=True, capture_output=True, timeout=30)
             self.assertEqual(optimized.returncode, 0, optimized.stderr)
             self.assertIn("friskgraph.online_softmax", optimized.stdout)
+
+    def test_noncausal_attention_full_kv_loop_and_score_tail_mask(self):
+        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mhd_attention_noncausal_dynshape.py"))["Attn_p2"]
+        text = fr.compile(kernel, verify=TOOL.is_file(), locations=False).text
+        loop = next(line for line in text.splitlines() if "affine.for " in line)
+        self.assertIn("to affine_map<(d0) -> (d0)>(%kvLen) step 128", loop)
+        self.assertNotIn("%qLen", loop)
+        self.assertNotIn("min ", loop)
+        # Every row sees all valid keys; only padded keys are excluded.
+        comparisons = [line for line in text.splitlines() if "arith.cmpi" in line]
+        self.assertEqual(len(comparisons), 1)
+        self.assertRegex(comparisons[0], r"arith.cmpi uge, %\w+, %kvLen : index")
+        self.assertIn("0xFF800000 : f32", text)
+        self.assertLess(text.index("friskgraph.mask"), text.index("friskgraph.online_softmax"))
+        addition = next(line for line in text.splitlines() if "friskgraph.add " in line)
+        masked_scores = addition.strip().split(" = ")[0]
+        self.assertIn(f"friskgraph.online_softmax {masked_scores},", text)
 
     def test_scalar_types_and_constants(self):
         for dtype in ("f16", "bf16", "f32", "f64"):

@@ -240,8 +240,11 @@ public:
       return collectives && reduce.getWarpThreads() == wave &&
              (groupMask(reduce) & group) == group;
     StringRef dialect = op->getName().getDialectNamespace();
+    // Dynamic causal bounds use affine.min/max. Like affine.apply, these
+    // pure scalar maps preserve uniformity when every operand is uniform.
     if ((!isa<ElementwiseFragOp>(op) && dialect != "arith" && dialect != "math" &&
-         !isa<affine::AffineApplyOp>(op)) || !isMemoryEffectFree(op)) return false;
+         !isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(op)) ||
+        !isMemoryEffectFree(op)) return false;
     for (Value v : op->getOperands())
       if (!uniform({v, registers(v.getType()) ? s.element : 0}, group, collectives, depth + 1))
         return false;

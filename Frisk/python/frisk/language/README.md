@@ -1,9 +1,9 @@
 # Frisk Python AST frontend
 
-This package implements the buffer/tile DSL in `blockIR_causal_dynshape.dsl.py`.
+This package implements the buffer/tile DSL in `Frisk/python/examples/mhd_attention_dynshape.py`.
 It captures Python syntax, checks types and scopes, and emits registered
 `friskgraph` MLIR. The C++ `lower-frisk-graph` pass lowers it to Frisk
-BlockIR; this Python package does not launch GPU code.
+BlockIR. The optional `frisk.runtime` module launches compiled HIP code objects.
 Python 3.10+ and the standard library are sufficient for generation. The default
 verification step additionally uses the repository's `FriskGraphOpt` executable.
 
@@ -11,7 +11,7 @@ From the repository root:
 
 ```bash
 cmake --build Frisk/build --target FriskGraphOpt -j2
-PYTHONPATH=Frisk/python python3 -m frisk.language blockIR_causal_dynshape.dsl.py \
+PYTHONPATH=Frisk/python python3 -m frisk.language Frisk/python/examples/mhd_attention_dynshape.py \
   --kernel Attn_p2 -o blockIR_causal_dynshape.graph.mlir \
   --dump-ast /tmp/attention.ast.txt \
   --dim qLen=4100 --dim kvLen=4097 --launch-config /tmp/attention.launch.json
@@ -64,6 +64,230 @@ copy/backend mask contract only supports global IO. Successful BlockIR lowering
 does not imply that every arbitrary graph shape or floating format is supported
 by the hardware backend.
 
+## Compile and run the attention example
+
+The executable example is `Frisk/python/examples/mhd_attention_dynshape.py`.
+Its `run()` compiles the captured `Attn_p2` and launches the six-argument HIP
+kernel. Use the repository root as the working directory:
+
+```bash
+# CPU development host: emit GraphIR, BlockIR and LLVM (no torch/HIP required).
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
+  --stage llvm --q-len 17 --kv-len 11
+
+# AMD GPU host with ROCm/HIP PyTorch and the target DTK toolchain:
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
+  --llvm-dir /path/to/dtk/llvm/bin --rocm-bc /path/to/amdgcn/bitcode \
+  --gpu-arch gfx936 --q-len 4100 --kv-len 4097 --warmup 10 --repeat 50
+```
+
+The default stage is `launch`; `graph_ir`, `block_ir`, `llvm`, and `hsaco`
+stop after the requested compilation stage. `--stage llvm` never checks or
+imports torch/HIP. Missing binary tools leave a usable LLVM artifact;
+missing HIP/GPU leaves a usable binary. Both cases report `completed_stage`
+and `skip_reasons` instead of claiming that launch succeeded. Compilation or
+numerical failures still raise errors and preserve diagnostics.
+
+The compiler defaults to this checkout's `Frisk/build/src/FriskExe`.
+Code-object generation invokes `Frisk/GenHsaco.sh`. Explicit `--llvm-dir`,
+`--rocm-bc`, and `--gpu-arch` override `LLVM_DIR`, `ROCM_BC`, and `GPU_ARCH`.
+Otherwise known DTK/ROCm installation directories are checked. The default GPU
+code is `gfx936`; use the LLVM target code understood by your toolchain, not a
+board/product name. `GPU_FEATURES` and `DWARF_VERSION` are inherited. Required
+LLVM executables and device bitcode are checked before invoking codegen.
+
+Each build gets a fresh directory under `Frisk/build/python-kernels` (or
+`--output-dir`) with `kernel.ast.txt`, `metadata.json`, intermediate IR,
+per-stage logs, `build.json`, and the example's `launch.json`/`result.json`.
+`metadata.json` records the kernel symbol, ordered arguments and ABI types,
+shape/stride expression trees, and grid/block. It can be loaded without the
+original Python source. `build.json` records pipeline configuration, actual
+completed stage, and artifacts; a failed rebuild invalidates later artifacts.
+
+The attention preset is `Frisk/python/examples/attention.pipeline.json`. It
+explicitly lists all 68 currently exposed backend options other than stage
+routing and DSL-owned launch geometry, plus the two `FRISK_*` environment
+settings read by `FriskExe`. The following is a minimal equivalent starting
+configuration (the file itself contains the full inventory):
+
+```json
+{
+  "options": {
+    "pipeline": 0,
+    "reorder": 1,
+    "pack-shared": 1,
+    "wmma-layout": "3.3",
+    "math": "approx"
+  },
+  "environment": {"FRISK_GM_TO_SHM_MODE": "legacy"}
+}
+```
+
+Pass `--pipeline /path/to/pipeline.json` to override it. `options` maps backend
+option names (without `--`) to values; the backend diagnoses unknown options.
+Stage input/output routing and `threads`/`block-warps` cannot be overridden
+here: launch geometry belongs to the DSL. `environment` supports `FRISK_*`
+variables; target/toolchain settings have separate arguments. The generic
+compiler defaults to strict math, while this attention preset uses approximate
+math. A supplied options object overlays compiler defaults.
+
+### Full attention pipeline options
+
+The inventory follows `src/main.cpp`, its delegated option parsers in
+`src/Conversion/ConvertToLLVM`, and the workgroup/swizzle pass definitions.
+These are the CLI options exposed by **FriskExe**, not every internal MLIR pass
+option. Most added entries explicitly preserve the compiler's defaults or
+leave optional optimizations disabled. The workgroup axes use `x` for query
+and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
+
+| Options | Values / meaning |
+| --- | --- |
+| `pipeline` | `0/1`: legacy manual software-pipeline scheduling. |
+| `reorder`, `pack-shared` | `0/1`: fragment instruction reordering and shared-storage packing. |
+| `wmma-layout` | `3.1/shared`, `3.2/shuffle`, `3.3/b-permute`, `3.4/inner-inst-b-permute`. |
+| `math` | `strict`, `mmac`, `mmac-exp2`, `mmac-recip`, `approx`. |
+| `qk-tile`, `vo-tile` | Nonnegative; `0` uses automatic selection, including DSL attention tile hints. Hardware/lowering restrictions still apply. |
+| `register-lifetimes`, `uniform-masks`, `prefetch-packets`, `fuse-mask-add` | `0/1`: lifetime optimization, full-tile mask simplification, packet prefetching, and mask/add fusion. |
+| `lds-reuse-words`, `retain-fragment-words` | Nonnegative word budgets; `0` disables the corresponding reuse/retention optimization. |
+| `dma-pack` | `legacy`, `useKPack`, `noKPack`; non-legacy modes require async copies. |
+| `dma-export` | `split32`, `hcu128`, `asm128`; target/toolchain support differs. |
+| `shared-copy-constraints` | Empty disables; otherwise `arg:bytes[:src:dst],...`. |
+| `k-dma`, `k-dma-arg` | Compatibility spelling for early shared-copy constraints: `128/64/64-swizzle` and a nonnegative argument index. |
+| `swizzle-q`, `swizzle-k`, `swizzle-v` | `off`, `on` (8:6), or `source:target` LDS byte-bit XOR. |
+| `swizzle-q-arg`, `swizzle-k-arg`, `swizzle-v-arg` | `-1` uses DSL role metadata; nonnegative values explicitly select the buffer argument. |
+| `auto-pipeline-slots` | Nonnegative; `0` uses loop annotations. |
+| `auto-pipeline-distance` | `-1` uses hints; `0` only versions buffers; positive values specify distance. |
+| `v-double-buffer`, `cross-bn-k0` | `0/1`: V double buffering and cross-iteration K prefetch preparation. |
+| `k-lds-prefetch`, `k-tail-prefetch` | `0..8`: shared-memory prefetch distances. |
+| `qk-interleave`, `pv-interleave` | `0/1/2/4`: disabled, guarded serial, or interleaved MMA chains. |
+| `qk-guard-group`, `pv-guard-group` | `-1..32`; defaults are `2` and `-1`. |
+| `qk-prefetch-words` | Nonnegative per-thread budget; default `32`. |
+| `causal-mask` | `off/i32/finite`; `finite` assumes finite scores and ignores signed-zero distinctions. |
+| `mask-add-bypass` | `off/approx`; `approx` requires `math=approx`. |
+| `softmax-fragments` | `off/fragment/pv`. |
+| `lazy-softmax-base` | `off` or a threshold in `(0,15]`; encode fractional thresholds as strings, e.g. `"8.0"`. |
+| `softmax-cvt-pack` | `off/rtz`; `rtz` changes rounding. |
+| `local-reduce` | `off/legal/approx`; `approx` requires `math=approx`. |
+| `local-reduce-chains`, `local-reduce-min-inputs` | Chains `2..16`; minimum inputs must be at least twice the chains and at most `2048`. |
+| `local-reduce-ops` | `all` or a comma-separated subset of `add,mul,and,or,xor,min,max`. |
+| `defer-lane-sum` | `off/legal/approx`; `approx` requires `math=approx`. |
+| `defer-lane-sum-wave-size` | `0` leaves the contract to the driver; enabled FriskExe lowering requires wave64, so an explicit value must be `64`. |
+| `workgroup-group-size` | `0` disables; positive values group query tiles by head. |
+| `workgroup-reverse` | String `"false"/"true"`; reverses query order when grouping is enabled. |
+| `workgroup-query-axis`, `workgroup-head-axis` | Distinct `x/y/z`; this example uses `x/y`. |
+| `simplify-bounded-affine`, `hoist-lds-bases`, `hoist-lane-shuffles`, `elide-backedge-barrier` | `0/1`; default `1`. |
+| `simplify-loop-control`, `coalesce-waits` | `0/1`; default `1`. |
+| `llvm-cleanup` | `both/early/late/none`; strict math skips cleanup. |
+| `llvm-opt` | `0/3`: LLVM export optimization, separate from later binary-codegen optimization. |
+| `cpsat-export`, `cpsat-import`, `cpsat-baseline` | Empty disables; nonempty paths enable the CP-SAT workflow. |
+| `cpsat-loop` | Empty selects automatically; explicit selector is `function:affine-preorder-id`. |
+| `cpsat-unroll-max-trip-count`, `cpsat-unroll-max-expanded-ops` | Unsigned preparation limits; defaults `0` and `2048`. |
+| `cpsat-dump-ir`, `cpsat-stop-after` | Optional IR dump path and `0/1` stop switch. |
+| `analyze-register-pressure`, `dump-llvm-passes` | `0/1` diagnostic switches; default `0`. |
+| `FRISK_GM_TO_SHM_MODE` | Environment string: `legacy/async/sync/hybrid`. |
+| `FRISK_GM_TO_SHM_ALIGNMENT` | Environment string: `"0"` infers element alignment, or a positive power of two representing a caller alignment guarantee. |
+
+The expanded file pins `llvm-opt=3`. Remove that key to restore the Python
+`opt_level`-derived export setting; binary-codegen optimization still follows
+`--opt-level`. It also pins `dma-export=split32` for the current legacy-copy
+preset. When tuning async/hybrid copies, explicitly consider `asm128` (the
+backend's automatic choice for those modes); changing the environment alone
+will not override an explicit JSON exporter. Non-legacy `dma-pack` needs
+`FRISK_GM_TO_SHM_MODE=async`.
+
+CP-SAT needs `pipeline=0` and takes over fragment scheduling, disabling several
+heuristic scheduling paths. Empty path values keep it disabled. Use absolute
+paths for external schedule files: the compiler runs inside each build
+directory. `cpsat-stop-after=1` intentionally stops before LLVM emission; use
+FriskExe directly for that workflow, since the Python LLVM stage requires an
+LLVM output artifact.
+
+`input`, `input_ir`/`input-ir`, `output`, and `emit` are stage-routing options
+managed by the Python compiler. `threads` and `block-warps` must be changed in
+`@kernel_global(block=..., block_warps=...)`, so metadata and launch geometry
+stay consistent. These are intentionally absent from this JSON. Toolchain and
+GPU architecture are supplied separately through the example's CLI.
+
+Q/O are contiguous FP16 `[1,32,qLen,128]`; K/V are contiguous FP16
+`[1,32,kvLen,128]`. Physical K is BHSD; its logical BHDS transpose is described
+by metadata strides. Dimensions remain runtime arguments and do not specialize
+compilation. The example checks non-overlap and compares against top-left
+causal PyTorch SDPA at `atol=rtol=1e-2`, with paired GPU-event timings.
+
+### Independent compilation and launch stages
+
+```python
+from frisk import (parse_and_get_ast, ast_to_graphir, graphir_to_llvmir,
+                   llvmir_to_binary, Toolchain, CompiledKernel, build_launcher)
+
+parsed = parse_and_get_ast(kernel)  # AST + declaration metadata; no body lowering
+compiled = ast_to_graphir(parsed, output_dir="/tmp/frisk-builds")
+graphir_to_llvmir(compiled, pipeline="Frisk/python/examples/attention.pipeline.json")
+llvmir_to_binary(compiled, toolchain=Toolchain.detect(
+    llvm_dir="/path/to/dtk/aillvm/bin", rocm_bc="/path/to/amdgcn/bitcode",
+    gpu_arch="gfx936"))
+print(compiled.completed_stage, compiled.skip_reasons)
+
+# In a later process: no DSL import or recompilation required.
+compiled = CompiledKernel.load(compiled.directory)
+launcher = build_launcher(compiled.directory / "metadata.json")
+if compiled.hsaco is not None:
+    # Requires prepared GPU tensors and a working HIP runtime.
+    with launcher.launch_binary(compiled.hsaco, Q=q, K=k, V=v, O=out,
+                                qLen=q.shape[2], kvLen=k.shape[2]) as launch:
+        launch()
+```
+
+`compile_kernel()` composes these stages. `build_launcher()` accepts a
+`KernelMetadata`, metadata dictionary, or metadata file. Alternatively,
+`launch_binary(binary, metadata, *args, **kwargs)` constructs the launcher and
+returns the same context manager. `hip_available()` in `frisk.runtime` probes
+the optional runtime and returns `(available, reason)`; explicit low-level
+launch calls require a working runtime and raise on failure.
+
+The launcher binds positional/named arguments in declaration order, converts
+scalar ABI types (`index` to signed i64, i1/f16/bf16/f32/f64), evaluates launch
+geometry, and checks buffer dtype, device, shape, strides, and storage bounds.
+It accepts matching logical tensor views or contiguous physical storage for
+dense transposed layouts such as K. Buffer arguments must be global GPU
+tensors. Application-specific aliasing rules remain the caller's responsibility.
+The context retains tensors and scalar storage, uses the tensor device's current
+PyTorch stream, and synchronizes before unloading the module on every exit.
+Existing `loaded_hsaco`/`build_attention_args` APIs remain available.
+
+### Autotuning entry point
+
+```python
+from frisk import autotune, kernel_global, compile_candidates
+
+@autotune("space.json")
+@kernel_global(grid=(1, 1, 1), block=(256, 1, 1))
+def kernel(...):
+    ...
+
+builds = compile_candidates(kernel, stage="llvm", pipeline="pipeline.json")
+```
+
+The search-space JSON uses lists, e.g.
+`{"options": {"qk-tile": [32, 64], "vo-tile": [32, 64]}}`.
+`kernel.autotune.configs(base_pipeline)` yields its Cartesian product in JSON
+order, overlaying each candidate on the base pipeline. `compile_candidates`
+builds them in isolated directories and raises on compilation failure; it does
+not claim to select a fastest kernel from compilation alone.
+
+The attention example can compile or run the whole space:
+
+```bash
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
+  --stage llvm --tune-space Frisk/python/examples/attention.tuning.json
+```
+
+With `--stage launch` and a working GPU/toolchain it checks each candidate and
+selects the smallest median time among numerically passing runs. Individual
+candidate failures are recorded in `autotune.json`; all failures cause an error.
+Compile-only/skipped runs have no selected winner. This is explicit batch tuning,
+not a persistent timing cache or automatic tuning on every launch.
+
 ## Python API
 
 ```python
@@ -71,7 +295,7 @@ import ast
 import runpy
 import frisk.language as fr
 
-kernel = runpy.run_path("blockIR_causal_dynshape.dsl.py")["Attn_p2"]
+kernel = runpy.run_path("Frisk/python/examples/mhd_attention_dynshape.py")["Attn_p2"]
 python_ast = kernel.ast                  # independent ast.FunctionDef copy
 print(ast.dump(python_ast, indent=2))
 module = fr.compile(kernel, stage="graph_ir")

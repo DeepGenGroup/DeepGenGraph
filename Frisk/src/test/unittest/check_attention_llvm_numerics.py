@@ -386,6 +386,9 @@ class LLVMWorkgroupModel:
             a, b = split_args(body)
             ty, _ = self.parse_type(a)
             a, b = self.typed(a), self.value(b, ty)
+            if pred in ('ord', 'uno'):
+                ordered = ~np.isnan(a) & ~np.isnan(b)
+                return ordered if pred == 'ord' else ~ordered
             assert pred in ('oeq','one','olt','ole','ogt','oge'), pred
             compare = {'oeq':np.equal,'one':np.not_equal,'olt':np.less,
                        'ole':np.less_equal,'ogt':np.greater,'oge':np.greater_equal}[pred]

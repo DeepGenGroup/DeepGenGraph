@@ -144,6 +144,17 @@ def main():
         assert transform(fixture(), options) == run([TOOL], fixture())
     divergent = fixture(loop='scf').replace('to %end step', 'to %tid step')
     assert transform(divergent) == run([TOOL], divergent)
+    # Runtime affine extrema must preserve uniform bounds, without treating
+    # an extremum containing a lane-varying operand as a uniform value.
+    for operation in ('min', 'max'):
+        for operand, accepted in (('%runtime', True), ('%tid', False)):
+            source = fixture().replace('@statistics()', '@statistics(%runtime: index)')
+            source = source.replace('%result:1 = affine.for %iv = 0 to 7',
+                f'%bound = affine.{operation} affine_map<()[s0, s1] -> (s0, s1)>()'
+                f'[{operand}, %end]\n%result:1 = affine.for %iv = 0 to %bound')
+            result = transform(source)
+            assert ('frisk.lane_reduce_frag' in result) == accepted, (operation, operand)
+            assert transform(result) == result
     partial = fixture().replace('thread_num = 128', 'thread_num = 96')
     assert transform(partial) == run([TOOL], partial)
     loaded = fixture().replace('%alpha = frisk.broadcast_frag %factor',
