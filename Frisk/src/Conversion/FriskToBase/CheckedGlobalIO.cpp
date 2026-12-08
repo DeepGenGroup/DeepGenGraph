@@ -143,7 +143,11 @@ public:
       auto b = value(op->getOperand(1), depth + 1);
       if (isa<arith::AddIOp>(op)) result = combineIntervals(a, b);
       else if (isa<arith::MulIOp>(op)) result = combineIntervals(a, b, true);
-      else if (isa<arith::DivUIOp>(op)) result = divideInterval(a, b, false);
+      // DSL head grouping uses signed floor division. With a proven
+      // nonnegative dividend and positive constant divisor (checked by
+      // divideInterval), signed truncation/floor and unsigned division agree.
+      else if (isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp>(op))
+        result = divideInterval(a, b, false);
       else if (isa<arith::RemUIOp>(op)) result = divideInterval(a, b, true);
       else if (isa<arith::MaxSIOp>(op) && a && b)
         result = IndexInterval{std::max(a->low, b->low), std::max(a->high, b->high)};

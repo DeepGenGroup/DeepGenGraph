@@ -63,7 +63,7 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(ns["calls"], [])
 
     def test_dynamic_attention_end_to_end(self):
-        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mhd_attention_causal_dynshape.py"))["Attn_p2"]
+        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mha_attention_causal_dynshape.py"))["Attn_p2"]
         module = fr.compile(kernel, verify=TOOL.is_file())
         text = module.text
         for op, count in (("friskgraph.load ", 3), ("friskgraph.store ", 1),
@@ -94,7 +94,7 @@ class LanguageTests(unittest.TestCase):
             self.assertIn("friskgraph.online_softmax", optimized.stdout)
 
     def test_noncausal_attention_full_kv_loop_and_score_tail_mask(self):
-        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mhd_attention_noncausal_dynshape.py"))["Attn_p2"]
+        kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mha_attention_noncausal_dynshape.py"))["Attn_p2"]
         text = fr.compile(kernel, verify=TOOL.is_file(), locations=False).text
         loop = next(line for line in text.splitlines() if "affine.for " in line)
         self.assertIn("to affine_map<(d0) -> (d0)>(%kvLen) step 128", loop)

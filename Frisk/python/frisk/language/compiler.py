@@ -137,15 +137,16 @@ class Compiler:
         raise CompileError(f"{self.kernel.filename}:{line}:{col + 1}: {message}\n"
                            f"  {excerpt}\n  {' ' * col}^")
 
-    def signature(self):
-        """Validate the declaration and collect metadata without visiting the body."""
+    def resolve_signature(self):
+        """Resolve input declarations without evaluating arbitrary annotations/body."""
+        from ..metadata import KernelArgument
         args = self.tree.args
         if args.vararg or args.kwarg or args.kwonlyargs or args.defaults or args.posonlyargs:
             self.error("kernel parameters must be positional named arguments without defaults", self.tree)
         if self.tree.returns and not (isinstance(self.tree.returns, ast.Constant)
                                       and self.tree.returns.value is None):
             self.error("a global kernel must return None", self.tree.returns)
-        declarations = []
+        arguments = []
         for arg in args.args:
             if arg.annotation is None:
                 self.error(f"parameter {arg.arg} requires a buffer or scalar type", arg)
@@ -154,11 +155,19 @@ class Compiler:
                 self.error("kernel parameters must be buffers or scalars, not tiles", arg)
             if isinstance(typ, ty.DType) and typ not in (ty.index, ty.i1, ty.f16, ty.bf16, ty.f32, ty.f64):
                 self.error("unsupported scalar type", arg)
-            self.parameters[arg.arg] = typ
-            name = "%" + arg.arg
+            arguments.append(KernelArgument(arg.arg, typ))
+        return tuple(arguments)
+
+    def signature(self):
+        """Use Kernel.signature for both IR arguments and persisted launch metadata."""
+        declarations = []
+        for argument in self.kernel.signature:
+            typ = argument.type
+            self.parameters[argument.name] = typ
+            name = "%" + argument.name
             affine = AffineExpr.variable(name) if typ == ty.index else None
-            self.env[arg.arg] = Value(name, typ, affine)
-            self.arguments[arg.arg] = self.env[arg.arg]
+            self.env[argument.name] = Value(name, typ, affine)
+            self.arguments[argument.name] = self.env[argument.name]
             role = f" {{frisk.shared_role = {quote(typ.role)}}}" if isinstance(typ, ty.BufferType) and typ.role else ""
             declarations.append(f"{name}: {typ}{role}")
         attributes, metadata, symbols = self.function_metadata()
@@ -224,6 +233,27 @@ class Compiler:
         for symbol in sorted(symbols):
             if self.parameters.get(symbol) != ty.index:
                 self.error(f"dimension '{symbol}' must bind to a same-named fr.index parameter", self.tree)
+        # Machine-readable expressions bind to argument positions, never SSA
+        # names or Python source. The backend reconstructs each buffer descriptor
+        # independently; rank, dtype, head counts and scalar order are unrestricted.
+        def abi_expr(value):
+            if type(value) is int:
+                if not -(2**63) <= value < 2**63:
+                    self.error("ABI shape/stride constants must fit in signed i64")
+                return f"{value} : i64"
+            if value.op == "symbol":
+                return f"{{argument = {names.index(value.args[0])} : i64}}"
+            return (f"{{op = {quote(value.op)}, operands = [" +
+                    ", ".join(abi_expr(x) for x in value.args) + "]}")
+
+        signature = []
+        for name, typ in self.parameters.items():
+            fields = [f"name = {quote(name)}", f"type = {typ}"]
+            if isinstance(typ, ty.BufferType):
+                fields += ["shape = [" + ", ".join(map(abi_expr, typ.shape)) + "]",
+                           "strides = [" + ", ".join(map(abi_expr, typ.physical_strides)) + "]"]
+            signature.append("{" + ", ".join(fields) + "}")
+        attrs.append("frisk.kernel_signature = [" + ", ".join(signature) + "]")
         if bindings:
             attrs.append("friskgraph.buffer_bindings = [" + ", ".join(bindings) + "]")
         if symbols:

@@ -130,13 +130,17 @@ class Launcher:
 
 
 def build_launcher(metadata):
-    """Build a launch adapter from KernelMetadata, its dict, or metadata.json."""
+    """Build a launch adapter from a Kernel, KernelMetadata, dict or JSON path."""
+    from .language.kernel import Kernel
+    if isinstance(metadata, Kernel):
+        from .compiler import parse_and_get_ast
+        metadata = parse_and_get_ast(metadata).metadata
     if isinstance(metadata, (str, Path)):
         metadata = KernelMetadata.read(metadata)
     elif isinstance(metadata, dict):
         metadata = KernelMetadata.from_dict(metadata)
     if not isinstance(metadata, KernelMetadata):
-        raise TypeError("build_launcher requires kernel metadata")
+        raise TypeError("build_launcher requires a Kernel or kernel metadata")
     return Launcher(metadata)
 
 

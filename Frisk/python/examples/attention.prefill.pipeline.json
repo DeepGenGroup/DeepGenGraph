@@ -1,0 +1,14 @@
+{
+  "options": {
+    "pipeline": 0,
+    "reorder": 1,
+    "pack-shared": 1,
+    "wmma-layout": "3.3",
+    "math": "approx",
+    "qk-tile": 32,
+    "vo-tile": 32
+  },
+  "environment": {
+    "FRISK_GM_TO_SHM_MODE": "legacy"
+  }
+}

@@ -147,8 +147,11 @@ class CheckedModel(DelayedDMA):
                 assert 'half' in ty, 'expected FP16 global IO'
                 offsets = (live - ((number + 1) << 32)) // 2
                 size = np.prod(self.buffers[number].shape[1:])
-                assert np.all(offsets >= self.head * size), 'crossed head start'
-                assert np.all(offsets + count <= (self.head + 1) * size), 'crossed head end'
+                # Q/O use query heads; grouped attention shares physical K/V heads.
+                groups = self.buffers[0].shape[0] // self.buffers[number].shape[0]
+                physical_head = self.head // groups
+                assert np.all(offsets >= physical_head * size), 'crossed head start'
+                assert np.all(offsets + count <= (physical_head + 1) * size), 'crossed head end'
                 if write is not None:
                     assert number == 3, 'wrote an input buffer'
                     indices = offsets[:, None] + np.arange(count)[None, :]

@@ -23,6 +23,100 @@ The decorated kernel body is captured, not executed. This is not a sandbox for
 untrusted source files. `--no-verify` bypasses the external MLIR verifier, while
 retaining the frontend's checks; use it only when the verifier is unavailable.
 
+## Kernel signatures and the launch ABI
+
+`Kernel.signature` is an ordered tuple of immutable `KernelArgument` values.
+Each argument exposes `name`, `type` (a `BufferType` or scalar `DType`), `abi`,
+and `to_dict()`. Reading it resolves annotations with the restricted DSL
+resolver without compiling or executing the body. String annotations are
+supported. The signature follows the current captured AST, including explicit
+AST transformations; it is not a stale copy of the original Python annotations.
+
+```python
+from examples.gqa_attention_causal_dynshape import Attn_p2
+from frisk import build_launcher, parse_and_get_ast
+
+for argument in Attn_p2.signature:
+    print(argument.name, argument.type, argument.abi)
+
+metadata = parse_and_get_ast(Attn_p2).metadata
+assert metadata.arguments == Attn_p2.signature
+launcher = build_launcher(Attn_p2)  # also accepts metadata or metadata.json
+# With a compiled HSACO and GPU buffers:
+# with launcher.launch_binary(binary, Q=q, K=k, V=v, O=out,
+#                             qLen=4100, kvLen=4097) as launch:
+#     launch()
+```
+
+The frontend emits `frisk.kernel_signature` in GraphIR and preserves it through
+BlockIR. Each declaration records its type and, for buffers, structured
+shape/stride expressions whose leaves refer to index argument positions.
+The LLVM lowering reconstructs each buffer descriptor from these expressions.
+It does not assume four buffers, six arguments, BHSD ranks, FP16 elements,
+identical head counts, or a fixed placement of length arguments. Supported
+global buffer elements are f16/bf16/f32/f64; scalar arguments are index/i1 and
+those floating types. Layouts must be strided with zero offset. Dimension
+expressions support addition, subtraction, multiplication, floor division and
+ceiling division; dimensions bind to same-named index parameters.
+
+The exported function keeps declaration order, using one pointer per buffer,
+i64 for index, and the declared types for other scalars. Thus a compiled
+binary has a fixed signature, while its shape/stride values are evaluated at
+runtime. `build_launcher` binds that same signature without an attention-specific
+argument list. Existing handwritten IR using only `frisk.seq_len_args` retains
+its legacy ABI path. Attention-specific tuning/DMA optimizations can still
+require their own layouts and bindings; the general ABI does not imply that
+every backend optimization supports every kernel.
+
+## Compile locally, launch on a separate GPU machine
+
+The four attention examples (`mha_attention_causal_dynshape.py`,
+`mha_attention_noncausal_dynshape.py`, `gqa_attention_causal_dynshape.py`, and
+`swa_attention_causal_dynshape.py`) automatically export `run_attention.py`
+and `GenHsaco.sh` beside their compilation artifacts. For example:
+
+```bash
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/gqa_attention_causal_dynshape.py \
+  --stage llvm --q-len 4100 --kv-len 4097
+```
+
+Copy `kernel.ll`, `run_attention.py`, and `GenHsaco.sh` from the printed artifact
+directory to the test machine. The runner embeds the matching `metadata.json`,
+so that sidecar can be kept for inspection but is not required at launch.
+The test machine needs Python 3.10+, HIP/DTK, compatible HIP-enabled PyTorch,
+and its LLVM toolchain for generating HSACO; it does not need the Frisk source,
+Python package or C++ compiler. Inside the copied directory:
+
+```bash
+# Set LLVM_DIR, ROCM_BC and GPU_ARCH for the test machine's toolchain/target.
+bash GenHsaco.sh kernel.ll 3 kernel.hsaco
+python3 run_attention.py --hsaco kernel.hsaco --q-len 4100 --kv-len 4097
+```
+
+The runner loads the existing HSACO, binds parameters in signature order,
+allocates physical BHSD buffers (including the actual KV head count for GQA),
+checks against PyTorch SDPA and records GPU-event timings. SWA uses its explicit
+window mask. It writes `test-result.json` beside the binary and exits with an
+error on a numerical mismatch. `--device`, `--seed`, `--warmup`, `--repeat`,
+`--atol`, `--rtol` and `--result` control the test. `--describe` prints the ABI,
+shapes and grid without importing torch, loading HIP or requiring an HSACO.
+
+Existing LLVM builds can acquire a runner without recompilation:
+
+```bash
+PYTHONPATH=Frisk/python python3 -m frisk.export \
+  --metadata /path/to/build/metadata.json \
+  --output /path/to/build/run_attention.py \
+  --causal --q-len 4100 --kv-len 4097
+```
+
+Use `--noncausal` for noncausal MHA and add `--window 512` for causal SWA.
+GQA head counts come from metadata. A signature describes an ABI, not numerical
+semantics: this exporter supplies a reference specifically for the standard
+FP16 attention examples; arbitrary kernels require their own input/reference
+logic. Export only snapshots existing runtime source and metadata, so it works
+on a CPU host without a GPU toolchain or torch installed.
+
 ## GraphIR to BlockIR
 
 ```bash

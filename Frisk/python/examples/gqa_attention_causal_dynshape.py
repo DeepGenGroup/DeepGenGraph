@@ -1,22 +1,34 @@
-"""动态非因果 attention：DSL 计算、分阶段编译与运行校验。
+"""动态因果 GQA prefill：DSL 计算、分阶段编译与运行校验。
 
 编译阶段由 frisk 提供：parse_and_get_ast -> ast_to_graphir ->
 graphir_to_llvmir -> llvmir_to_binary。metadata.json 保存参数 ABI、动态
 shape/stride 和 grid/block，build_launcher 可据此启动已有二进制。
 
+产物含独立 run_attention.py 与 GenHsaco.sh，可随 kernel.ll 复制到测试机。
 CPU 开发机：PYTHONPATH=Frisk/python python3 本文件 --stage llvm
-后端参数：--pipeline attention.noncausal.pipeline.json；调优空间：--tune-space space.json。
+后端参数：--pipeline attention.causal.pipeline.json；调优空间：--tune-space space.json。
+默认启用 causal 优化配置；attention.prefill.pipeline.json 可用于保守配置对照。
 缺少工具链时保留 LLVM，缺少 HIP/GPU 时跳过启动并记录原因。
 全局缓冲区使用连续 BHSD 物理布局；tile 是静态形状的不可变块值，
 尾块用 mask 处理。共享存储、vector 循环状态及 softmax 展开由 lowering 决定。
+
+对应 Frisk/generate_prefill_variants.py 的 gqa 变体。
+qLen/kvLen 通过 fr.dim 绑定动态 shape、stride 和 grid，同一份 IR 支持不同长度。
+例如：--stage llvm --q-len 4100 --kv-len 4097。
+
+Kernel.signature 驱动参数 ABI：Q/O 与 K/V 分别按 32/8 个 head 重建
+动态缓冲区描述符，支持生成 LLVM IR。默认执行 launch；无 GPU 时可使用
+--stage llvm 只编译，metadata.json 可直接用于构造 launcher。
 """
 
 import frisk.language as fr
 from frisk import kernel_global
-from frisk.language import _BlockIdx, _ThreadIdx
+from frisk.language import _BlockIdx
 
 
-B, H, D = 1, 32, 128
+B, H, KV_HEADS, D = 1, 32, 8, 128
+HEADS_PER_GROUP = H // KV_HEADS
+# 动态长度共用 BM=128；生成器对静态 S=1024 的 BM=64 特化不在此切换。
 BM, BN = 128, 128
 SQ, SK = fr.dim("qLen"), fr.dim("kvLen")  # 运行期维度，不是 constexpr
 
@@ -24,10 +36,10 @@ QType = fr.global_mem(
     (B, H, SQ, D), fr.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
 )
 KType = fr.global_mem(
-    (B, H, D, SK), fr.f16, strides=(H * SK * D, SK * D, 1, D), role="k"
+    (B, KV_HEADS, D, SK), fr.f16, strides=(KV_HEADS * SK * D, SK * D, 1, D), role="k"
 )
 VType = fr.global_mem(
-    (B, H, SK, D), fr.f16, strides=(H * SK * D, SK * D, D, 1), role="v"
+    (B, KV_HEADS, SK, D), fr.f16, strides=(KV_HEADS * SK * D, SK * D, D, 1), role="v"
 )
 OType = fr.global_mem(
     (B, H, SQ, D), fr.f16, strides=(H * SQ * D, SQ * D, D, 1)
@@ -42,11 +54,11 @@ OType = fr.global_mem(
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             qLen: fr.index, kvLen: fr.index):
-    # 属性访问按需生成 gpu.block_id / gpu.thread_id，均为 index 类型。
-    # 若需要全部六个索引：bx, by, bz = _BlockIdx(); tx, ty, tz = _ThreadIdx()
     bz = _BlockIdx().z
     by = _BlockIdx().y
     bx = _BlockIdx().x
+    # 每四个连续 Q head 共享一个物理 KV head。
+    kv_head = by // HEADS_PER_GROUP
 
     scale = fr.cast(fr.constant(0.127531052, fr.f32), fr.f16)
     neg_inf = fr.constant(float("-inf"), fr.f32)
@@ -59,10 +71,9 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     l_init = fr.zeros((BM, 1), fr.f32)
     m_init = fr.full((BM, 1), neg_inf, fr.f32)
 
-    # 每个 query tile 都遍历完整 KV 序列，不受 query 坐标或 qLen 限制。
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
     with fr.affine_for(
-        0, kvLen, step=BN,
+        0, fr.minimum(bx * BM + BM, qLen, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
     ) as loop:
         kv0 = loop.iv
@@ -75,7 +86,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             mask=q_mask, other=zero_half,
         )
         k = fr.load(
-            K, starts=(bz, by, 0, kv0), shape=(D, BN),
+            K, starts=(bz, kv_head, 0, kv0), shape=(D, BN),
             mask=k_mask, other=zero_half,
         )
 
@@ -85,11 +96,13 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             q_scaled, k, fr.zeros((BM, BN), fr.f32), transA=False, transB=False
         )
 
-        # K 的越界位置补零仍会产生 exp2(0) 权重，必须在 softmax 前屏蔽。
-        # 这里只屏蔽 KV 尾块，不施加因果三角 mask。
+        # qi/kj 是全局逻辑坐标；if_value -> scf.if + scf.yield。
+        # mask 的 body 返回值 -> frisk.mask_yield。
         bias = fr.mask(
             starts=(q0, kv0), sizes=(BM, BN), dtype=fr.f32,
-            body=lambda qi, kj: fr.if_value(fr.uge(kj, kvLen), neg_inf, zero),
+            body=lambda qi, kj: fr.if_value(
+                fr.ule(qi + 1, kj) | fr.uge(kj, kvLen), neg_inf, zero
+            ),
         )
         scores = fr.add(scores, bias)
 
@@ -101,7 +114,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         p_half = fr.cast(p, fr.f16)
 
         v = fr.load(
-            V, starts=(bz, by, kv0, 0), shape=(BN, D),
+            V, starts=(bz, kv_head, kv0, 0), shape=(BN, D),
             mask=v_mask, other=zero_half,
         )
         pv = fr.gemm(
@@ -134,7 +147,7 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
     from statistics import median
 
     from frisk import build_launcher, compile_kernel
-    from frisk.runtime import benchmark_attention, build_attention_args, hip_available, require_hip
+    from frisk.runtime import benchmark_attention, hip_available, require_hip
 
     kv_len = q_len if kv_len is None else kv_len
     if any(type(x) is not int or not 0 < x < 2**63 for x in (q_len, kv_len)):
@@ -144,20 +157,24 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
     if (type(device) is not int or device < 0 or type(warmup) is not int or warmup < 0 or
             type(repeat) is not int or repeat <= 0):
         raise ValueError("device/warmup must be nonnegative; repeat must be positive")
-    pipeline = pipeline if pipeline is not None else Path(__file__).with_name("attention.noncausal.pipeline.json")
+    pipeline = pipeline if pipeline is not None else Path(__file__).with_name("attention.causal.pipeline.json")
     print(f"Compiling Attn_p2 through {stage} ...", flush=True)
     compiled = compile_kernel(
         Attn_p2, stage="hsaco" if stage == "launch" else stage,
         output_dir=output_dir, timeout=timeout, opt_level=opt_level, pipeline=pipeline,
         llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch)
+    from frisk.export import export_attention_runner
+    runner = export_attention_runner(
+        compiled.metadata, compiled.directory / "run_attention.py",
+        causal=True, window=None, q_len=q_len, kv_len=kv_len)
     launch_config = compiled.launch_config(qLen=q_len, kvLen=kv_len)
     report = {
         "kernel": compiled.metadata.name, "stage": stage, "directory": str(compiled.directory),
         "completed_stage": compiled.completed_stage, "skip_reasons": list(compiled.skip_reasons),
-        "metadata": str(compiled.directory / "metadata.json"),
+        "metadata": str(compiled.directory / "metadata.json"), "runner": str(runner),
         "q_len": q_len, "kv_len": kv_len, "shape": [B, H, q_len, D],
-        "kv_shape": [B, H, kv_len, D], "grid": launch_config["gridDims"],
-        "block": launch_config["blockDims"], "k_layout": "bhsd", "causal": False,
+        "variant": "gqa", "kv_shape": [B, KV_HEADS, kv_len, D], "grid": launch_config["gridDims"],
+        "block": launch_config["blockDims"], "k_layout": "bhsd", "causal": True,
         "abi": [{"name": arg.name, "type": arg.abi} for arg in compiled.metadata.arguments],
         "artifacts": {name: str(path) for name in ("graph_ir", "block_ir", "llvm_ir", "hsaco")
                       if (path := getattr(compiled, name)) is not None},
@@ -176,6 +193,7 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
                 report["skip_reasons"].append(f"launch skipped: {reason}")
     (compiled.directory / "launch.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Artifacts: {compiled.directory}", flush=True)
+    print(f"Standalone HSACO test: {runner}", flush=True)
     for reason in report["skip_reasons"]:
         print(reason, flush=True)
     if torch is None:
@@ -186,18 +204,20 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
         torch.manual_seed(seed)
         q = torch.randn((B, H, q_len, D), device="cuda", dtype=torch.float16)
         # K remains physical BHSD: the DSL's KType supplies logical BHDS strides.
-        k = torch.randn((B, H, kv_len, D), device="cuda", dtype=torch.float16)
+        k = torch.randn((B, KV_HEADS, kv_len, D), device="cuda", dtype=torch.float16)
         v = torch.randn_like(k)
         out = torch.full_like(q, float("nan"))
-        # Attention-specific shape and non-aliasing checks stay with this benchmark.
-        build_attention_args(q, k, v, out)
+        # 仅参考实现展开 head；实际 kernel 使用原始 8-head K/V 缓冲区。
+        # Launcher 根据 metadata 校验动态缓冲区大小和 ABI。
+        k_reference = k.repeat_interleave(HEADS_PER_GROUP, dim=1)
+        v_reference = v.repeat_interleave(HEADS_PER_GROUP, dim=1)
         print(f"GPU: {torch.cuda.get_device_name(device)}; "
               f"grid={report['grid']}, block={report['block']}", flush=True)
         with launcher.launch_binary(compiled.hsaco, Q=q, K=k, V=v, O=out,
                                     qLen=q_len, kvLen=kv_len) as launch:
             baseline, baseline_ms, kernel_ms = benchmark_attention(
                 lambda: torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False),
+                    q, k_reference, v_reference, dropout_p=0.0, is_causal=True),
                 launch, warmup=warmup, repeat=repeat)
         actual, reference = out.float(), baseline.float()
         difference = (actual - reference).abs()
@@ -240,7 +260,7 @@ def _tune(options):
     space = options.pop("tune_space")
     pipeline = options.pop("pipeline")
     if pipeline is None:
-        pipeline = Path(__file__).with_name("attention.noncausal.pipeline.json")
+        pipeline = Path(__file__).with_name("attention.causal.pipeline.json")
     kernel = autotune(space)(copy(Attn_p2))
     parent = Path(options.get("output_dir") or REPO_ROOT / "Frisk/build/python-kernels").resolve()
     parent.mkdir(parents=True, exist_ok=True)
@@ -269,7 +289,7 @@ def _tune(options):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Compile and run dynamic noncausal Frisk attention")
+    parser = argparse.ArgumentParser(description="Compile and run dynamic causal Frisk GQA prefill")
     parser.add_argument("--q-len", type=int, default=4100)
     parser.add_argument("--kv-len", type=int)
     parser.add_argument("--stage", choices=("graph_ir", "block_ir", "llvm", "hsaco", "launch"),
@@ -284,6 +304,6 @@ if __name__ == "__main__":
     parser.add_argument("--llvm-dir", help="DTK/ROCm LLVM bin directory; otherwise inherits LLVM_DIR")
     parser.add_argument("--rocm-bc", help="Device bitcode directory; otherwise inherits ROCM_BC")
     parser.add_argument("--gpu-arch", help="LLVM GPU target, e.g. gfx936; inherits GPU_ARCH")
-    parser.add_argument("--pipeline", help="Pass pipeline JSON; defaults to attention.noncausal.pipeline.json")
+    parser.add_argument("--pipeline", help="Pass pipeline JSON; defaults to attention.causal.pipeline.json")
     parser.add_argument("--tune-space", help="JSON search space; compile/run every candidate")
     run(**vars(parser.parse_args()))

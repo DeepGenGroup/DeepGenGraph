@@ -4,6 +4,7 @@
 graphir_to_llvmir -> llvmir_to_binary。metadata.json 保存参数 ABI、动态
 shape/stride 和 grid/block，build_launcher 可据此启动已有二进制。
 
+产物含独立 run_attention.py 与 GenHsaco.sh，可随 kernel.ll 复制到测试机。
 CPU 开发机：PYTHONPATH=Frisk/python python3 本文件 --stage llvm
 后端参数：--pipeline attention.causal.pipeline.json；调优空间：--tune-space space.json。
 缺少工具链时保留 LLVM，缺少 HIP/GPU 时跳过启动并记录原因。
@@ -152,11 +153,15 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
         Attn_p2, stage="hsaco" if stage == "launch" else stage,
         output_dir=output_dir, timeout=timeout, opt_level=opt_level, pipeline=pipeline,
         llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch)
+    from frisk.export import export_attention_runner
+    runner = export_attention_runner(
+        compiled.metadata, compiled.directory / "run_attention.py",
+        causal=True, window=None, q_len=q_len, kv_len=kv_len)
     launch_config = compiled.launch_config(qLen=q_len, kvLen=kv_len)
     report = {
         "kernel": compiled.metadata.name, "stage": stage, "directory": str(compiled.directory),
         "completed_stage": compiled.completed_stage, "skip_reasons": list(compiled.skip_reasons),
-        "metadata": str(compiled.directory / "metadata.json"),
+        "metadata": str(compiled.directory / "metadata.json"), "runner": str(runner),
         "q_len": q_len, "kv_len": kv_len, "shape": [B, H, q_len, D],
         "kv_shape": [B, H, kv_len, D], "grid": launch_config["gridDims"],
         "block": launch_config["blockDims"], "k_layout": "bhsd", "causal": True,
@@ -178,6 +183,7 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
                 report["skip_reasons"].append(f"launch skipped: {reason}")
     (compiled.directory / "launch.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Artifacts: {compiled.directory}", flush=True)
+    print(f"Standalone HSACO test: {runner}", flush=True)
     for reason in report["skip_reasons"]:
         print(reason, flush=True)
     if torch is None:

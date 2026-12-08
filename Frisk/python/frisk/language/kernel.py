@@ -28,6 +28,17 @@ class Kernel:
     def get_ast(self):
         return self.ast
 
+    @property
+    def signature(self):
+        """Ordered, typed ``KernelArgument`` declarations, without executing the body.
+
+        Annotations (including string annotations) use the DSL's restricted
+        resolver. Resolve against the current AST so copied/transformed kernels
+        cannot retain a stale ABI. Each entry exposes name, type, abi and to_dict().
+        """
+        from .compiler import Compiler
+        return Compiler(self, locations=False).resolve_signature()
+
     def globals(self):
         result = dict(self.function.__globals__)
         result.update(inspect.getclosurevars(self.function).nonlocals)

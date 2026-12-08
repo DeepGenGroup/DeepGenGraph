@@ -110,6 +110,21 @@ def main():
     # marker is enough to remove a mask. Negative cases protect head bounds.
     runtime = runtime_loop_fixture()
     check(runtime, 1)
+    # GQA's DSL computes KV heads with signed floor division. Prove the
+    # nonnegative head range before dropping masks or enabling full-tile DMA.
+    grouped = runtime.replace('1x1x?x8', '1x8x?x8').replace(
+        '%other = arith.constant',
+        '%head = gpu.block_id y {range = 32 : index}\n'
+        '        %group = arith.constant 4 : index\n'
+        '        %kvHead = arith.floordivsi %head, %group : index\n'
+        '        %other = arith.constant').replace('%v[0, 0, %iv, 0]', '%v[0, %kvHead, %iv, 0]')
+    for division in ('floordivsi', 'divsi', 'divui'):
+        source = grouped.replace('floordivsi', division)
+        check(source, 1)
+        check(source.replace('range = 32', 'range = 33'), 0)
+        check(source.replace('gpu.block_id y {range = 32 : index}', 'arith.constant -1 : index'), 0)
+        check(source.replace('%group = arith.constant 4', '%group = arith.constant 0'), 0)
+        check(source.replace('%group = arith.constant 4', '%group = arith.constant -4'), 0)
     check(runtime.replace('%iv = 0 to', '%iv = 1 to'), 0)
     check(runtime.replace('%iv = 0 to %full', '%iv = 0 to %end'), 0)
     check(runtime.replace('step 8', 'step 7'), 0)

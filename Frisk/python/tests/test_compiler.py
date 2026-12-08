@@ -12,7 +12,7 @@ from frisk import (CompiledKernel, PipelineConfig, ast_to_graphir, autotune,
                    compile_candidates, parse_and_get_ast)
 from frisk import compiler
 
-EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/mhd_attention_causal_dynshape.py'
+EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/mha_attention_causal_dynshape.py'
 
 
 class StagedCompilerTests(unittest.TestCase):

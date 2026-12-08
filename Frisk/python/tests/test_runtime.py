@@ -13,7 +13,7 @@ from unittest.mock import patch
 from frisk import compiler, runtime
 
 ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / 'Frisk/python/examples/mhd_attention_causal_dynshape.py'
+EXAMPLE = ROOT / 'Frisk/python/examples/mha_attention_causal_dynshape.py'
 
 
 class BuildTests(unittest.TestCase):
@@ -83,7 +83,7 @@ class BuildTests(unittest.TestCase):
 
     def test_noncausal_report_for_rectangular_and_tail_shapes(self):
         import json
-        example = runpy.run_path(str(EXAMPLE.with_name('mhd_attention_noncausal_dynshape.py')))
+        example = runpy.run_path(str(EXAMPLE.with_name('mha_attention_noncausal_dynshape.py')))
         with tempfile.TemporaryDirectory() as directory:
             for q_len, kv_len in ((1, 129), (129, 1), (4100, 4097)):
                 with self.subTest(q_len=q_len, kv_len=kv_len):

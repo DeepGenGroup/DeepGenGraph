@@ -17,7 +17,7 @@ import tempfile
 from .language import compile as compile_graph
 from .language.compiler import Compiler as ASTCompiler
 from .language.kernel import Kernel
-from .metadata import KernelArgument, KernelMetadata
+from .metadata import KernelMetadata
 from .pipeline import PipelineConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -83,8 +83,7 @@ def parse_and_get_ast(kernel):
         raise TypeError("parse_and_get_ast expects a @kernel_global definition")
     frontend = ASTCompiler(kernel, locations=True)
     frontend.signature()
-    metadata = KernelMetadata(kernel.__name__, tuple(KernelArgument(name, typ)
-                              for name, typ in frontend.parameters.items()),
+    metadata = KernelMetadata(kernel.__name__, kernel.signature,
                               tuple(kernel.options["grid"]), tuple(kernel.options["block"]))
     return ParsedKernel(kernel, kernel.ast, metadata)
 
