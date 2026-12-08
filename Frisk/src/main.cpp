@@ -386,8 +386,55 @@ void dumpLLVMPass(llvm::Module &module, bool enabled, llvm::StringRef name) {
   llvm::outs().flush();
 }
 
+std::pair<uint32_t, StringRef> getStaticDMAInputSize(Type input) {
+  auto shaped = dyn_cast<ShapedType>(input);
+  if (!shaped || !shaped.hasStaticShape() || !shaped.getElementType().isF16())
+    return {0, "asm128 requires statically bounded FP16 inputs"};
+  uint64_t bytes = 2;
+  for (int64_t extent : shaped.getShape()) {
+    if (extent <= 0 || uint64_t(extent) > UINT32_MAX / bytes)
+      return {0, "asm128 requires nonempty FP16 inputs smaller than 4GiB"};
+    bytes *= extent;
+  }
+  if (auto memref = dyn_cast<MemRefType>(input); memref && !memref.getLayout().isIdentity()) {
+    // A dense permutation at offset zero covers exactly the allocation.
+    constexpr llvm::StringLiteral invalidLayout = "asm128 requires dense input allocation bounds";
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (failed(memref.getStridesAndOffset(strides, offset)) || offset != 0)
+      return {0, invalidLayout};
+    SmallVector<std::pair<int64_t, int64_t>> dimensions;
+    for (auto [stride, size] : llvm::zip(strides, memref.getShape()))
+      if (size > 1) dimensions.emplace_back(stride, size);
+    llvm::sort(dimensions);
+    uint64_t expectedStride = 1;
+    for (auto [stride, size] : dimensions) {
+      if (stride <= 0 || uint64_t(stride) != expectedStride)
+        return {0, invalidLayout};
+      expectedStride *= size;
+    }
+  }
+  return {static_cast<uint32_t>(bytes), {}};
+}
+
+LogicalResult validateStaticDMAInputs(ArrayRef<Type> inputs) {
+  if (inputs.size() < 3) {
+    llvm::errs() << "asm128 requires statically bounded attention inputs\n";
+    return failure();
+  }
+  for (Type input : inputs.take_front(3)) {
+    auto [bytes, diagnostic] = getStaticDMAInputSize(input);
+    if (!bytes) {
+      llvm::errs() << diagnostic << '\n';
+      return failure();
+    }
+  }
+  return success();
+}
+
 bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
-                             bool splitPackedDMA, unsigned asmSourceBytes,
+                             bool splitPackedDMA,
+                             const frisk::StaticDMAInputSizes &asmSourceBytes,
                              bool cleanupLate,
                              bool canonicalizeExport = false,
                              bool reuseLeaderRead = false,
@@ -401,13 +448,13 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
   // choosing a capacity fallback, while keeping explicit schedules untouched.
   if (!dynamicDMABytesPerSeq.empty() && canonicalizeExport && !preserveSchedule)
     mlir::frisk::canonicalizeLLVMExport(module);
-  if (asmSourceBytes || !dynamicDMABytesPerSeq.empty())
+  if (!asmSourceBytes.empty() || !dynamicDMABytesPerSeq.empty())
     mlir::frisk::lowerWideAsyncDMAToBufferAsm(module, asmSourceBytes, reuseLeaderRead,
                                            dynamicDMABytesPerSeq);
   else if (splitPackedDMA)
     mlir::frisk::splitFullWaveAsyncDMAToDwords(module);
   mlir::frisk::protectAsyncDMASourceAddresses(module);
-  if (!splitPackedDMA && !asmSourceBytes && dynamicDMABytesPerSeq.empty())
+  if (!splitPackedDMA && asmSourceBytes.empty() && dynamicDMABytesPerSeq.empty())
     mlir::frisk::lowerWideAsyncDMAToHCU(module);
   dumpLLVMPass(module, dumpPasses, "lowerAsyncDMA");
 
@@ -1046,24 +1093,26 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     return 1;
   }
   attachSourceLocationsFromText(*src, arguments[1]);
-  unsigned asmSourceBytes = 0;
+  Operation *attention = src->lookupSymbol<func::FuncOp>("Attn_p2").getOperation();
+  if (!attention)
+    attention = src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation();
   SmallVector<uint64_t> dynamicDMABytesPerSeq;
   if (dmaExport == "asm128") {
     auto function = src->lookupSymbol<func::FuncOp>("Attn");
     if (!function) function = src->lookupSymbol<func::FuncOp>("Attn_p2");
-    if (!function || function.getNumArguments() < 3) {
+    bool dynamicABI = function && function->hasAttr("frisk.seq_len_args");
+    auto boundsOwner = dyn_cast_or_null<FunctionOpInterface>(
+        !dynamicABI && attention ? attention : function.getOperation());
+    if (!boundsOwner || boundsOwner.getNumArguments() < 3) {
       llvm::errs() << "asm128 requires statically bounded attention inputs\n";
       return 1;
     }
-    bool dynamicABI = function->hasAttr("frisk.seq_len_args");
     if (dynamicABI) {
       // Detailed shape/stride/binding checks run in materializeDynamicAttentionABI.
       // Mark guarded copy specialization before promotion can introduce DMA.
       function->setAttr("frisk.dynamic_buffer_dma", UnitAttr::get(ctx.get()));
-    }
-    for (Type arg : function.getArgumentTypes().take_front(3)) {
-      auto tensor = dyn_cast<ShapedType>(arg);
-      if (dynamicABI) {
+      for (Type arg : boundsOwner.getArgumentTypes().take_front(3)) {
+        auto tensor = dyn_cast<ShapedType>(arg);
         if (!tensor || !tensor.hasRank() || tensor.getNumDynamicDims() != 1 ||
             !tensor.getElementType().isF16()) return 1;
         uint64_t factor = 2;
@@ -1076,42 +1125,9 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
           factor *= extent;
         }
         dynamicDMABytesPerSeq.push_back(factor);
-        continue;
       }
-      if (!tensor || !tensor.hasStaticShape() || !tensor.getElementType().isF16()) return 1;
-      uint64_t bytes = uint64_t(tensor.getNumElements()) * 2;
-      if (!bytes || bytes > UINT32_MAX || (asmSourceBytes && asmSourceBytes != bytes)) {
-        llvm::errs() << "asm128 requires equal-size FP16 inputs smaller than 4GiB\n";
-        return 1;
-      }
-      if (auto memref = dyn_cast<MemRefType>(arg); memref && !memref.getLayout().isIdentity()) {
-        // Block IR retains explicit strides, including K's logical transpose.
-        // The buffer descriptor bounds cover the whole allocation only when
-        // these strides describe a dense permutation with zero base offset.
-        SmallVector<int64_t> strides;
-        int64_t offset;
-        bool dense = succeeded(memref.getStridesAndOffset(strides, offset)) &&
-                     offset == 0;
-        if (dense) {
-          SmallVector<std::pair<int64_t, int64_t>> dimensions;
-          for (auto [stride, size] : llvm::zip(strides, memref.getShape()))
-            if (size > 1) dimensions.emplace_back(stride, size);
-          llvm::sort(dimensions);
-          uint64_t expectedStride = 1;
-          for (auto [stride, size] : dimensions) {
-            if (stride <= 0 || uint64_t(stride) != expectedStride) {
-              dense = false;
-              break;
-            }
-            expectedStride *= size;
-          }
-        }
-        if (!dense) {
-          llvm::errs() << "asm128 requires dense input allocation bounds\n";
-          return 1;
-        }
-      }
-      asmSourceBytes = bytes;
+    } else if (failed(validateStaticDMAInputs(boundsOwner.getArgumentTypes()))) {
+      return 1;
     }
   }
   // BK is a lowering hint; tensor attention always retains full-D values and
@@ -1119,9 +1135,6 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   DenseI64ArrayAttr attentionTiles;
   Attribute qkPipelineHint;
   Attribute qkSimplifyLoop;
-  Operation *attention = src->lookupSymbol<func::FuncOp>("Attn_p2").getOperation();
-  if (!attention)
-    attention = src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation();
   if (attention) {
     attentionTiles = attention->getAttrOfType<DenseI64ArrayAttr>("frisk.attention_tiles");
     qkPipelineHint = attention->getAttr("frisk.qk_pipeline_hint");
@@ -1202,6 +1215,13 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     llvm::outs() << "\n---------- after createFriskFuseBlockOpsPass ---------\n"; llvm::outs().flush();src->dump();
 
     AddPass(frisk::createConvertFriskToBasePass());
+  }
+
+  // Graph argument layouts are materialized during graph-to-block lowering.
+  if (dmaExport == "asm128" && dynamicDMABytesPerSeq.empty() && inputIR == "frisk.graph_ir") {
+    auto kernel = src->lookupSymbol<func::FuncOp>("Attn_p2");
+    if (kernel && failed(validateStaticDMAInputs(kernel.getArgumentTypes())))
+      return 1;
   }
 
   // Apply explicit overrides at the common block-IR entry point. Otherwise
@@ -1711,6 +1731,16 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
         true, mathMode == "approx" || mathMode == "mmac-exp2"));
     llvm::outs() << "\n---- after thread softmaxCvtPack -----\n";
     llvm::outs().flush(); src->dump();
+  }
+  // Bare-pointer lowering preserves the function symbol and argument order.
+  // Keep an entry per actual allocation, including kernels besides Attn_p2.
+  frisk::StaticDMAInputSizes asmSourceBytes;
+  if (dmaExport == "asm128" && dynamicDMABytesPerSeq.empty()) {
+    for (auto kernel : src->getOps<func::FuncOp>()) {
+      auto &sizes = asmSourceBytes[kernel.getSymName()];
+      for (Type type : kernel.getArgumentTypes())
+        sizes.push_back(getStaticDMAInputSize(type).first);
+    }
   }
   mlir::ModuleOp mod = *src;
   if (analyzeRegisterPressure)

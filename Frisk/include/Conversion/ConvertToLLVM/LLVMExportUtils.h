@@ -3,6 +3,8 @@
 
 #include <string>
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include <cstdint>
 
 namespace llvm {
@@ -52,9 +54,11 @@ void lowerWideAsyncDMAToHCU(llvm::Module &module);
 /// use on partial-wave tails. Only source addresses cross lanes; data stays DMA.
 void splitFullWaveAsyncDMAToDwords(llvm::Module &module);
 
+using StaticDMAInputSizes = llvm::StringMap<llvm::SmallVector<uint32_t>>;
+
 /// Experimental gfx9 buffer DMA export, following example.cpp's offen asm.
-/// Sources must resolve to uniform kernel pointer arguments, and every source
-/// tensor has sourceBytes bytes (<4GiB). Retains per-lane physical addresses.
+/// Sources must resolve to uniform kernel pointer arguments. The static byte
+/// range (<4GiB) is indexed by kernel symbol and argument. Retains per-lane addresses.
 /// Replaces wait.asyncmark(0) with an explicit VMEM wait for opaque asm loads.
 // With reuseLeaderRead, an LDS base that is already a readfirstlane is passed
 // straight to M0 instead of being read a second time at the DMA.
@@ -63,7 +67,8 @@ void splitFullWaveAsyncDMAToDwords(llvm::Module &module);
 // base; its capacity is independent of the full allocation. Unproved windows
 // use the qLen/kvLen capacity guard and synchronous 64-bit fallback. Both paths
 // require the same logical full-tile proof.
-void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
+void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
+    const StaticDMAInputSizes &staticSourceBytes,
     bool reuseLeaderRead = false, llvm::ArrayRef<uint64_t> dynamicBytesPerSeq = {});
 
 /// Generic instruction cleanup; does not recognize MMA or restore contracts.

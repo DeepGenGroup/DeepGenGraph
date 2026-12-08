@@ -214,10 +214,19 @@ int main(int argc, char **argv) {
   else if (splitDMA)
     mlir::frisk::splitFullWaveAsyncDMAToDwords(*module);
   else if (dynamicDMA)
-    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, 0, false, {8192, 8192, 8192});
-  else if (asmDMA)
-    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, 33554432);
-  else if (hcuDMA) {
+    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, {}, false, {8192, 8192, 8192});
+  else if (asmDMA) {
+    mlir::frisk::StaticDMAInputSizes sizes;
+    for (const auto &function : *module) {
+      if (function.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL) continue;
+      auto &bytes = sizes[function.getName()];
+      bytes = {33554432, 8388608, 4194304};
+      for (const auto &arg : function.args())
+        if (arg.getArgNo() < bytes.size() && arg.getDereferenceableBytes())
+          bytes[arg.getArgNo()] = static_cast<uint32_t>(arg.getDereferenceableBytes());
+    }
+    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, sizes);
+  } else if (hcuDMA) {
     mlir::frisk::protectAsyncDMASourceAddresses(*module);
     mlir::frisk::lowerWideAsyncDMAToHCU(*module);
   }

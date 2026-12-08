@@ -34,6 +34,24 @@ def main():
         return subprocess.run([args.export_tool, '--buffer-asm-dma', '-'], input=text,
                               text=True, capture_output=True, check=check)
 
+    for index, capacity in enumerate((33554432, 8388608, 4194304)):
+        source = fixture(256).replace('ptr addrspace(1) %0, i32 %source.plus',
+                                     f'ptr addrspace(1) %{index}, i32 %source.plus')
+        result = export(source).stdout
+        assert re.search(r'insertelement <4 x i32> [^\n]+, i32 '
+                         rf'{capacity}, i(?:32|64) 2\b', result), (index, capacity)
+    print('PASS buffer descriptors use the capacity of the DMA source argument')
+
+    source = fixture(256)
+    first = source.index('define amdgpu_kernel')
+    attributes = source.index('attributes #0')
+    second = source[first:attributes].replace('@copy_probe(', '@small_copy_probe(')
+    second = second.replace('%0, ptr addrspace(1) %1', 'dereferenceable(2097152) %0, ptr addrspace(1) %1', 1)
+    result = export(source[:attributes] + second + source[attributes:]).stdout
+    small_kernel = result.split('define amdgpu_kernel void @small_copy_probe', 1)[1]
+    assert re.search(r'insertelement <4 x i32> [^\n]+, i32 2097152, i(?:32|64) 2\b', small_kernel)
+    print('PASS equal argument ordinals in distinct kernels use their own descriptor capacities')
+
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         for participants in (128, 256):

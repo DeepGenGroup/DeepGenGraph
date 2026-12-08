@@ -477,12 +477,13 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
 }
 } // namespace
 
-void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
+void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
+    const StaticDMAInputSizes &staticSourceBytes,
     bool reuseLeaderRead, llvm::ArrayRef<uint64_t> dynamicBytesPerSeq) {
   auto *generic = module.getFunction("llvm.amdgcn.global.load.async.lds");
   auto *planned = module.getFunction(PlannedAsyncDMA);
   if (!generic && !planned) return;
-  if (!sourceBytes && dynamicBytesPerSeq.size() != 3)
+  if (staticSourceBytes.empty() && dynamicBytesPerSeq.size() != 3)
     llvm::report_fatal_error("buffer DMA requires static bounds or dynamic Q/K/V byte factors");
   SmallVector<llvm::CallInst *> copies;
   for (auto *function : {generic, planned}) {
@@ -508,6 +509,7 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
         !aux || !aux->isZero() || !base ||
         call->getFunction()->getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL)
       llvm::report_fatal_error("buffer asm requires 8B or 16B/zero-control DMA from a kernel tensor argument");
+    unsigned arg = base->getArgNo();
     if (!llvm::is_contained(functions, call->getFunction())) functions.push_back(call->getFunction());
     llvm::IRBuilder<> b(call);
     b.SetCurrentDebugLocation(call->getDebugLoc());
@@ -526,10 +528,11 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
     llvm::Value *rsrc = llvm::PoisonValue::get(v4i32);
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(baseBits, i32), uint64_t(0));
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(b.CreateLShr(baseBits, 32), i32), 1);
-    llvm::Value *byteRange = b.getInt32(window ? window->second : sourceBytes);
-    if (!window && !dynamicBytesPerSeq.empty()) {
+    llvm::Value *byteRange;
+    if (window) {
+      byteRange = b.getInt32(window->second);
+    } else if (!dynamicBytesPerSeq.empty()) {
       auto *function = call->getFunction();
-      unsigned arg = base->getArgNo();
       if (arg >= 3 || function->arg_size() != 6 ||
           !function->getArg(4)->getType()->isIntegerTy(64) ||
           !function->getArg(5)->getType()->isIntegerTy(64))
@@ -537,6 +540,12 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
       auto *bytes = b.CreateMul(function->getArg(arg == 0 ? 4 : 5),
                                 b.getInt64(dynamicBytesPerSeq[arg]));
       byteRange = b.CreateTrunc(bytes, i32, "dma.buffer.bytes");
+    } else {
+      auto bounds = staticSourceBytes.find(base->getParent()->getName());
+      if (bounds == staticSourceBytes.end() || arg >= bounds->second.size() ||
+          !bounds->second[arg])
+        llvm::report_fatal_error("buffer asm requires static allocation bounds for the source argument");
+      byteRange = b.getInt32(bounds->second[arg]);
     }
     rsrc = b.CreateInsertElement(rsrc, byteRange, 2);
     // CK's gfx9 raw byte-addressed buffer descriptor: stride=0, no swizzle.
@@ -554,7 +563,6 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module, unsigned sourceBytes,
     if (!lds)
       lds = b.CreateCall(readFirst, {b.CreatePtrToInt(call->getArgOperand(1), i32)}, "dma.buffer.lds");
     if (!window && !dynamicBytesPerSeq.empty()) {
-      unsigned arg = base->getArgNo();
       auto *fits = b.CreateICmpULE(call->getFunction()->getArg(arg == 0 ? 4 : 5),
           b.getInt64(UINT32_MAX / dynamicBytesPerSeq[arg]), "dma.buffer.fits");
       llvm::Instruction *yes, *no;
