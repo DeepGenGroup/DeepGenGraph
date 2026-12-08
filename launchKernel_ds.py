@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-# For blockIR_causal_dynshape.mlir (physical BHSD Q/K/V, FP16):
+# For dynamic causal/noncausal attention (physical BHSD Q/K/V, FP16):
 # python launchKernel_ds.py --hsaco kernel_causal_dynshape.hsaco --q-len 4100 --kv-len 4100
 # ABI: Q_ptr, K_ptr, V_ptr, O_ptr, int64_t qLen, int64_t kvLen.
 # ============================================================
@@ -519,7 +519,7 @@ def compare_results(
 def parse_arguments(argv=None):
 
     parser = argparse.ArgumentParser(
-        description="Launch blockIR_causal_dynshape.mlir's six-argument causal kernel"
+        description="Launch a six-argument dynamic causal/noncausal attention kernel"
     )
 
     # --------------------------------------------------------
@@ -581,9 +581,10 @@ def parse_arguments(argv=None):
 
     parser.add_argument("--config", type=Path, help="Optional JSON launch configuration")
     causal_mode = parser.add_mutually_exclusive_group()
-    causal_mode.add_argument("--causal", dest="causal", action="store_true", default=None)
-    causal_mode.add_argument("--non-causal", dest="causal", action="store_false",
-                             help=argparse.SUPPRESS)
+    causal_mode.add_argument("--causal", dest="causal", action="store_true", default=None,
+                             help="Use a causal reference (default unless config specifies otherwise)")
+    causal_mode.add_argument("--noncausal", "--non-causal", dest="causal", action="store_false",
+                             help="Use a noncausal reference; the HSACO must implement noncausal attention")
     parser.add_argument("--shape", type=lambda x: parse_dimensions(x, 4),
                         help="Q shape B,H,Sq,D; default 1,32,4100,128; only Sq is dynamic")
     parser.add_argument("--q-len", "--qLen", dest="q_len", type=int,
@@ -626,7 +627,7 @@ def parse_arguments(argv=None):
             parser.error(f"{name} must be a positive signed 64-bit integer")
     B, H, _, D = args.shape
     if (B, H, D) != (1, 32, 128):
-        parser.error("blockIR_causal_dynshape.mlir fixes B=1, H=32, D=128")
+        parser.error("This dynamic attention ABI fixes B=1, H=32, D=128")
     args.shape = (B, H, args.q_len, D)
     expected_grid = ((args.q_len + 127) // 128, H, B)
     if args.grid is None:
@@ -635,11 +636,11 @@ def parse_arguments(argv=None):
     if args.grid != expected_grid:
         parser.error(f"This qLen requires --grid {','.join(map(str, expected_grid))}")
     if args.block != (256, 1, 1):
-        parser.error("blockIR_causal_dynshape.mlir requires --block 256,1,1")
+        parser.error("This dynamic attention ABI requires --block 256,1,1")
     if args.k_layout != "bhsd":
         parser.error("K's logical BHDS view requires physical BHSD storage: --k-layout bhsd")
-    if args.causal is not True:
-        parser.error("blockIR_causal_dynshape.mlir requires causal attention")
+    if type(args.causal) is not bool:
+        parser.error("causal must be a JSON boolean")
     if type(args.shared_mem) is not int or args.shared_mem < 0:
         parser.error("--shared-mem must be non-negative")
     if not isinstance(args.kernel, str) or not args.kernel:
@@ -757,7 +758,7 @@ def main(argv=None):
         shared_mem_bytes=args.shared_mem
     ) as launch:
         baseline, time_base, time_ours = benchmark_attention(
-            lambda: attention_baseline_sdpa(q, k, v, causal=True),
+            lambda: attention_baseline_sdpa(q, k, v, causal=args.causal),
             launch,
             warmup=args.warmup,
             repeat=args.repeat,
