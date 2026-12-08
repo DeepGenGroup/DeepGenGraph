@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "SynchronizationCleanup.h"
+#include "llvm/ADT/DenseSet.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
@@ -15,6 +16,7 @@
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include <memory>
 #include <optional>
+#include <tuple>
 
 namespace mlir::frisk {
 
@@ -299,6 +301,142 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInit
   return true;
 }
 
+// Kernel.signature supplies typed arguments and structured shape/stride trees.
+// Scalar positions are preserved. Each global buffer becomes one bare pointer;
+// its descriptor is reconstructed from its own declaration, independent of
+// attention roles, argument count/order, rank, dtype or other buffers' shapes.
+static bool validSignatureExpr(Attribute attr, func::FuncOp function) {
+  if (auto integer = dyn_cast<IntegerAttr>(attr))
+    return integer.getType().isInteger(64);
+  auto expr = dyn_cast<DictionaryAttr>(attr);
+  if (!expr) return false;
+  if (auto argument = expr.getAs<IntegerAttr>("argument"))
+    return expr.size() == 1 && argument.getType().isInteger(64) &&
+        argument.getInt() >= 0 && argument.getInt() < function.getNumArguments() &&
+        function.getArgument(argument.getInt()).getType().isIndex();
+  auto op = expr.getAs<StringAttr>("op");
+  auto operands = expr.getAs<ArrayAttr>("operands");
+  if (expr.size() != 2 || !op || !operands || operands.size() != 2)
+    return false;
+  StringRef name = op.getValue();
+  if (name != "+" && name != "-" && name != "*" && name != "//" && name != "ceildiv")
+    return false;
+  if (!llvm::all_of(operands, [&](Attribute operand) {
+        return validSignatureExpr(operand, function);
+      }))
+    return false;
+  if (name == "//" || name == "ceildiv")
+    if (auto divisor = dyn_cast<IntegerAttr>(operands[1]); divisor && divisor.getInt() <= 0)
+      return false;
+  return true;
+}
+
+static Value materializeSignatureExpr(Attribute attr, func::FuncOp function,
+                                      OpBuilder &builder) {
+  Location loc = function.getLoc();
+  if (auto integer = dyn_cast<IntegerAttr>(attr))
+    return builder.create<arith::ConstantIndexOp>(loc, integer.getInt());
+  auto expr = cast<DictionaryAttr>(attr);
+  if (auto argument = expr.getAs<IntegerAttr>("argument"))
+    return function.getArgument(argument.getInt());
+  auto operands = expr.getAs<ArrayAttr>("operands");
+  Value lhs = materializeSignatureExpr(operands[0], function, builder);
+  Value rhs = materializeSignatureExpr(operands[1], function, builder);
+  StringRef op = expr.getAs<StringAttr>("op").getValue();
+  if (op == "+") return builder.create<arith::AddIOp>(loc, lhs, rhs);
+  if (op == "-") return builder.create<arith::SubIOp>(loc, lhs, rhs);
+  if (op == "*") return builder.create<arith::MulIOp>(loc, lhs, rhs);
+  if (op == "//") return builder.create<arith::FloorDivSIOp>(loc, lhs, rhs);
+  return builder.create<arith::CeilDivSIOp>(loc, lhs, rhs);
+}
+
+static LogicalResult materializeSignatureABI(ModuleOp module) {
+  for (auto function : module.getOps<func::FuncOp>()) {
+    Attribute attr = function->getAttr("frisk.kernel_signature");
+    if (!attr) continue;
+    auto signature = dyn_cast<ArrayAttr>(attr);
+    auto reject = [&](StringRef message) { return function.emitError(message); };
+    if (!signature || signature.size() != function.getNumArguments() ||
+        function.isDeclaration() || function.getNumResults() ||
+        !function->hasAttr("thread_num") ||
+        !SymbolTable::symbolKnownUseEmpty(function, module))
+      return reject("kernel signature ABI requires one declaration per argument of an externally launched void kernel");
+    llvm::SmallDenseSet<StringRef> names;
+    // Validate the complete contract before rewriting any function arguments.
+    for (auto [position, entry] : llvm::enumerate(signature)) {
+      auto declaration = dyn_cast<DictionaryAttr>(entry);
+      if (!declaration) return reject("kernel signature entries must be dictionaries");
+      auto name = declaration.getAs<StringAttr>("name");
+      auto declaredType = declaration.getAs<TypeAttr>("type");
+      Type type = function.getArgument(position).getType();
+      if (!name || name.getValue().empty() || !names.insert(name.getValue()).second ||
+          !declaredType || declaredType.getValue() != type)
+        return reject("kernel signature names must be unique and declared types must match function arguments");
+      auto buffer = dyn_cast<MemRefType>(type);
+      if (!buffer) {
+        if (!(type.isIndex() || type.isInteger(1) || type.isF16() || type.isBF16() ||
+              type.isF32() || type.isF64()) || declaration.size() != 2)
+          return reject("kernel signature contains an unsupported scalar declaration");
+        continue;
+      }
+      auto shape = declaration.getAs<ArrayAttr>("shape");
+      auto strides = declaration.getAs<ArrayAttr>("strides");
+      SmallVector<int64_t> typeStrides;
+      int64_t offset;
+      Type element = buffer.getElementType();
+      if (declaration.size() != 4 || buffer.getMemorySpaceAsInt() != 1 ||
+          !(element.isF16() || element.isBF16() || element.isF32() || element.isF64()) ||
+          !shape || !strides || shape.size() != buffer.getRank() ||
+          strides.size() != buffer.getRank() ||
+          failed(buffer.getStridesAndOffset(typeStrides, offset)) || offset != 0)
+        return reject("kernel signature buffers require global floating-point memrefs with zero-offset strided layouts and rank-matched shape/strides");
+      for (unsigned dim = 0; dim < shape.size(); ++dim) {
+        for (auto [expr, expected, isShape] : {
+                 std::tuple<Attribute, int64_t, bool>{shape[dim], buffer.getDimSize(dim), true},
+                 std::tuple<Attribute, int64_t, bool>{strides[dim], typeStrides[dim], false}}) {
+          if (!validSignatureExpr(expr, function))
+            return reject("kernel signature shape/stride expressions must reference index arguments and supported integer operators");
+          auto constant = dyn_cast<IntegerAttr>(expr);
+          if ((!ShapedType::isDynamic(expected) && (!constant || constant.getInt() != expected)) ||
+              (constant && (isShape ? constant.getInt() <= 0 : constant.getInt() < 0)))
+            return reject("kernel signature shape/stride expressions disagree with static memref dimensions or strides");
+        }
+      }
+    }
+    OpBuilder builder(&function.front(), function.front().begin());
+    SmallVector<Type> inputs(function.getArgumentTypes());
+    for (auto [position, entry] : llvm::enumerate(signature)) {
+      auto type = dyn_cast<MemRefType>(inputs[position]);
+      if (!type) continue;
+      auto declaration = cast<DictionaryAttr>(entry);
+      auto expand = [&](ArrayAttr expressions) {
+        SmallVector<OpFoldResult> result;
+        for (Attribute expr : expressions) {
+          if (auto constant = dyn_cast<IntegerAttr>(expr))
+            result.push_back(builder.getIndexAttr(constant.getInt()));
+          else
+            result.push_back(materializeSignatureExpr(expr, function, builder));
+        }
+        return result;
+      };
+      auto sizes = expand(declaration.getAs<ArrayAttr>("shape"));
+      auto strides = expand(declaration.getAs<ArrayAttr>("strides"));
+      auto carrier = MemRefType::get({1}, type.getElementType(), AffineMap(), type.getMemorySpace());
+      BlockArgument pointer = function.getArgument(position);
+      pointer.setType(carrier);
+      inputs[position] = carrier;
+      auto descriptor = builder.create<memref::ReinterpretCastOp>(
+          function.getLoc(), type, pointer, builder.getIndexAttr(0), sizes, strides);
+      pointer.replaceAllUsesExcept(descriptor.getResult(), descriptor);
+    }
+    function.setType(FunctionType::get(module.getContext(), inputs, {}));
+    function->removeAttr("frisk.kernel_signature");
+    function->removeAttr("frisk.seq_len_args");
+  }
+  return success();
+}
+
+// Compatibility path for handwritten legacy IR without Kernel.signature.
 // External attention ABI: four allocation pointers followed by qLen/kvLen
 // (index, lowered to i64). The explicit binding is independent of SSA names.
 // Only sequence-major dense BHSD storage is supported; K exposes its logical
@@ -382,6 +520,7 @@ static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
 
 bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
                     Target target, bool coalesceWaits, bool nativeExp2) {
+  if (failed(materializeSignatureABI(mod))) return false;
   if (failed(materializeDynamicAttentionABI(mod))) return false;
   mlir::PassManager pm(context);
   bool preserveSchedule = false;

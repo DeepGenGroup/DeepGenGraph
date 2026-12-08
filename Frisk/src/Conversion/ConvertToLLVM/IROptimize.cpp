@@ -30,6 +30,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Matchers.h"
@@ -945,7 +946,13 @@ public:
     nodes[entry].unknown = nodes[exit].unknown = !kernel;
     for (unsigned index : barriers) {
       SmallVector<BarrierAccess> before, after;
-      if (!collect(index, false, before) || !collect(index, true, after))
+      if (!collect(index, false, before))
+        continue;
+      // If every predecessor path reaches a collective boundary without a
+      // memory access, this barrier orders nothing new. An opaque operation
+      // after it cannot introduce a dependency in that empty preceding phase.
+      // This also handles wait; barrier; register shuffle; barrier; async IO.
+      if (!before.empty() && !collect(index, true, after))
         continue;
       bool conflict = llvm::any_of(before, [&](const BarrierAccess &a) {
         return llvm::any_of(after, [&](const BarrierAccess &b) {
@@ -1048,7 +1055,12 @@ private:
       node.unknown = true;
       return;
     }
-    if (isa<memref::AllocOp, memref::AllocaOp>(op) || isMemoryEffectFree(op))
+    // ds_bpermute exchanges registers within a wave; it does not access the
+    // program's LDS allocation. Its ROCDL definition has no memory-effect
+    // interface, so recognize it explicitly without treating arbitrary target
+    // intrinsics as pure. We only remove barriers, never move the shuffle.
+    if (isa<memref::AllocOp, memref::AllocaOp, ROCDL::DsBpermuteOp>(op) ||
+        isMemoryEffectFree(op))
       return;
     // Do not infer completion or synchronization semantics from memory effects
     // alone: async copies, atomics, fences, calls and opaque asm stay unknown.

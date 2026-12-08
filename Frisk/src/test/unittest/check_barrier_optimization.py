@@ -79,6 +79,25 @@ def main():
           READ.replace("%v =", "%w =") + OUTPUT, [])
     check("adjacent_keep_one", WRITE + barrier("a") + barrier("b") +
           READ + OUTPUT, ["b"])
+    shuffle = '''
+      %lane = arith.constant 0 : i32
+      %bits = arith.bitcast %x : f32 to i32
+      %shuffled = rocdl.ds_bpermute %lane, %bits : (i32, i32) -> i32
+    '''
+    check("register_shuffle_between_barriers", WRITE + barrier("a") + shuffle +
+          barrier("b") + READ + OUTPUT, ["b"])
+    # This is the deferred reduction's exit shape: an opaque async boundary
+    # requires publication, while register exchange cannot require another.
+    check("async_exit_shuffle", '"test.async_copy"(%a) : (memref<16xf32, 3>) -> ()\n' +
+          barrier("publish") + shuffle + barrier("duplicate") + READ + OUTPUT,
+          ["publish"])
+    check("async_exit_shuffle_before_opaque_tail",
+          '"test.async_copy"(%a) : (memref<16xf32, 3>) -> ()\n' +
+          barrier("publish") + shuffle + barrier("duplicate") +
+          '"test.async_copy"(%a) : (memref<16xf32, 3>) -> ()\n' +
+          barrier("tail_publish") + READ + OUTPUT, ["publish", "tail_publish"])
+    check("shuffle_does_not_hide_RAW", WRITE + shuffle + barrier("raw") + READ + OUTPUT,
+          ["raw"])
     check("tail_shared_to_global", WRITE + barrier("ready") + READ +
           barrier("tail") + OUTPUT, ["ready"])
     check("global_RAW", (WRITE + barrier("raw") + READ + OUTPUT)

@@ -639,8 +639,10 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(baseBits, i32), uint64_t(0));
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(b.CreateLShr(baseBits, 32), i32), 1);
 
-    llvm::Value *byteRange = b.getInt32(window ? window->capacity : sourceBytes);
-    if (!window && !dynamicBytesPerSeq.empty()) {
+    llvm::Value *byteRange = nullptr;
+    if (window) {
+      byteRange = b.getInt32(window->capacity);
+    } else if (!dynamicBytesPerSeq.empty()) {
       auto *function = call->getFunction();
       if (arg >= 3 || function->arg_size() != 6 ||
           !function->getArg(4)->getType()->isIntegerTy(64) ||

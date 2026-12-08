@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Range-guarded causal masks: both lowering paths and conservative fallbacks."""
 from pathlib import Path
+import ctypes
 import re
 import subprocess
 import sys
@@ -24,6 +25,66 @@ def run(source, mode, typed=False):
         result=subprocess.run([*cmd,'--verify-each','-o',out],text=True,capture_output=True)
         assert result.returncode==0,result.stderr[-6000:]
         return out.read_text(),result.stderr
+
+
+def check_relative_semantics(lowered):
+    # Execute the actual emitted predicate, with arbitrary aligned origins
+    # and local coordinates supplied at its boundary. This also exercises
+    # unsigned wrap, which real attention allocations cannot reach.
+    name = r'%[\w.$-]+'
+    marker = lowered.index('{frisk.causal_mask_relative}')
+    selected = re.search(r'arith.select (' + name + r'),', lowered[marker:])
+    predicate = selected[1]
+    prefix = lowered[:marker + selected.end()]
+    definitions = dict(re.findall(r'^\s*(' + name + r') = (.*)$', prefix, re.M))
+    operations, leaves = {}, set()
+
+    def visit(value):
+        if value in operations or value in leaves:
+            return
+        expression = definitions.get(value, '')
+        if not re.match(r'arith\.(constant|index_cast|cmpi|andi|ori)\b', expression):
+            leaves.add(value)
+            return
+        for dependency in re.findall(name, expression):
+            visit(dependency)
+        operations[value] = expression.replace(' {frisk.causal_mask_relative}', '')
+
+    visit(predicate)
+    local_cmp = next(expr for expr in operations.values()
+                     if expr.startswith('arith.cmpi ult') and expr.endswith(': i32'))
+    r, c = [re.findall(name, operations[x])[0] for x in re.findall(name, local_cmp)]
+    origin_cmp = next(expr for expr in operations.values()
+                      if expr.startswith('arith.cmpi ult') and expr.endswith(': index'))
+    row, col = re.findall(name, origin_cmp)
+    assert leaves == {row, col, r, c}, leaves
+    source = 'module { func.func @predicate(' + ', '.join(
+        x + ': index' for x in (row, col, r, c)) + ') -> i1 {\n'
+    source += '\n'.join(f'{value} = {expr}' for value, expr in operations.items())
+    source += f'\nreturn {predicate} : i1\n}} }}'
+
+    def pipe(command, text):
+        return subprocess.run([str(x) for x in command], input=text, text=True,
+                              capture_output=True, check=True).stdout
+
+    llvm_bin = Path('/data2/xsl/install/bin')
+    dialect = pipe([TOOL, '--test-async-to-llvm'], source)
+    llvm = pipe([llvm_bin/'mlir-translate', '--mlir-to-llvmir'], dialect)
+    with tempfile.TemporaryDirectory(prefix='relative-mask-execution-') as directory:
+        obj, library = Path(directory)/'mask.o', Path(directory)/'mask.so'
+        pipe([llvm_bin/'llc', '-mtriple=x86_64-unknown-linux-gnu', '-filetype=obj',
+              '-relocation-model=pic', '-o', obj], llvm)
+        subprocess.run(['cc', '-shared', str(obj), '-o', str(library)], check=True)
+        fn = ctypes.CDLL(str(library)).predicate
+        fn.argtypes, fn.restype = [ctypes.c_uint64] * 4, ctypes.c_bool
+        mask = (1 << 64) - 1
+        origins = (0, 64, 128, 1 << 31, 1 << 32, 1 << 63, (1 << 64) - 64)
+        for row in origins:
+            for col in origins:
+                for r in range(64):
+                    for c in range(64):
+                        expected = ((row + r + 1) & mask) <= ((col + c) & mask)
+                        assert fn(row, col, r, c) == expected, (row, col, r, c)
 
 
 def main():
@@ -92,6 +153,34 @@ def main():
             '%last = arith.constant 63 : index\n    %rev = arith.subi %last, %block_id_y : index\n'
             '    %0 = arith.muli %rev, %c64 : index')
         assert 'frisk.causal_mask_select' in run(reverse,'finite',typed)[0]
+        # Aligned square tiles can compare local coordinates even when the
+        # global origin has no bounded launch range (dynamic attention).
+        square = SOURCE
+        for old, new in (
+            ('64x32x', '64x64x'), ('128x32x', '128x64x'), ('32x128x', '64x128x'),
+            ('ranges = [128, 32]', 'ranges = [128, 64]'),
+            ('ranges = [32, 128]', 'ranges = [64, 128]'),
+            ('sizes = [64, 32]', 'sizes = [64, 64]'), ('step 32', 'step 64'),
+            ('gpu.block_id  y {range = 64 : index}', 'gpu.block_id  y'),
+        ):
+            square = square.replace(old, new)
+        for mode in ('i32', 'finite'):
+            out, _ = run(square, mode, typed)
+            assert 'frisk.causal_mask_relative' in out
+            assert 'arith.constant -64 : index' in out, 'lost unsigned wrap guard'
+            if mode == 'i32':
+                assert 'frisk.add' in out
+                check_relative_semantics(out)
+        for altered in (
+            square.replace('%0 = arith.muli %block_id_y, %c64',
+                           '%0 = arith.addi %block_id_y, %c64'),
+            square.replace('step 64', 'step 32'),
+            square.replace('affine.for %loopK = 0', 'affine.for %loopK = 1'),
+            square.replace('cmpi ule', 'cmpi sle'),
+        ):
+            out, _ = run(altered, 'finite', typed)
+            assert 'frisk.causal_mask_relative' not in out
+        print('PASS relative mask alignment and fallback guards', typed, flush=True)
     print('PASS all causal mask range/semantics guards',flush=True)
 
 

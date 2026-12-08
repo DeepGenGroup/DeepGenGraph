@@ -417,7 +417,8 @@ public:
         auto dim = bid.getDimension();
         auto ub = GetBlockIdRange(bid);
         if (!ub) {
-          if (kernel->hasAttr("frisk.seq_len_args")) {
+          if (kernel->hasAttr("frisk.seq_len_args") ||
+              kernel->hasAttr("frisk.kernel_signature")) {
             // The host supplies ceildiv(qLen, BM). Do not invent a static
             // bound for a runtime-sized launch grid.
             dynamicGrid = true;

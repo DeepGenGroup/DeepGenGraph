@@ -119,8 +119,25 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
       width = b.create<arith::MinUIOp>(loc, remaining, width);
     }
     Value within = rem(linear, groupSpan);
-    Value logicalQ = add(start, rem(within, width));
-    Value logicalH = div(within, width);
+    Value remainder, logicalH;
+    if (dynamicQuery && group <= 4) {
+      // The positive launch contract bounds width to [1, group]. A small
+      // exact selection of constant quotients avoids lowering uniform index
+      // division through vector reciprocal/readfirstlane in every workgroup.
+      // Keep larger groups on the compact generic path.
+      logicalH = div(within, c(group));
+      remainder = rem(within, c(group));
+      for (int64_t n = group - 1; n >= 1; --n) {
+        Value divisor = c(n);
+        Value match = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, width, divisor);
+        logicalH = b.create<arith::SelectOp>(loc, match, div(within, divisor), logicalH);
+        remainder = b.create<arith::SelectOp>(loc, match, rem(within, divisor), remainder);
+      }
+    } else {
+      logicalH = div(within, width);
+      remainder = rem(within, width);
+    }
+    Value logicalQ = add(start, remainder);
     if (reverse)
       logicalQ = b.create<arith::SubIOp>(loc,
           b.create<arith::SubIOp>(loc, queries, c(1)), logicalQ);
