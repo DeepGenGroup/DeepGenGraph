@@ -48,8 +48,6 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     bz = _BlockIdx().z
     by = _BlockIdx().y
     bx = _BlockIdx().x
-    tx = _ThreadIdx().x
-
     scale = fr.cast(fr.constant(0.127531052, fr.f32), fr.f16)
     neg_inf = fr.constant(float("-inf"), fr.f32)
     zero = fr.constant(0.0, fr.f32)

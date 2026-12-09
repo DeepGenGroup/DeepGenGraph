@@ -1,5 +1,5 @@
 # =============================================================================
-# Attention 优化手段说明（2026-12-07 更新，含动态长度与尾块优化）
+# Attention 优化手段说明（2026-12-09 更新，含 Pass Pattern 与 Pipeline 边界）
 # =============================================================================
 #
 # 这是用 Python 语法写的“说明书”，不是可执行的 kernel。
@@ -8,15 +8,15 @@
 #   第 1 部分  术语：先把 wave / lane / tile / fragment / LDS / DMA 对齐
 #   第 2 部分  算法本身：不含任何优化，先弄懂要算什么
 #   第 3 部分  优化后的完整程序：优化都叠上以后长什么样
-#   第 4 部分  优化步骤总表：实际顺序、当前归属、开关和迁移关系
-#   第 5 部分  Pass 前后对比：含动态长度、尾块与 DMA 窗口补充，这部分最重要
+#   第 4 部分  优化步骤总表：实际顺序、Pattern、通用性、开关和迁移关系
+#   第 5 部分  Pass 前后对比：就地列出匹配条件、通用性边界和源码入口
 #   第 6 部分  近期验证记录：区分结构检查、CPU 模型与 GPU 实测
 #
 # 说明用配置（沿用 Frisk/generated_ir/wave_invariant_noncausal/command.sh）：
 #   输入 (B,H,S,D) = (1, 32, 4096, 128)，FP16，无 mask。
 #   BM = BN = 128，D = 128，BK = 32；256 线程，每个 workgroup 4 个 wave。
 #
-# 本次以 Frisk/ 当前工作区源码为准（2026-12-07），不再用旧目录的驱动推断流程。
+# 本次以 Frisk/ 当前工作区源码为准（2026-12-09），不再用旧目录的驱动推断流程。
 # 主程序：Frisk/src/main.cpp::readDeepgenGraphIRAndConvertToFriskPipeline；
 # 构建目标：FriskExe，默认构建产物为 Frisk/build/src/FriskExe。
 # Fragment 子流水：Frisk/src/Pipeline/FragmentScheduling.cpp；
@@ -29,7 +29,16 @@
 # “单步”= 上一版耗时 / 这一版耗时；组合收益不能拆成当前单个 Pass 的收益。
 # 第 6 部分保留 MyTest 等历史名称，不表示当前主程序仍叫 MyTest。
 #
+# Pattern 阅读约定：
+#   “Pattern”包括手写 matcher、数据流/别名分析、属性契约和转换规则，不只指 OpRewritePattern。
+#   表中开关表示驱动会调用；不代表输入一定命中。证明失败通常保留输入，非法契约可能报错。
+#   “通用性/边界”是按当前实现范围作的判断，不是所有变体都已实测；源码路径相对 Frisk/。
+#   第 4 部分覆盖每个表项，第 5 部分在功能说明旁给出更便于查代码的定位。
+#   以下默认没有 --ablate；八类消融的实际作用见 4I，不能简单按所在 IR 层理解。
+#
 # 当前职责与实际调用：
+#   新 GraphIR：90 LowerFriskGraph 直接生成 BlockIR；legacy GraphIR 才走 42~50。
+#   ABI：secondLowering 优先 91 materializeSignatureABI，再走 89 的 legacy 动态兼容检查。
 #   BlockIR：34 BlockLazySoftmaxBase → 83 BlockMaskAddBypass，之后才布局/线程化。
 #   之后按条件执行 86 PeelMaskedLoopTails → 87 SpecializeBlockIO，先分离完整块与尾块。
 #   流水：85 PreparePipeline → 88 HoistInvariantBlockInputs → 84 MultiVersionBuffer
@@ -43,10 +52,10 @@
 #   26/29/30/41 用 frisk.sched_barrier 固定调度边界，79 最终降为调度 intrinsic。
 #   MMA/转换锚点属性由 LLVM translation 补齐；25 的 early/late 仅做通用 LLVM 清理。
 #   71 普通 GM packet 预取在 ThreadIR；旧 --frag-prefetch / --frag-prefetch-words 已删除。
-#   动态长度：89 在 secondLowering 入口物化六参数 ABI；75 可用有界局部 DMA descriptor。
+#   动态长度：91 根据每个参数的 shape/strides 重建 ABI；89 保留六参数兼容路径；75 的 DMA 证明独立。
 #   6/13 的 finite mask 融合不再依赖 i32 缩窄成功；动态 KV padding 必须单独保留/证明消除。
 # 本次是说明文件与源码的对齐；第 6 部分已有实验不代表本次重新运行的 GPU 结果。
-# 第 2/3 部分仍是静态、无尾块的阅读示例；动态 qLen/kvLen 与受保护尾块见第 86~89/75 项。
+# 第 2/3 部分仍是静态、无尾块的阅读示例；动态长度/ABI 与受保护尾块见第 86~89/91/75 项。
 # 原优化编号 2~41 保留；新增流程编号从 42 起，编号不是执行序号。
 # 同编号重复出现表示多次调用或多个内部阶段；标为“内部”的行不额外运行一个 Pass。
 # 26/41 已合为通用 MMA 链交错；29/31 已合为通用 LDS 配对预取。
@@ -55,7 +64,7 @@
 #
 # 证据程度：第 5 部分的 before / after 是对 IR 改动的概括，来自 Pass 说明和源码；
 # “为什么快”里写“推断”的部分，没有经过单变量实验证实。
-# 注明“概括自 1014.md”的 Pass，没有逐行核对过源码。
+# 第 23 项的历史性能解释仍来自 1014.md；本次补核对当前实现的匹配入口，不追认历史单项收益。
 
 
 # =============================================================================
@@ -226,167 +235,481 @@ def final_program_one_block(bx, by):
 
 PIPELINE = [
     # ---- 进入 Frisk：把前端表达整理成统一的 block tile 操作 ----------------
-    # 42~50 仅用于 --input_ir=frisk.graph_ir；frisk.block_ir 从下方公共 block 入口接入。
+    # graph_ir 分两支：无 legacy deepgengraph.kernel 时先 CSE→90；旧 kernel 才走 42~50。
+    # 两类 graph 混用报错；frisk.block_ir 跳过两支。--emit=block-ir 在公共入口、36/40 之前返回。
+    # Pattern[90]：func 内已支持的 friskgraph tile/算术/matmul/online_softmax/IO 及受支持的循环分支容器。
+    # 通用性/边界：新前端转换：无硬编码 kernel 名；未知 tile consumer、masked shared IO 或不合法结果报错，克隆校验后提交。
+    # 匹配源码：src/Conversion/FriskGraphLowering/FriskGraphLowering.cpp::GraphLowering。
+    (90, "LowerFriskGraph",                  "新 GraphIR → block", "graph_ir 且无 legacy kernel；先 CSE",
+     "按 tile SSA 降为 BlockIR，展开 online_softmax，保留 NaN 传播语义与 launch/签名契约"),
+    # Pattern[42]：legacy deepgengraph.kernel 内的 device 函数/调用、输出 buffer 和可整理的指针表达。
+    # 通用性/边界：前端专用转换：依赖旧 dialect 的约定；新版 friskgraph 不经过此步。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DeepgengraphSimplify.cpp。
     (42, "DeepgenGraphSimplify",              "Frisk 前准备", "默认，Frisk 转换层版本",      "内联 device kernel，整理输出参数和指针"),
+    # Pattern[43]：legacy kernel 参数及前端维度 permutation 元数据。
+    # 通用性/边界：元数据分析：记录布局排列供后续转换使用，不自动推断任意用户 ABI。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DeepgengraphSimplify.cpp。
     (43, "AddKernelargPermuteInfo",           "Frisk 前准备", "默认",                      "记录参数的维度排列，避免把转置读错"),
+    # Pattern[44]：legacy kernel 内可表示为 affine 边界/步长的 scf.for。
+    # 通用性/边界：循环转换：只转换支持的结构并传递标记；不是对任意动态控制流的等价化简。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DeepgengraphToFrisk.cpp。
     (44, "ConvertScfForOp",                  "Frisk 前准备", "默认，转换可处理的循环",      "把循环写成更便于分析下标的 affine 形式"),
+    # Pattern[45]：legacy kernel 中参数、分配、copy 与计算之间的存储使用关系。
+    # 通用性/边界：分析/标注：依赖旧前端内存表达，区分 GM/LDS/register，不独立安排流水。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DgMemspaceAnalyze.cpp。
     (45, "MemspaceAnalyze",                  "Frisk 前准备", "默认，分析/标注",            "分清数据放显存、共享内存还是寄存器"),
+    # Pattern[46]：deepgengraph.kernel 的函数参数、launch/parallel 外壳和已知属性。
+    # 通用性/边界：dialect 转换：不匹配算术优化图，目标是合法 Frisk kernel 结构。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DeepgengraphToFrisk.cpp。
     (46, "ConvertKernelOpToFrisk",           "Frisk kernel", "默认",                      "转换 kernel 外壳、参数与并行结构"),
+    # Pattern[47]：legacy kernel 内已支持的 mem/copy/gemm/reduce/block 等 op 及相应类型。
+    # 通用性/边界：dialect 转换：逐 op 分派；未支持的 op 不能推定会自动保留业务语义。
+    # 匹配源码：src/Dialect/Frisk/Transforms/DeepgengraphToFrisk.cpp。
     (47, "ConvertMemAndCalcOp",              "Frisk kernel", "默认",                      "转换内部 copy/gemm/reduce/block 等操作"),
+    # Pattern[48]：builtin.unrealized_conversion_cast 的可对消链/类型桥接。
+    # 通用性/边界：标准转换清理：只能消除合法可协调的 cast，不能修复任意不匹配类型。
+    # 匹配源码：src/main.cpp；src/Conversion/ConvertToLLVM/LowerPipe.cpp。
     (48, "ReconcileUnrealizedCasts",         "通用清理", "转换后；导出末尾还会重跑",        "清掉转换过程中临时搭建的类型桥梁"),
+    # Pattern[49]：legacy Frisk kernel 中有可衔接 producer/consumer 数据流的 block。
+    # 通用性/边界：block 融合模式：基于 block 输入输出约定；与第 36 项 GEMM+add 算术融合不同。
+    # 匹配源码：src/Dialect/Frisk/Transforms/FriskCanonicalize.cpp。
     (49, "FriskFuseBlockOps",                "Frisk kernel", "默认",                      "按数据流合并相连 block，减少中间搬运"),
+    # Pattern[50]：frisk.kernel/parallel/block 外壳和支持的 block op。
+    # 通用性/边界：结构转换：生成 func/显式循环；新版 GraphIR 直接生成这一层，不重复运行。
+    # 匹配源码：src/Conversion/FriskToBase/FriskToBasePass.cpp。
     (50, "ConvertFriskToBase",               "转 block", "默认",                          "展开 kernel/parallel/block 等外壳，形成 func 和显式循环"),
     # 至此已全部接入 frisk
     # ---- tensor / block IR：算法结构 -------------------------------------
-    # DeepgenGraphSimplify / AddKernelargPermuteInfo 各运行一次，随后运行 ConvertScfForOp、
+    # 仅 legacy 分支：DeepgenGraphSimplify / AddKernelargPermuteInfo 各运行一次，随后运行 ConvertScfForOp、
     # MemspaceAnalyze，再接 ConvertKernelOpToFrisk → ConvertMemAndCalcOp
     # → ReconcileUnrealizedCasts → FriskFuseBlockOps → ConvertFriskToBase。
+    # Pattern[36]：同块、单用户、零累加器的 GEMM 后接同形状浮点 tile add；另一操作数可作 seed，间隔无写/同步/region。
+    # 通用性/边界：局部模式：需 allow-reassociation 且未 tiled/显式 scheduled；不要求 seed 一定是 alpha*O。
+    # 匹配源码：src/Dialect/Frisk/Transforms/FriskOpFuse.cpp::FuseGemmAdd。
     (36, "FriskOpFuse（分块前）",            "block",    "allow-reassociation=(math!=strict)", "先融合完整 PV 的 alpha*O 初值"),
+    # Pattern[40]：thread_num kernel 中恰好两个不转置 GEMM，共处一个 affine key 循环；静态 rank-2 FP16 Q/V 和可切片 producer 图。
+    # 通用性/边界：Attention 结构专用：tile 为 16 的正倍数且整除 D；改变 QK 归约需 reassociation，无既有 schedule，失败可能报错。
+    # 匹配源码：src/Conversion/FriskToBase/TileAttention.cpp::runOnOperation / tileQK / tileOutput。
     (40, "TileAttention",                    "block",    "QK=32，VO=32；math!=strict 可切 QK；frisk.qk_simplify_loop=false 可去标记",
      "真实切加载/分配；新 QK 归约循环默认带 frisk.simplify_loop + frisk.loopUnrollFull，供第 85/9/15 项展开；无 GPU 单项计时"),
     # --pipeline=1 在此标注手动 stage/order，第 5 项后才运行 PipelineSchedule。
+    # Pattern[36]：同块、单用户、零累加器的 GEMM 后接同形状浮点 tile add；另一操作数可作 seed，间隔无写/同步/region。
+    # 通用性/边界：局部模式：需 allow-reassociation 且未 tiled/显式 scheduled；不要求 seed 一定是 alpha*O。
+    # 匹配源码：src/Dialect/Frisk/Transforms/FriskOpFuse.cpp::FuseGemmAdd。
     (36, "FriskOpFuse（分块后）",            "block",    "同上",                          "补充分块暴露的融合机会"),
+    # Pattern[34]：带 online_softmax=exp2-v1 / softmax_role=running_max 的 max，完整匹配零种子 QK、row max、exp2、L/O 重缩放与最终 O/L。
+    # 通用性/边界：算法模式：函数顶层 affine key 循环、M=-inf/L=O=0、状态不逃逸、wave64 且一行不跨 wave；不是通用 exp2/max 优化。
+    # 匹配源码：src/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp::match / runOnOperation。
     (34, "BlockLazySoftmaxBase",             "block，tile/fuse 之后、布局转换之前", "--lazy-softmax-base=8；非 CP-SAT 且 math!=strict；默认 off",
      "改写 QK 初值与 softmax 基准递推，生成重缩放谓词和寄存器慢路径，fragment lowering 再生成 wave_any；历史实验版 1.0582x，非本次迁移计时"),
+    # Pattern[83]：相邻单用户 MaskOp→AddOp，同静态 rank-2 浮点 tile/layout；causal(+padding) mask 的 clear 值为 +0。
+    # 通用性/边界：mask 模式：起点/长度须 workgroup 一致，score 是 ComputedTile 或合法 vector；不能绕过 KV padding。
+    # 匹配源码：src/Conversion/FriskToBase/BlockMaskAddBypass.cpp::runOnOperation。
     (83, "BlockMaskAddBypass",                "block，第 34 项之后、布局转换之前", "--mask-add-bypass=approx；要求 math=approx 和 uniform-masks，且 fuse-mask-add 或 causal-mask=finite",
      "匹配相邻单用户 mask+add；完整可见 tile 返回 score，公共分支桥接保持布局，masked 分支禁止重复特化；含 CP-SAT；20 仍补处理"),
+    # Pattern[86]：未调度 affine.for 的 mem_mask 原点等于 iv、tile extent 等于 step，常量尾部或受支持的有界动态上界。
+    # 通用性/边界：IO 循环模式：仅函数入口层，动态路径还需 seq_len_args；保留状态、零轮语义和同一 clamped-end SSA。
+    # 匹配源码：src/Conversion/FriskToBase/CheckedGlobalIO.cpp::PeelMaskedLoopTailsPass。
     (86, "PeelMaskedLoopTails",              "block，34/83 之后", "非 CP-SAT 且 pipeline=0；匹配可拆分的 masked 循环",
      "完整 tile 主循环 + 零或一次尾块，传递同一 O/L/M 状态；动态上界共用 clamped end SSA"),
+    # Pattern[87]：copy+mem_mask 的访问 footprint 与边界可比较；score mask 可证明恒值或完整主循环可去 padding。
+    # 通用性/边界：IO 模式：能证明则去 mask，否则建立完整/尾块分支；已证明不完整的快分支延至布局后折叠。
+    # 匹配源码：src/Conversion/FriskToBase/CheckedGlobalIO.cpp::canOmitCopyMask / foldScoreMask。
     (87, "SpecializeBlockIO",                "block，DMA 规划之前", "默认；bypass-zero-score-add 由 mask-add-bypass=approx 控制",
      "证明完整 IO 后去 mask，或分成完整块快路径/受保护尾块；完整 KV 主循环另消除 score padding"),
+    # Pattern[2]：gpu.block_id 的两个不同轴及一致的正 range；动态 query 由 seq_len_args/query_tile 提供 ceil-div 网格。
+    # 通用性/边界：布局模式：静态二维网格可复用；动态路径仍依赖 Attention 长度契约，不能任意重排未知 grid。
+    # 匹配源码：src/Conversion/FriskToBase/ReorderWorkgroups.cpp::runOnOperation。
     (2,  "ReorderWorkgroups（早期分支）",     "block", "设置工作组重排选项；未启用 retention 或 CP-SAT 或 pipeline=1",
      "重排 query/head；支持动态 ceil(qLen/BM) 和不满分组；历史静态 1.0645x"),
-    (3,  "NormalizeAttentionKLayout",        "block",    "仅 graph_ir，且 Attn_p2 缺失或无 frisk.arg_layouts", "显式布局与直接 block 输入保留 ABI"),
+    # Pattern[3]：名为 Attn_p2 的四参数静态 rank-4 memref kernel；根据形状/arg_permutes/key-arg 识别 BHDS K。
+    # 通用性/边界：Attention 专用：会改变外部 K ABI；新版 GraphIR、显式 arg_layouts 和直接 BlockIR 跳过。
+    # 匹配源码：src/Conversion/FriskToBase/NormalizeAttentionKLayout.cpp::runOnOperation。
+    (3,  "NormalizeAttentionKLayout",        "block",    "仅 legacy graph_ir，且 Attn_p2 缺失或无 frisk.arg_layouts", "显式布局与直接 block 输入保留 ABI"),
+    # Pattern[4]：frisk.copy 的 GM(1)→LDS(3) 路径，静态 tile、兼容元素类型与可表达的 offset/view。
+    # 通用性/边界：访存模式：受保护的 masked copy 不直接变无条件 DMA；alignment 必须有证据或显式契约。
+    # 匹配源码：src/Conversion/FriskToBase/PromoteGlobalToSharedAsync.cpp。
     (4,  "PromoteGlobalToSharedAsync",       "block",    "FRISK_GM_TO_SHM_MODE 非 legacy", "将合适的 GM→LDS copy 改为异步搬运及显式 readiness"),
     # ---- 至此，attention 算法结构确定；下面开始规划数据搬运
-    # 非 CP-SAT：PreparePipeline（27/32 任一开启时）→ MultiVersionBuffer → AutoPipeline。
+    # 非 CP-SAT、未消融 block-scheduling：85（27/32 任一开启）→ 88（按条件）→ 84 → 51。
     # 后两者均接入 FriskExe；无标记且对应 V/K0 选项关闭时不改写。
+    # Pattern[85]：带 frisk.loopUnrollFull=true 的 affine 内循环，有外层循环且自身/祖先无 hint、slots 或既有 schedule。
+    # 通用性/边界：准备模式：常量 trip=1..64、每函数新增<=65536 op；legacy carrier 必须先能恢复 SSA 才展开。
+    # 匹配源码：src/Pipeline/PreparePipeline.cpp::exposeMarkedInnerLoops。
     (85, "PreparePipeline",                  "block，独立前置 Pass", "非 CP-SAT；FriskExe 中 27/32 任一开启时调用",
      "有界展开带 frisk.loopUnrollFull 的内层循环，先恢复 legacy vector carrier 的 SSA 递推；不分配版本、不生成调度"),
+    # Pattern[88]：入口循环的不变 block 输入链：完整或 full/tail 保护的 copy、寄存器读和缩放，源内存不可写且预算允许。
+    # 通用性/边界：数据流模式：不依赖 Q 名称；动态零轮的投机安全和主/尾等价输入复用均单独验证。
+    # 匹配源码：src/Conversion/FriskToBase/RetainInvariantFragments.cpp::HoistInvariantBlockInputsPass。
     (88, "HoistInvariantBlockInputs",         "block，85 之后、84 之前", "retain-fragment-words>0；非 CP-SAT 且 pipeline=0",
      "在预算内外提循环不变输入的完整块/受保护读、寄存器读取和缩放；较早保留 Q，供后续 K/V 复用 LDS"),
+    # Pattern[84]：hint/slots 标记 affine.for 中可独占的 GM→LDS 整 tile 单写者缓冲；或单独启用的顺序 GEMM-B 流/首 DMA 契约。
+    # 通用性/边界：存储模式：版本化与调度分离；循环依赖/别名需证明，V/K0 仅声明待后端校验的资源契约。
+    # 匹配源码：src/Pipeline/MultiVersionBuffer.cpp；src/Pipeline/LoopBufferPlan.cpp。
     (84, "MultiVersionBuffer",               "block，存储 Pass", "非 CP-SAT；循环标记 / 27 / 32 按需生效",
      "建立 S 槽 family、版本选择与读者交接；另声明 V 两槽和 K0 单槽跨轮复用；保持原 copy/wait 顺序"),
+    # Pattern[51]：有 hint/slots 的 affine.for 已具备有效 buffer family；GM→owned LDS 的单写者整 tile 搬运、直接读者与 wait 可闭合。
+    # 通用性/边界：循环模式：workgroup 一致、S>D、S<=64，未来地址可安全计算；失败保留存储版本，D=0 不生成预取。
+    # 匹配源码：src/Pipeline/LoopBufferPlan.cpp::analyze；src/Pipeline/AutoPipeline.cpp。
     (51, "AutoPipeline",                     "block，调度 Pass", "非 CP-SAT；消费 84 的存储结果；循环 D>0 / 27 / 32 按需生效",
      "不展开、不分配或增加版本；D=0 保留循环输入，D>0 生成预取/FIFO/出口等待；V/K0 只声明发射与依赖"),
+    # Pattern[27]：同 GM source 的 2..32 个顺序 async-copy/wait/GEMM-B 阶段，同 shape、owned LDS，读者在下次 copy 前结束。
+    # 通用性/边界：流模式：不按 V 参数名匹配；目前每块优先尾部的一条双槽流，别名/额外读者/交错副作用会拒绝。
+    # Pattern[32]：workgroup 一致外循环的首个随 iv 变化的 DMA，已有单槽跨轮存储契约，且最后读者/尾部锚点允许重发。
+    # 通用性/边界：跨轮模式：先证明存储释放、未来地址和退出 drain；K0 是典型实例，不是任意循环首 load 都能预取。
+    # 匹配源码：src/Pipeline/MultiVersionBuffer.cpp::planSharedCopyStream；src/Analysis/SharedMemoryPlan.cpp；src/Pipeline/AutoPipeline.cpp::planCrossIteration；src/Analysis/SharedMemoryPlan.cpp。
     ((27, 32), "V 双缓冲与跨 bn K0 契约",     "block，第 84/51 项内部", "--v-double-buffer=1 / --cross-bn-k0=1；FriskExe 联动存储、调度和后端",
      "84 声明 V slot / K0 单槽复用；51 指定 stage / issue-after 或首 DMA / 末片 readiness；均待后端校验"),
+    # Pattern[5]：GEMM 操作数的共享读取及 LowerInfo 推断出的线程/WMMA 布局，可映射到支持的 matrix-read 指令。
+    # 通用性/边界：硬件/布局模式：不能仅按“这是 V”判断；形状、对齐及目标指令共同限制。
+    # 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
     (5,  "PromoteGemmMatrixLoads",           "block",    "默认；透传 --wmma-layout",       "依照 GEMM 操作数布局选择矩阵读取，供后续 fragment lowering"),
     # CSE → PipelineSchedule（--pipeline=1）→ LowerFriskAsyncToSync（copy mode 为 sync）。
+    # Pattern[52]：未分配线程布局的 GEMM 起点及其 copy/elementwise/reduce/循环携带值数据流。
+    # 通用性/边界：内部分析：传播元素→lane/register 映射；受支持 op、硬件布局和冲突协调限制。
+    # 匹配源码：src/Analysis/LowerInfo.cpp。
     (52, "LowerInfoAnalysis（矩阵读选型）",    "block，第 5 项内部", "有未分配线程的 GEMM 时运行", "先推断各线程拿哪些元素，才能选择矩阵读"),
+    # Pattern[53]：带 pipeline.stage/order 数组的 affine.for，数组与 body op 对应且满足 stage/SSA/依赖校验。
+    # 通用性/边界：显式调度实现：不自动选择 stage；无标记不改写，错误计划可能报错。
+    # 匹配源码：src/Pipeline/PipelineSchedule.cpp。
     (53, "PipelineSchedule",                 "block，可选", "--pipeline=1；非 CP-SAT",        "按 stage/order 排好预热、稳态和收尾"),
+    # Pattern[54]：block async_copy_gm_to_shm、wait_buffer_ready 及其 task 使用。
+    # 通用性/边界：语义回退：改同步 copy/同步，必须保持 readiness；不是以性能模式匹配决定。
+    # 匹配源码：src/Conversion/FriskToBase/PromoteGlobalToSharedAsync.cpp::LowerFriskAsyncToSyncPass。
     (54, "LowerFriskAsyncToSync",            "block，可选", "FRISK_GM_TO_SHM_MODE=sync",      "把异步任务改回同步 copy，便于对照和回退"),
     # -- 至此，block级别的pipeline已确定
     # ---- asynccopy / 矩阵读语义已明确；开始完整的计算布局与存储布局规划
+    # Pattern[6]：支持的 block GEMM、elementwise、reduce、copy、mask、循环携带 tile，结合线程与布局信息生成 fragment。
+    # 通用性/边界：转换：按 op/type/layout 分派，不存在单一 Attention Pattern；未知 op 或布局不合法可能报错。
+    # 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
     (6,  "ConvertFriskBaseToFragmentIR",     "转 fragment", "--wmma-layout=b-permute --swizzle-k=8:6", "将 block 计算/访存转换为带类型和布局的 fragment SSA，保留可调度循环"),
+    # Pattern[52]：未分配线程布局的 GEMM 起点及其 copy/elementwise/reduce/循环携带值数据流。
+    # 通用性/边界：内部分析：传播元素→lane/register 映射；受支持 op、硬件布局和冲突协调限制。
+    # 匹配源码：src/Analysis/LowerInfo.cpp。
     (52, "LowerInfoAnalysis（完整线程布局）",  "block，第 6 项内部", "需要布局的计算运行；重新分析当前 IR", "从 GEMM 向前后传播，得到元素到线程/寄存器的映射"),
+    # Pattern[55]：producer/consumer 的布局不一致、可对消的逆转换，以及可证明的 wave 内坐标重排。
+    # 通用性/边界：布局模式：完整映射可证明才记录 shuffle_plan；不能把任意转置都当 wave 内 shuffle。
+    # 匹配源码：src/Conversion/FriskToBase/WmmaLayoutConversion.cpp；src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
     (55, "布局衔接 / PlanWmmaLayoutConversions", "block，第 6 项内部", "wmma-layout；跨 52/14 前后调用", "推断前选布局，推断后插入/折叠转换，14 后补 shuffle 计划"),
+    # Pattern[14]：循环携带值上的往返 convert_layout，内外使用允许改为 native 布局并在出口转换。
+    # 通用性/边界：布局模式：必须证明完整 lane/register 坐标对应；主/尾 O 衔接不是只比较向量 shape。
+    # 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp::sinkLoopLayoutConversions。
     (14, "sinkLoopLayoutConversions",        "block，第 6 项内部", "自动",                    "布局转换移出循环；验证完整 lane/register 坐标后支持主/尾循环 native O 交接；历史 causal: 1.1655x（含 25）"),
+    # Pattern[28]：共享分配及所有 producer/consumer 的访问映射、对齐、DMA 宽度、matrix-read 与 swizzle 约束。
+    # 通用性/边界：布局求解：按资源联合选合法方案；硬件代价/支持宽度限制通用性，不是只改 K 的地址位。
+    # 匹配源码：src/Analysis/SharedMemoryPlan.cpp。
     (28, "SharedMemoryPlan.layout",          "block，第 6 项内部", "--shared-copy-constraints=1:8:9:3", "历史 K DMA/swizzle: 1.0149x"),
+    # Pattern[37]：wait_buffer_ready 与对应 async task，等待之后存在尚未读取其目标缓冲的安全操作窗口。
+    # 通用性/边界：依赖模式：只下沉到首个真实读者之前；未知效果/别名/同步阻止继续移动。
+    # 匹配源码：src/Conversion/FriskToBase/SinkWaitBufferReady.cpp::sinkWaitBufferReady。
     (37, "SinkWaitBufferReady",              "block，第 6 项内部", "自动",                    "延迟 readiness；无单项计时"),
     # ---- fragment IR：计算还是语义操作，物理存储未定 ----------------------
     # 转换后先做 VectorSafeCanonicalizer，再融合剩余的 fragment 累加。
-    (7,  "FuseFragmentAccumulator",          "fragment", "默认",                          "把可融合的 fragment 加法并入 gemm_frag 累加器"),
+    # Pattern[7]：producer 循环生成 MMA delta tile；consumer 用相同 fragment 坐标 extract(old/delta)→add→insert，且覆盖/用途可证明。
+    # 通用性/边界：局部模式：合并逐片 add 与生产循环，保持 K 归约从零开始；不等同于把 old 塞进 MMA 初值。
+    # 匹配源码：src/Conversion/ConvertToLLVM/FuseFragmentAccumulator.cpp::fuseTypedAccumulator。
+    (7,  "FuseFragmentAccumulator",          "fragment", "默认",                          "将逐片 add 合入 MMA 结果的生产循环，保持 K 归约从零开始及原加法顺序"),
+    # Pattern[80]：组合入口按 options 调用 22→8→清理→9→10→29/31→11。
+    # 通用性/边界：Pipeline：自身无独立 matcher；各子 Pass 的 Pattern、合法性和开关分别生效。
+    # 匹配源码：src/Pipeline/FragmentScheduling.cpp::buildFragmentSchedulingPipeline。
     (80, "FragmentScheduling（frisk-fragment-scheduling）", "fragment，组合流水", "默认；CP-SAT 关闭 heuristic-scheduling",
      "统一入口 buildFragmentSchedulingPipeline；顺序：22 → 8 → canonicalize/CSE → 9(+CSE) → 10 → 29/31 → 11；各项按开关执行，CP-SAT 仍可运行 22/9/10"),
     # 子流水内先做 lane-sum deferral 再 reorder；canonicalize/CSE 保持在 reorder 后的既有边界。
     # 不能额外提前 CSE：共享广播载体可能改变 retention 切分及后续存储调度。
+    # Pattern[22]：零初值循环状态 s'=s+lane_sum(x) 或 s'=a*s+lane_sum(x)，a 在归约组内一致；允许已证明的 uniform lazy 分支。
+    # 通用性/边界：递推模式：fragment 为 f32 approx、寄存器元素<=128、无中间逃逸；thread legal 另匹配 i32 精确递推。
+    # 匹配源码：src/Conversion/FriskToBase/FragmentDeferLaneSum.cpp::match；src/Conversion/ConvertToLLVM/ThreadDeferLaneSum.cpp。
     (22, "FragmentDeferLaneSum",             "fragment，第 80 项内部，调度前", "--defer-lane-sum=approx；要求 math=approx；含 CP-SAT",
      "将循环内 reduce_frag 改为本地归约，循环出口插入 lane_reduce_frag；历史 causal 组合 1.0347x（含 20/21），无本次迁移单项计时"),
     # 统一入口已收拢为 FragmentScheduling；FriskFragIRReorder 仍是内部 Pass 的源码名。
+    # Pattern[8]：可证明依赖/别名安全的相邻 affine fragment 循环，以及可构造下一片 load/MMA lookahead 的循环。
+    # 通用性/边界：循环模式：融合和预取分别检查；已有显式调度、未知写别名、同步边界会限制移动。
+    # 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp::tryFuse / pipelineFragments。
     (8,  "FriskFragIRReorder",               "fragment，第 80 项内部", "非 CP-SAT 路径",       "循环融合 + fragment 一级 lookahead"),
+    # Pattern[9]：带 pipeline.scheduled 或 frisk.simplify_loop 的 affine/scf 小循环，常量有符号边界、合法步长和可证明 trip。
+    # 通用性/边界：通用循环模式：默认 trip<=8、每函数 2048 op 预算；动态、unsigned、溢出或超预算保留循环。
+    # 匹配源码：src/Pipeline/SimplifyLoopControl.cpp。
     (9,  "SimplifyLoopControl",              "fragment，第 80 项内部", "--simplify-loop-control=1；only-marked 默认 true，trip<=8，每函数 2048 op 预算",
      "展开带 pipeline.scheduled / frisk.simplify_loop 的常量小循环，删除零轮循环并折叠槽选择和 guard；第 40 项写入后者，已有流水/输入也可提供标记"),
     # 不变 fragment 保留会改变工作图；启发式和 CP-SAT 路径都在导出调度前执行。
+    # Pattern[10]：入口层 collective 循环中不变且不可写的 GM→LDS→fragment 读及纯计算链；常驻结果在 word 预算内。
+    # 通用性/边界：数据流模式：不识别 Q 名称；检查零轮安全、别名、调度和驻留预算，不能任意外提嵌套读取。
+    # 匹配源码：src/Conversion/FriskToBase/RetainInvariantFragments.cpp::Candidate。
     (10, "RetainInvariantFragments",         "fragment，第 80 项内部", "--retain-fragment-words=32", "按每线程 word 预算跨循环保留不变 fragment，减少重复读取；历史 causal: 1.08~1.10x/档"),
     # 非 CP-SAT 路径上任一距离非零即运行。
+    # Pattern[29]：LDS load_frag 的所有 use 都是同块 gemm_frag 的 A/B，依赖允许跨更早 MMA 提前读；thread 消费 fragment marker 配对。
+    # 通用性/边界：两层模式：逻辑层不限 K 名称；物理层仍要求支持的读宽、对齐和常量差，不能重新自选距离。
+    # Pattern[31]：第 29 项 LDS→GEMM 候选之前存在 local reduce_frag(lane_extent=1) 或支持的 add/min/max 计算窗口。
+    # 通用性/边界：局部窗口模式：仅移动合法地址依赖和读取，不跨 readiness/写入/collective；由 reduction-distance 单独控制。
+    # 匹配源码：src/Conversion/FriskToBase/PrefetchFragmentLDS.cpp::candidate；src/Conversion/ConvertToLLVM/ThreadPrefetchPairedLDS.cpp；src/Conversion/FriskToBase/PrefetchFragmentLDS.cpp::localReduction。
     ((29, 31), "PrefetchFragmentLDS",        "fragment，第 80 项内部", "--k-lds-prefetch=8 / --k-tail-prefetch=4，各自可选",
      "迁移前：普通窗口 1.0272x（FriskExe 路径）；归约窗口 1.0098x"),
+    # Pattern[11]：同块 async_copy、task/wait 和直接读者；依赖允许时提前 issue、把 wait 推到首次真实使用前。
+    # 通用性/边界：调度模式：受写冲突、collective、已有 schedule 约束；thread 再跑是基于新暴露的物理访问。
+    # 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp::scheduleAsyncCopies。
     (11, "ScheduleAsyncCopies",              "fragment，第 80 项内部", "启发式；子流水末尾", "在依赖与同步约束内提前 DMA、推迟 wait，覆盖搬运延迟"),
     # CP-SAT 在此调用 processScheduleJSON；--cpsat-stop-after=1 成功后直接返回。
+    # Pattern[56]：选中 FragmentIR 循环中的计算/共享读写/task 依赖与可展开静态子循环，或导入与此图相符的 JSON。
+    # 通用性/边界：调度接口：编译器导出/验证/应用，求解器在外部；不是与启发式调度无条件串联的 Pass。
+    # 匹配源码：src/Pipeline/ScheduleJSON.cpp。
     (56, "ScheduleJSON / CP-SAT",             "fragment，可选驱动步骤", "--cpsat-export/import/baseline", "第 10 项后导出/导入调度；替代第 11 项"),
     # shm liveliness 分析
+    # Pattern[12]：共享分配及其别名、读写、async task/wait 和循环交接。
+    # 通用性/边界：分析：构建生命周期/冲突，不能仅凭最后一个 SSA use 判断异步写已结束。
+    # 匹配源码：src/Analysis/LivelinessAnalyze.cpp。
     (12, "AnalyzeShmLiveness",               "fragment", "默认（只分析，不改 IR）",        "分析共享缓冲的使用区间和冲突，供存储规划与诊断"),
+    # Pattern[57]：fragment/thread SSA 值的定义、使用及对应寄存器 payload 类型。
+    # 通用性/边界：分析：报告逻辑活跃量，非硬件寄存器分配；不能据此保证无 spill。
+    # 匹配源码：src/Analysis/RegisterPressure.cpp。
     (57, "AnalyzeRegisterPressure（fragment）", "fragment，可选分析", "--analyze-register-pressure=1", "估算同时活跃的寄存器数据，查找压力峰值"),
     # ---- thread IR：reduce/布局变换展开为通信，确定物理 LDS ---------------
+    # Pattern[13]：带类型/布局的 fragment 访存、GEMM、elementwise、reduce、lane_reduce、layout conversion、wave_any。
+    # 通用性/边界：转换：按 fragment 寄存器形状和通信布局展开；受目标 MMA/shuffle 能力约束。
+    # 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
     (13, "ConvertFragmentToThreadIR",        "thread",   "默认",                          "展开 fragment 访存/计算、归约及布局通信；lane_reduce_frag→shuffle/add，wave_any→ROCDL ballot"),
     # FinalizeThreadTiling 移除 to/from_threadtile 桥接，随后 VectorSafeCanonicalizer → CSE。
+    # Pattern[58]：to_threadtile/from_threadtile 类型桥接及与布局相容的源/目标线程形状。
+    # 通用性/边界：类型转换：仅在形状/布局契约成立时消桥，不能抹去真实通信需求。
+    # 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
     (58, "FinalizeThreadTiling",              "thread", "默认",                            "清除 to/from_threadtile 桥接，落实线程数据形状"),
+    # Pattern[15]：已展开 fragment 的物理共享访问、task 依赖，以及早期存储/发射或 CP-SAT 契约。
+    # 通用性/边界：存储实现：重新校验物理槽、读者交接和容量；不能凭早期 marker 无条件双缓冲或删 barrier。
+    # 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp。
     (15, "LowerFriskFragments",              "thread",   "默认；启发式验证 27/32，CP-SAT 保留调度", "落实物理 LDS 分配与同步；非 CP-SAT 还展开 frisk.loopUnrollFull 循环（trip<=64，每函数累计新增 <=65536 op）"),
+    # Pattern[78]：已有 SharedMemoryPlan.layout 的共享分配、view 与全部读写地址。
+    # 通用性/边界：内部物化：统一应用 packing/swizzle，不能只改 load 而遗漏 DMA/store。
+    # 匹配源码：src/Conversion/FriskToBase/PackSharedMemory.cpp。
     (78, "PackSharedMemory",                 "thread，第 15 项内部", "使用第 28 项发布的布局",       "将打包/swizzle 方案落实到分配和所有访问地址"),
     # ScheduleAsyncCopies（物理访问可见后）
+    # Pattern[11]：同块 async_copy、task/wait 和直接读者；依赖允许时提前 issue、把 wait 推到首次真实使用前。
+    # 通用性/边界：调度模式：受写冲突、collective、已有 schedule 约束；thread 再跑是基于新暴露的物理访问。
+    # 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp::scheduleAsyncCopies。
     (11, "ScheduleAsyncCopies（物理访问可见后）", "thread，第 15 项内部", "非 CP-SAT 路径",        "重查搬运/等待顺序，再按最终生命周期分配槽位"),
+    # Pattern[27]：同 GM source 的 2..32 个顺序 async-copy/wait/GEMM-B 阶段，同 shape、owned LDS，读者在下次 copy 前结束。
+    # 通用性/边界：流模式：不按 V 参数名匹配；目前每块优先尾部的一条双槽流，别名/额外读者/交错副作用会拒绝。
+    # 匹配源码：src/Pipeline/MultiVersionBuffer.cpp::planSharedCopyStream；src/Analysis/SharedMemoryPlan.cpp。
     (27, "SharedMemoryPlan.execution（V 物理落实）", "thread，第 15 项内部", "--v-double-buffer=1；非 CP-SAT；消费早期计划", "历史: 1.0306x"),
+    # Pattern[32]：workgroup 一致外循环的首个随 iv 变化的 DMA，已有单槽跨轮存储契约，且最后读者/尾部锚点允许重发。
+    # 通用性/边界：跨轮模式：先证明存储释放、未来地址和退出 drain；K0 是典型实例，不是任意循环首 load 都能预取。
+    # 匹配源码：src/Pipeline/AutoPipeline.cpp::planCrossIteration；src/Analysis/SharedMemoryPlan.cpp。
     (32, "SharedMemoryPlan.execution（跨轮物理落实）", "thread，第 15 项内部", "--cross-bn-k0=1；非 CP-SAT；消费早期计划", "历史: 1.0168x（含 sum anchor）"),
     # 第 15 项始终落实共享存储：启发式路径在重排前后补循环回边同步，按最终生命周期分配。
     # 27/32 开启时先有界展开再物理落实；均关闭时先落实再展开。
     # CP-SAT 有 pool_bytes 时使用其槽位计划，否则只做保序分配；两者均补必要同步。
+    # Pattern[60]：标准 hoisting/LICM、循环 normalize、scalar replacement/Mem2Reg、canonicalize/CSE 的各自规则。
+    # 通用性/边界：标准 Pass 集合：必须分别满足支配、别名、副作用和循环安全条件；并非一个统一 matcher。
+    # 匹配源码：src/main.cpp；src/Conversion/ConvertToLLVM/LowerPipe.cpp。
     (60, "通用循环/存储清理（前段）",         "thread，多个标准 Pass", "默认；CP-SAT 跳过循环融合", "外提不变分配和计算，规范循环、消除冗余读写"),
+    # Pattern[59]：ThreadIR kernel 属性、内存分配、block 同步与目标 GEMM/矩阵指令形式。
+    # 通用性/边界：合法化：依赖目标硬件和 thread 表示；未覆盖的形式可能不合法。
+    # 匹配源码：src/Conversion/ConvertToLLVM/TheadlevelIRLegalize.cpp。
     (59, "ThreadLevelIRLegalize",             "thread，穿插在第 60 项中", "默认",              "整理 kernel 属性、内存分配和目标矩阵指令"),
     # 第 16 项前保留两轮 CSE → VectorSafeCanonicalizer：第一轮折叠地址或算术后，
     # 第二轮 CSE 仍可合并新出现的相同表达式，随后规范化还能继续折叠其使用者。
+    # Pattern[16]：循环中的 vector 动态索引、可静态化的迭代，以及展开后独立的访存/计算。
+    # 通用性/边界：循环/向量模式：保守展开和重排；reorder-after-unroll=false 仍保留其余整理工作。
+    # 匹配源码：src/Conversion/ConvertToLLVM/IROptimize.cpp。
     (16, "IRDeepOptimize",                   "thread",   "reorder-after-unroll=(reorder && 非 CP-SAT)", "静态化可证明的向量索引，选择性展开循环并按开关重排独立访存/计算"),
+    # Pattern[60]：标准 hoisting/LICM、循环 normalize、scalar replacement/Mem2Reg、canonicalize/CSE 的各自规则。
+    # 通用性/边界：标准 Pass 集合：必须分别满足支配、别名、副作用和循环安全条件；并非一个统一 matcher。
+    # 匹配源码：src/main.cpp；src/Conversion/ConvertToLLVM/LowerPipe.cpp。
     (60, "通用循环/存储清理（后段）",         "thread，多个标准 Pass", "默认",              "规范循环，用 SSA 值替代可消除的临时内存"),
     # 算术优化。简化affine的ub indice计算
+    # Pattern[17]：affine.apply 等索引表达式中的 div/mod/min 及可从循环、launch range 推导的有界变量。
+    # 通用性/边界：算术模式：仅在范围/符号/溢出证明成立时折叠；不依赖固定 Attention 尺寸。
+    # 匹配源码：src/Conversion/ConvertToLLVM/SimplifyBoundedAffine.cpp。
     (17, "SimplifyBoundedAffine",            "thread",   "--simplify-bounded-affine=1",   "组合实测，见表后说明"),
+    # Pattern[2]：gpu.block_id 的两个不同轴及一致的正 range；动态 query 由 seq_len_args/query_tile 提供 ceil-div 网格。
+    # 通用性/边界：布局模式：静态二维网格可复用；动态路径仍依赖 Attention 长度契约，不能任意重排未知 grid。
+    # 匹配源码：src/Conversion/FriskToBase/ReorderWorkgroups.cpp::runOnOperation。
     (2,  "ReorderWorkgroups（延后分支）",     "thread，17 之后", "retain-fragment-words>0；非 CP-SAT 且 pipeline=0；设置重排选项",
      "与早期分支二选一；先完成 Q retention 和范围化简，再引入分组 min/div/rem"),
+    # Pattern[24]：ThreadIR 共享地址可证明为共同基址+常量差，且能推出 load 的对齐和访问宽度。
+    # 通用性/边界：地址模式：依赖范围与布局证明；未知差值不配对，不能凭相邻文本地址认定 read2。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.cpp。
     (24, "CanonicalizeThreadLDSAddresses",    "thread",   "swizzle 自动开启", "历史 causal: 1.0233x"),
     # 算术优化
+    # Pattern[19]：同一基本块内 f32 标量/向量 divf(x,d)，d 非常量且是同一个 SSA 值。
+    # 通用性/边界：局部模式：缓存 1/d(arcp) 并改乘法；不跨分支/循环，跳过 strictfp/optnone，不附加 nnan/ninf。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ApproximateThreadMath.cpp::runOnOperation。
     (19, "ApproximateThreadMath",            "thread",   "math=approx 或 mmac-recip",    "倒数复用；native exp2 属于 lowering"),
     # 计算图变化。暂时视为数学算法优化
+    # Pattern[20]：uniform-mask clear 分支中的 score+0，或 scf.if/select 产生零/非零 mask 后被 score 加法消费。
+    # 通用性/边界：局部模式：验证零值、用途、支配和可复制纯依赖；approx 允许 signed-zero 差异，非任意 mask 消除。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadMaskAddBypass.cpp。
     (20, "ThreadMaskAddBypass",              "thread，当前主线中的可选补处理", "--mask-add-bypass=approx；要求 math=approx；含 CP-SAT；默认 off",
      "main.cpp 仍显式调用：清除 uniform-mask 分支内 S+0，或改写 scf.if/select 的零 mask 加法；不要求 83 已执行；无 mask 通常不命中"),
     # 计算图变化。暂时视为数学算法优化
+    # Pattern[21]：带 frisk.try_multichain 的标量浮点 add/mul/min/max 单用户同种归约链，长度达到 min-inputs。
+    # 通用性/边界：归约模式：legal 逐节点检查 nsz+reassoc 或 nsz+nnan；approx 允许重组；不是所有 add 树都改写。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadLocalReduction.cpp::classify / rewrite。
     (21, "ThreadReductions（local reduction）", "thread", "--local-reduce=legal|approx；非 CP-SAT", "缩短线程内归约依赖链；与 22 的 legal 兼容路径合用一次 Pass；历史 causal: 1.0347x（含 20、22）"),
+    # Pattern[22]：ThreadIR 的 i32 精确加法递推及匹配的跨 lane shuffle/reduce，状态初值、用途和 lane 参与可证明。
+    # 通用性/边界：兼容模式：当前驱动仅 defer-lane-sum=legal 走此处；f32 approx 走 FragmentIR。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadDeferLaneSum.cpp。
     (22, "ThreadReductions（lane sum 兼容路径）", "thread，可选；与 21 合用一次 Pass", "--defer-lane-sum=legal；非 CP-SAT", "仅保留 i32 精确递推的延迟跨 lane 求和；f32 approx 已在 fragment 完成"),
     # 第 22 项的 f32 计算图改写已前移；thread 仅保留 i32 legal 兼容入口。
+    # Pattern[71]：同块 f32 exp2 后的普通 GM load packet，地址可提前计算，每包<=128 bit、默认每批<=8 words。
+    # 通用性/边界：局部延迟覆盖：窗口仍绑定 exp2；不跨控制流、同步、已有 pair/guard 或潜在 GM 写冲突。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadPrefetchGlobalPackets.cpp::prefetch。
     (71, "ThreadPrefetchGlobalPackets",       "thread，归约后、LDS/MMA 调度前", "--prefetch-packets=1；非 CP-SAT；默认关闭",
      "同块内将普通 GM load 及合法地址计算提到 f32 exp2 前；每包≤128 bit，每批默认≤8 个 32-bit payload word，不跨控制流/同步边界"),
     # LDS 提前读取由 fragment 第 29/31 项安排；这里仅落实物理读对和锚点。
+    # Pattern[24]：ThreadIR 共享地址可证明为共同基址+常量差，且能推出 load 的对齐和访问宽度。
+    # 通用性/边界：地址模式：依赖范围与布局证明；未知差值不配对，不能凭相邻文本地址认定 read2。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.cpp。
     (24, "CanonicalizeThreadLDSAddresses（预取落实前）", "thread", "29/31 任一距离非零；非 CP-SAT", "补足物理地址证明"),
+    # Pattern[29]：带 fragment 预取标记的物理 LDS 读取；地址对齐、常量差和 MMA 锚点可验证。
+    # 通用性/边界：落实模式：固定 {0, fragment}，配对并加 guard，不重新搜索预取距离。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadPrefetchPairedLDS.cpp。
     (29, "ThreadPrefetchPairedLDS（落实 29/31）", "thread", "29/31 任一距离非零；非 CP-SAT；{0, fragment}", "完成物理读对和 MMA 锚点，不重新选择预取距离"),
+    # Pattern[26]：同块 MMA 的 C 操作数串起单用户累加链，按独立等深链分组；B 追溯至已就绪 matrix-read packet。
+    # 通用性/边界：硬件局部模式：当前 matrix reader 为 llvm.hcu.ds.read.m32x16.b16/vector<4xi32>；保留内存/同步序位。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadInterleaveMMAChains.cpp::getChain / operandOrigin / schedule。
     (26, "ThreadInterleaveMMAChains（matrix）", "thread", "--pv-interleave=4 --pv-guard-group=-1；非 CP-SAT", "历史: 1.0043x（接近噪声）"),
+    # Pattern[24]：ThreadIR 共享地址可证明为共同基址+常量差，且能推出 load 的对齐和访问宽度。
+    # 通用性/边界：地址模式：依赖范围与布局证明；未知差值不配对，不能凭相邻文本地址认定 read2。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.cpp。
     (24, "CanonicalizeThreadLDSAddresses（QK 交错前）", "thread", "qk-interleave!=0 时运行", "保留已有读对/guard 边界，补足地址证明"),
+    # Pattern[41]：第 26 项独立 MMA 累加链，但 B 来源改为对齐>=8 的 frisk.lds_load vector<4xf16>。
+    # 通用性/边界：硬件局部模式：同一内存 epoch 内按 word 预算提前 B；已有 pair/guard、晚到地址或未知效果拒绝。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadInterleaveMMAChains.cpp::operandOrigin / schedule。
     (41, "ThreadInterleaveMMAChains（lds）", "thread，可选", "--qk-interleave=2 --qk-guard-group=2 --qk-prefetch-words=32；非 CP-SAT", "CPU 验证；无 GPU 计时"),
+    # Pattern[30]：同块 exp2(vector<4xf32>)→truncf(vector<4xf16>)→MMA A，连同可移动的 score/sum 纯寄存器 DAG。
+    # 通用性/边界：softmax 局部模式：不要求完整 Attention，但形状固定；sum shuffle 只接受 wave64 XOR 16/32，保持固定 IO/MMA/guard 次序。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadScheduleSoftmaxFragments.cpp::matchPacket / preservesFixedSchedule。
     (30, "ThreadScheduleSoftmaxFragments",    "thread",   "--softmax-fragments=pv；非 CP-SAT", "历史: 1.0162x"),
+    # Pattern[33]：函数/外循环带 frisk.cross_bn_k0=shared-plan-v1 契约，尾 reader barrier、首 loop-carried task wait、出口匹配 drain。
+    # 通用性/边界：契约特例：替代同步之间仅允许寄存器计算/shuffle；不独立推导通用循环内存依赖。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ThreadElideBackedgeBarrier.cpp::runOnOperation。
     (33, "ThreadElideBackedgeBarrier",        "thread",   "--elide-backedge-barrier=1；非 CP-SAT", "历史组合实测；当前无迁移单项计时"),
     # LowerFriskAsyncCopy → LowerGPUShuffleToROCDL → VectorSafeCanonicalizer → CSE，随后外提 wave setup。
+    # Pattern[61]：Frisk async copy/task/wait 与已选物理布局、合法 DMA 宽度和同步 fallback。
+    # 通用性/边界：目标转换：保留完成等待及跨 wave 可见性；输入不支持直接 DMA 时走合法回退/诊断。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerFriskAsyncCopy.cpp。
     (61, "LowerFriskAsyncCopy",               "thread → 目标操作", "默认；sync 模式禁用异步发射", "落实 DMA、task、wait 和跨 wave 可见性"),
+    # Pattern[62]：gpu.shuffle 的 mode、value 类型、offset 和 width 等显式通信操作。
+    # 通用性/边界：目标转换：映射为 ROCDL 支持的 lane 操作，受 wave/类型限制。
+    # 匹配源码：src/Conversion/ConvertToLLVM/GPUToNvvmRocdl.cpp。
     (62, "LowerGPUShuffleToROCDL",            "thread → ROCDL", "默认",                     "把 lane 间交换数据变成目标 GPU 操作"),
+    # Pattern[18]：循环不变的 LDS 地址准备和受支持的 lane shuffle/setup，其操作数和参与线程满足外提条件。
+    # 通用性/边界：硬件/数据流模式：只外提已证明不变且合法的部分；不是任意 collective 的 LICM。
+    # 匹配源码：src/Conversion/ConvertToLLVM/HoistWaveInvariants.cpp。
     (18, "HoistWaveInvariants",              "thread + ROCDL/LLVM dialect", "--hoist-lds-bases=1 --hoist-lane-shuffles=1", "组合实测"),
     # 第 34 项的基准递推已在 fragment 调度前改写；此处只选择 FP16 转换边。
     # 指令优化
+    # Pattern[35]：exp2(vector<4xf32>)→无显式 roundingmode 的 truncf(vector<4xf16>)，所有用户都是 MMA 的 A operand。
+    # 通用性/边界：目标局部模式：native-exp2+rtz 显式许可；只改窄化边，不改 FP32 分母；其他向量宽度/用户不命中。
+    # 匹配源码：src/Conversion/ConvertToLLVM/SoftmaxCvtPack.cpp::match。
     (35, "ThreadSoftmaxCvtPack",              "thread",   "--softmax-cvt-pack=rtz",       "历史 LLVM 版 1.0439x；见 35"),
+    # Pattern[57]：fragment/thread SSA 值的定义、使用及对应寄存器 payload 类型。
+    # 通用性/边界：分析：报告逻辑活跃量，非硬件寄存器分配；不能据此保证无 spill。
+    # 匹配源码：src/Analysis/RegisterPressure.cpp。
     (57, "AnalyzeRegisterPressure（thread）",  "thread，可选分析", "--analyze-register-pressure=1", "观察展开和调度后寄存器压力如何变化"),
     # ---- MLIR 后端：first/secondLowering 是组合流程，不是单个 Pass ---------
-    (63, "firstLowering",                    "MLIR lowering 驱动", "默认",                  "降低 affine 循环，清理重复计算和无用符号；仅跳过已确认重复的入口 CSE"),
-    (64, "secondLowering",                   "MLIR lowering 驱动", "默认；以下 89/65/60/38/39/66~69/79 为其内部阶段", "先物化动态 ABI，再执行结构清理和 LLVM dialect 转换"),
-    (89, "materializeDynamicAttentionABI",    "第 64 项入口内部函数", "frisk.seq_len_args=[4,5,5,4]；校验受支持的动态布局",
+    # Pattern[63]：Module 上的 affine 控制流、标准 canonicalize/CSE 和未使用符号。
+    # 通用性/边界：组合流程：无单一 Pattern；入口 CSE 根据 waveCSEChanged 或 cvt-pack 决定是否补跑。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::firstLowering。
+    (63, "firstLowering",                    "MLIR lowering 驱动", "默认",                  "降低 affine；waveCSEChanged 或 cvt-pack 开启时补入口 CSE，再清理重复计算和符号"),
+    # Pattern[64]：已合法化 ThreadIR Module，先处理 signature/legacy ABI，再降控制流、memref、GPU、vector 与算术。
+    # 通用性/边界：组合流程：调用 91→89→其余后端步骤，不能当作一个优化 matcher。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::secondLowering。
+    (64, "secondLowering",                   "MLIR lowering 驱动", "默认；以下 91/89/65/60/38/39/66~69/79 为其内部阶段", "先物化声明式 signature ABI，再兼容旧动态 ABI，随后结构清理和 LLVM dialect 转换"),
+    # Pattern[91]：带 frisk.kernel_signature 的外部启动 void kernel；每个参数都有名称/类型，global buffer 另有 rank 对应 shape/strides 表达式。
+    # 通用性/边界：声明驱动 ABI：独立解析各参数，不绑定 Q/K/V/O；只支持列出的浮点 memref/标量、零 offset、index 引用和合法整数表达式。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::materializeSignatureABI。
+    (91, "materializeSignatureABI",           "第 64 项入口内部函数，89 之前", "frisk.kernel_signature；声明逐参数校验",
+     "各 buffer 转裸指针并按自身 shape/strides 重建 descriptor；标量位置保持，可表达不同 head 数/维度/类型"),
+    # Pattern[89]：没有 signature 已处理掉的 seq_len_args=[4,5,5,4] 六参数外部 kernel，四个 dense rank-4 FP16 memref 仅 S 动态。
+    # 通用性/边界：legacy ABI 特例：B/H/D 必须匹配，不能覆盖 GQA/任意 rank/dtype；新版声明 ABI 见 91。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::materializeDynamicAttentionABI。
+    (89, "materializeDynamicAttentionABI",    "第 64 项内部，legacy 兼容", "无已物化 signature；frisk.seq_len_args=[4,5,5,4]",
      "Q/K/V/O 裸指针 + qLen/kvLen，入口重建 memref sizes/strides；只支持 S 动态、B/H/D 静态的稠密 FP16 布局"),
+    # Pattern[65]：线程私有 memref alloca 的地址空间与目标平台。
+    # 通用性/边界：目标合法化：ROCm private=5；不匹配 Attention 计算图。
+    # 匹配源码：src/Conversion/ConvertToLLVM/GPUToNvvmRocdl.cpp。
     (65, "AmendAllocaOpAddrSpace",            "第 64 项内部", "ROCm private 地址空间为 5",      "为线程私有分配填写正确地址空间"),
+    # Pattern[60]：标准 hoisting/LICM、循环 normalize、scalar replacement/Mem2Reg、canonicalize/CSE 的各自规则。
+    # 通用性/边界：标准 Pass 集合：必须分别满足支配、别名、副作用和循环安全条件；并非一个统一 matcher。
+    # 匹配源码：src/main.cpp；src/Conversion/ConvertToLLVM/LowerPipe.cpp。
     (60, "通用结构清理",                     "第 64 项内部", "默认",                         "展开 memref 步长信息、vector 循环，再清理"),
+    # Pattern[38]：同一基本块中的相邻或可安全合并的 wait-all/publication barrier，同步之间没有需要单独保留的发射/效果。
+    # 通用性/边界：同步局部模式：CP-SAT 保序仍允许这一阶段；不能将任意不同 task 的 wait 当成重复。
+    # Pattern[39]：barrier 前后的共享读写、别名与跨线程依赖均可分析，证明该 barrier 不承担必要交接。
+    # 通用性/边界：依赖模式：保守处理未知访问/控制流；CP-SAT 关闭，独立入口默认也不启用此阶段。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CoalesceWaitsAndBarriers.cpp；src/Conversion/ConvertToLLVM/CoalesceWaitsAndBarriers.cpp；src/Conversion/ConvertToLLVM/IROptimize.cpp。
     ((38, 39), "SynchronizationCleanup（源码名 CoalesceWaitsAndBarriers）", "第 64 项内部", "38：--coalesce-waits=1 或 CP-SAT 保序；39：非 CP-SAT，不受 coalesce-waits 控制",
      "secondLowering 一次调用内先合并重复 wait/barrier，再按跨线程内存依赖删 barrier；CP-SAT 只合并并保留调度，独立 Pass 入口默认只合并；无单项 GPU 计时"),
+    # Pattern[66]：scf/cf、memref、func、arith/UB/index 中标准 LLVM conversion pattern 支持的 op/type。
+    # 通用性/边界：标准转换集合：按目标合法性降级；不表示所有高阶业务操作均能直接导出。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::secondLowering。
     (66, "控制流/内存/函数转 LLVM",           "第 64 项内部，标准 Pass", "默认",              "把循环分支、内存访问和函数接口变成低层表示"),
+    # Pattern[79]：frisk.sched_barrier 及合法 allow-mask/origin；ROCm 下匹配 LLVM intrinsic 声明签名。
+    # 通用性/边界：机械转换：签名冲突报错，保留调度语义；不是运行时同步/访存 Pattern。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerFriskSchedBarrier.cpp。
     (79, "LowerFriskSchedBarrier",           "第 64 项内部", "默认，函数转 LLVM 后、加 GPU 属性前；仅 ROCm",
      "校验/声明调度 intrinsic 后把 frisk.sched_barrier 降为 llvm.amdgcn.sched.barrier(i32 mask)：mask 变成立即数实参，origin marker 原样保留，不是运行时 barrier"),
+    # Pattern[67]：带 kernel/thread_num 等启动属性的 LLVM function。
+    # 通用性/边界：目标标注：转换 calling convention/launch 属性，依赖合法启动信息。
+    # 匹配源码：src/Conversion/ConvertToLLVM/GPUToNvvmRocdl.cpp。
     (67, "LLVMFuncOpAddGPUAttr",              "第 64 项内部", "默认",                         "标明 GPU kernel、workgroup 大小及目标信息"),
+    # Pattern[68]：GPU id/barrier、目标数学与 Frisk 目标操作，按 ROCm/NVVM 分支选择 lowering。
+    # 通用性/边界：目标转换：native exp2 需模式许可；后端支持不等于上游所有布局都跨平台。
+    # 匹配源码：src/Conversion/ConvertToLLVM/GPUToNvvmRocdl.cpp。
     (68, "GPUToROCDLOrNVVM",                 "第 64 项内部", "FriskExe 目标为 ROCm",            "翻译线程编号、barrier 和目标相关数学操作"),
+    # Pattern[69]：vector 操作及支持的静态/动态多维索引、寄存器类型。
+    # 通用性/边界：转换集合：展开/转 LLVM；具体形状受各 lowering 规则限制。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp。
     (69, "VectorToLLVM",                     "第 64 项内部", "项目封装的 vector lowering",    "展开动态多维向量访问，转换为 LLVM 向量操作"),
+    # Pattern[66]：scf/cf、memref、func、arith/UB/index 中标准 LLVM conversion pattern 支持的 op/type。
+    # 通用性/边界：标准转换集合：按目标合法性降级；不表示所有高阶业务操作均能直接导出。
+    # 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::secondLowering。
     (66, "标量转 LLVM 与转换清理",            "第 64 项内部，标准 Pass", "默认",              "转换 arith/UB/index，清理临时 cast 和无用代码"),
     # ---- LLVM IR：寄存器处理与最终导出 ------------------------------------
+    # Pattern[70]：合法 LLVM dialect Module，加 Frisk MMA、convert-pack/生命周期锚点的已验证导出契约。
+    # 通用性/边界：translation：精确识别目标操作后补属性；不会重新搜索 Attention 算法 Pattern。
+    # 匹配源码：src/Conversion/ConvertToLLVM/FriskLLVMTranslation.cpp；src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp。
     (70, "translateToLLVM / FriskLLVMTranslation", "LLVM 导出入口", "默认，包括 strict/cleanup=none", "导出真正的 LLVM IR，并补齐 MMA/锚点属性契约"),
+    # Pattern[25]：LLVM InstCombine 的局部折叠规则；late 另加 SimplifyCFG，再运行两轮 InstCombine。
+    # 通用性/边界：标准清理集合：无单一业务 Pattern，不负责恢复 MMA/转换锚点契约。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CleanupRegisterMMA.cpp::cleanupLLVMInstructions。
     (25, "cleanupLLVMInstructions（early）",  "LLVM",     "非 CP-SAT；math!=strict；llvm-cleanup=both/early", "两次 InstCombine；不补齐导出契约"),
+    # Pattern[72]：LLVM 中已识别的跨轮首 DMA 预取与此前分母 sum 的依赖/标记。
+    # 通用性/边界：后端契约特例：保护该调度的 sum 输入；不是所有 reduce 都加锚点，重复调用幂等。
+    # 匹配源码：src/Conversion/ConvertToLLVM/PrefetchNextK.cpp::anchorNextKSums。
     (72, "anchorNextKSums（首次）",            "LLVM", "非 CP-SAT，匹配跨轮预取结构时生效",    "保护分母求和输入，避免被下沉到跨轮预取之后"),
+    # Pattern[23]：LLVM thread-id/range、整数地址/GEP 的可化简或重算 DAG，以及已识别数学 producer/consumer 的生命周期。
+    # 通用性/边界：LLVM/目标模式：有启发式与保序两条路径；不是物理寄存器分配器，也不保证减少 VGPR。
+    # 匹配源码：src/Conversion/ConvertToLLVM/OptimizeRegisterLifetimes.cpp。
     (23, "optimizeRegisterLifetimes",        "LLVM",     "--register-lifetimes=1（默认）", "先按 launch dimensions 合并重复 thread-id，再化简/重算地址；CP-SAT 保序时不合并 ID"),
+    # Pattern[73]：LLVM 中可证明重复的 LDS fragment 读取，在无破坏性写入/同步的可复用窗口内。
+    # 通用性/边界：局部复用：受 word 预算、地址/效果证明限制；与 GM packet 预取是不同优化。
+    # 匹配源码：src/Conversion/ConvertToLLVM/ReuseLDSFragments.cpp。
     (73, "reuseLDSFragments",                 "LLVM，可选", "--lds-reuse-words=N；非 CP-SAT",  "在预算内复用已读 fragment，减少重复 LDS 读取"),
+    # Pattern[76]：LLVM 导出产生的整数地址/GEP、重复 descriptor 与可规范化表达式。
+    # 通用性/边界：标准清理组合：给 DMA 证明暴露结构，不代替内存越界证明。
+    # 匹配源码：src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp::canonicalizeLLVMExport。
     (76, "canonicalizeLLVMExport（动态 DMA 前）", "LLVM 导出内部", "动态 asm128 且 k-lds-prefetch!=0；非 CP-SAT",
      "先规范整数/GEP 表达式，使有界窗口证明能识别 uniform 基址与 lane 偏移"),
+    # Pattern[75]：已 lower 的 async DMA 调用及其源指针、宽度、对齐和源分配容量信息。
+    # 通用性/边界：目标导出：asm128/split32/hcu128 分支不同；动态局部窗口须证明边界，失败保留保护/回退。
+    # 匹配源码：src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp::boundedDMAWindow / lowerWideAsyncDMAToBufferAsm。
     (75, "lowerAsyncDMA（最终导出）",          "LLVM 导出内部", "--dma-export 选择实现",          "动态 asm128 优先有界局部 descriptor，证明失败保留容量检查/同步回退；保护源地址生命周期"),
+    # Pattern[25]：LLVM InstCombine 的局部折叠规则；late 另加 SimplifyCFG，再运行两轮 InstCombine。
+    # 通用性/边界：标准清理集合：无单一业务 Pattern，不负责恢复 MMA/转换锚点契约。
+    # 匹配源码：src/Conversion/ConvertToLLVM/CleanupRegisterMMA.cpp::cleanupLLVMInstructions。
     (25, "cleanupLLVMInstructions（late）",   "LLVM，DMA 导出后", "非 CP-SAT；math!=strict；llvm-cleanup=both/late", "SimplifyCFG + 两次 InstCombine"),
+    # Pattern[76]：LLVM 导出产生的整数地址/GEP、重复 descriptor 与可规范化表达式。
+    # 通用性/边界：标准清理组合：给 DMA 证明暴露结构，不代替内存越界证明。
+    # 匹配源码：src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp::canonicalizeLLVMExport。
     (76, "canonicalizeLLVMExport",            "LLVM", "k-lds-prefetch!=0；非 CP-SAT",         "合并最终 DMA 导出带来的重复描述符和表达式"),
+    # Pattern[72]：LLVM 中已识别的跨轮首 DMA 预取与此前分母 sum 的依赖/标记。
+    # 通用性/边界：后端契约特例：保护该调度的 sum 输入；不是所有 reduce 都加锚点，重复调用幂等。
+    # 匹配源码：src/Conversion/ConvertToLLVM/PrefetchNextK.cpp::anchorNextKSums。
     (72, "anchorNextKSums（再次检查）",        "LLVM", "非 CP-SAT；重复调用不重复加锚点",      "导出清理之后再次保护跨轮求和顺序"),
+    # Pattern[77]：LLVM default<O3> 各标准优化分析和 pattern。
+    # 通用性/边界：标准管线：没有单一 Pattern；目标、别名、属性和调度 intrinsic 决定实际移动/优化。
+    # 匹配源码：src/main.cpp（buildPerModuleDefaultPipeline 调用）。
     (77, "default<O3>",                      "LLVM，标准优化管线", "--llvm-opt=3；非 CP-SAT",   "常规 LLVM 优化后输出 .ll，尚未生成机器码"),
 ]
 # 13 后运行第 58 项 FinalizeThreadTiling：去掉 to/from_threadtile 桥接；第 14 项的
@@ -440,8 +763,23 @@ PIPELINE = [
 #       跨 bn K0 同样先有单槽复用声明，再有跨轮发射关系；这里验证循环生命周期。
 # 这几件事互相约束：提前搬运能减少等待，却可能多占 LDS 和寄存器，未必总是更快。
 #
-# ---- 4B. 进入 Frisk 的准备（42~50）---------------------------------------
-# --input_ir=frisk.block_ir 跳过 42~50，直接从 func 形式的 BlockIR 接入 36/40。
+# ---- 4B. 进入 Frisk 的准备（90 新入口；42~50 legacy 入口）-------------------
+# --input_ir=frisk.graph_ir 按实际 dialect 分支：
+#   新版：func + friskgraph.* → CSE → 90 LowerFriskGraph → 公共 BlockIR。
+#   legacy：deepgengraph.kernel → 42~50 → 公共 BlockIR；两种 graph 混用报错。
+# --input_ir=frisk.block_ir 跳过 90/42~50，从 func 形式的 BlockIR 接入 36/40。
+# --emit=block-ir 在公共入口应用线程/布局覆盖后输出；此时尚未运行 36/40 和后续优化。
+# 90 展开 online_softmax 并保留 max/reduce 的 NaN 传播标记；GraphIR 的显式签名由 91 物化。
+# 新前端入口不等于所有后续优化已通用：40/34/3 等仍有各自的结构或 ABI 限制。
+# Python API 还有一层 PipelineConfig（Frisk/python/frisk/pipeline.py）：
+#   JSON 的 options 映射为 FriskExe 参数，environment 只接收 FRISK_* 字符串；
+#   它不定义另一套 Pass 顺序。input/output/emit/threads/block-warps 等由 compiler/DSL 管理。
+#   graphir_to_llvmir 先独立调用 --emit=block-ir 保存 BlockIR，再以 block_ir 输入和
+#   config.flags(opt_level) 编译 LLVM；具体命令见 Frisk/python/frisk/compiler.py。
+#   Python 默认 wmma-layout=3.3，而裸 FriskExe 默认 shuffle；两者不可混用来解释结果。
+#   Python 默认 copy mode=legacy、math=strict；opt_level=3 才默认 llvm-opt=3，
+#   其余级别默认 llvm-opt=0，显式 options 可覆盖。不存在自动选择“最佳优化组合”。
+#   AutotuneSpec/compile_candidates 只是枚举笛卡尔积并编译，正确性检查和计时由调用方完成。
 # 静态模板可由 generate_block_ir.py 生成；动态示例为 blockIR_causal_dynshape.mlir，
 # 不能把静态生成器的 --shape 当作运行时 qLen/kvLen ABI。
 #
@@ -540,7 +878,7 @@ PIPELINE = [
 #   --auto-pipeline-distance=D → 51 的 prefetch-distance；默认 -1；0 只关闭循环预取。
 #   --v-double-buffer=1 → 84 / 51 / lower-frisk-fragments 的 double-buffer=true。
 #   --cross-bn-k0=1 → 84 / 51 / lower-frisk-fragments 的 cross-iteration=true。
-#   27/32 任一开启时才插入 85；84/51 在非 CP-SAT 路径中都会调用，是否改写由标记/选项决定。
+#   未消融时，27/32 任一开启才插入 85；84/51 在非 CP-SAT 路径调用，是否改写由标记/选项决定。
 #   因此 FriskExe 暂不能单独要求“只展开”或“V/K0 只做存储，不做调度”；独立工具可以。
 #   --pipeline=0|1 仍只控制手动 stage/order 路径，0 不关闭上述启发式流程。
 #
@@ -832,7 +1170,7 @@ PIPELINE = [
 #
 # 61/62 先落实异步任务与 lane 通信，让 18 能看到其中不随循环变化的准备工作。
 # 63/64 是两段 PassManager 流程：先展开 affine，再逐步处理控制流、内存、GPU 和向量。
-# 64 入口的 89 先物化动态 ABI，随后 65 修正私有地址空间，38/39 清理同步，66 转换通用操作，
+# 64 入口先由 91 物化 signature ABI，再由 89 检查 legacy 动态 ABI；随后 65 修正地址空间，38/39 清理同步，66 转换通用操作，
 # 79 把调度边界降为 llvm.amdgcn.sched.barrier（见 4H），67 填 GPU 属性，
 # 68 选择 ROCm/NVVM 表达，69 完成向量 lowering。
 # 这里得到的 LLVM dialect 仍在 MLIR 里；70 才导出真正的 llvm::Module。
@@ -1017,6 +1355,47 @@ PIPELINE = [
 #   ThreadScheduleSoftmaxFragments.cpp / LowerFriskSchedBarrier.cpp；
 #   op 定义见 include/Dialect/Frisk/IR/FriskOps.td。
 
+# ---- 4I. 当前驱动的分组消融（--ablate=GROUP，可多次指定不同组）--------------
+# 以下按 src/main.cpp 实际分支列出；独立 Pass 的选项/默认值不随这些组自动变化。
+#   block-compute：关 36（两次）、34、83 和 87 的 zero-score-add bypass。
+#     40 分块与 86/87 的 IO 正确性处理仍执行；20 的 Thread mask bypass 也仍可执行。
+#   block-scheduling：关 2 工作组重排、84/51、手动 53；V/K0 选项清零，因而不触发 85。
+#     88 retention 和 86 peel 仍按“有效的 isPipelineSched=false”条件判断。
+#   block-layout：只把 pack-shared-operands 关闭；仍进行合法布局推断/转换，
+#     不自动清空显式 swizzle、wmma-layout 或 shared-copy-constraints。
+#   block-memory：强制 copyMode=sync（dma-pack 必须为 legacy），关 5，并给 6 设置 matrix-loads=false；
+#     同时关 84/51、手动 53 和 V/K0；仍可能运行 4→54 的异步到同步转换。
+#     它不等同于 block-scheduling：第 2 项仅检查后者，block-memory 单独使用不关闭工作组重排。
+#   fragment-compute：只关 7 的 fragment accumulator 融合。
+#   fragment-scheduling：关 80 内的 22 approx、8、9、29/31、11；k-lds/k-tail 距离清零；
+#     给 15 设置 reschedule-async-copies=false，关闭其再次启发式重排。
+#     canonicalize/CSE 和 10 retention 仍保留；88 也不由这个组关闭。
+#   thread-compute：关 19、21/22 legal、33；不关闭 17/18/20/24/35。
+#   thread-scheduling：关 16 的展开后重排及 71/26/41/30；不自动关闭已计划的 29 物理配对。
+#
+# 因此 --ablate 不是“该层完全不优化”，单个消融结果也不等于某个 Pass 的独立收益。
+# --pipeline=0 只关闭手动调度；--auto-pipeline-distance=0 只关闭循环预取，
+# --v-double-buffer/--cross-bn-k0 还控制另外两条流模式；见 4D 的 S/D 与契约划分。
+# 位置规则：34 先看完整 softmax，再做 83 和 86/87；85 暴露流、88 外提不变输入，
+# 84 管容量、51 管发射，6 管布局，15 最终证明物理槽与同步。改变次序会改变可匹配结构。
+#
+# ---- 4J. 从当前 Pattern 判断后续通用化方向（建议，尚未实现）----------------
+#   先拆硬编码/整体识别：3 的 kernel/参数 ABI、40 的“恰好两个 GEMM”、34 的完整
+#     softmax 递推和 wave 行归属。91 已把 ABI 改为声明驱动，但不自动解除其他 Pass 的限制。
+#   再拆局部算法与合法性证明：22 可抽“线性递推+组内一致系数+出口归约”；
+#     19/21/36 可抽算术许可、单用户链、局部依赖与效果证明，保留各自浮点语义。
+#   调度复用：26/41 已共享累加链识别器，但 matrix/LDS reader 仍是硬件特例；
+#     30/35 固定 vec4，71 固定 exp2 窗口。可把 chain、packet、latency window 和
+#     目标读宽/指令能力分离；不能仅换 op 名就宣称支持所有 GPU 或 Attention 变体。
+#   存储复用：84/51 的循环路径较通用，但需 owned buffer、block 一致控制流、无逃逸；
+#     27 的两槽 B 流、32/33 的跨轮契约仍更窄。优先复用别名/生命周期证明，避免重复猜缓冲角色。
+#   布局与尾块：14/28/55 的坐标映射、86/87 的范围/footprint 证明可成为共用分析；
+#     88/10 已按数据流而非 Q 名称匹配，但动态零轮与预算仍有专门检查。
+# 建议按“候选发现→合法性证明→生成 plan→预算/代价选择→IR 改写”划分工具；
+# 先扩大候选发现并添加负例，再改证明范围，避免把保守拒绝条件直接删除。
+# 回归应围绕真实边界：额外用户、别名写、不同 layout、不同 vec 宽度、动态零轮、
+# 不一致控制流、NaN/Inf/±0、已有 schedule，而不只替换 Attention 的函数名。
+
 # 已前移 / 合并关系（旧名字仅用于查历史，不是当前 FriskExe 的执行入口）：
 #   optimizeApproximateRegisterMath → 19 + native exp2 lowering。
 #   mask-add bypass → BlockIR 主路径 83 + ThreadIR 补处理 20；
@@ -1039,36 +1418,11 @@ PIPELINE = [
 #   第 33/34/35 项也拒绝在旧 LLVM 入口重放，需使用 FriskExe / ThreadTilingTest。
 #   不能把旧 .ll 重放入口等同于当前 FriskExe 流水线。
 
-# 优化方式 ：性能优化Pass 匹配的粒度能更细一点吗？是否有机会做的更加通用（一个Pass=拆成若干个工具组合）
-# 每个op的属性？—— elementwise reduce mma （是否有机会从Layout的角度进行？ 某一类Layout 做成opInterface ）
-# - 针对每个 interface 的 Op 做特定优化 （elemetnwise的特定优化，reduce类的优化 ）
-# - 每类Op有一组优化方案的集合。调优工具能选特定几个
-# 切到for循环之后，再加一些标记 
-# - review 一下每个Pass的实现（ 每个部分的功能，匹配的Pattern， 变换的方式 ）
-# - 检查下优化措施的出现位置 是否适当？是否冗余
-# - 是否有重复Pass？（两个层用了同样的优化） 
-# - 先让AI分析，然后人工read，是否对的上AI的解释
-# 排序一下  IR设计合理性 
-# 保留最简单的Pass（必要的）
-# 后续 ： 还得考虑 attn 变体 
-# 具体方案，分工，时间安排（ 2周内 ）（ 1周测试 ）（ 1周开题报告 ）
-
-# 上述接口方向的当前落地：ExecutionOpInterface（基础设施，不新增优化编号）
-#   Block / Fragment / Thread 的 Frisk op 共用执行语义查询：scope、kind、registerOnly、
-#   collective、schedulingBoundary，由 op/类型/已验证属性推导；未知 op 保守视为边界。
-#   registerOnly 表示 SSA 寄存器计算，不保证物理寄存器分配无 spill。
-#   普通局部移动同时检查执行语义、内存效应和可投机执行性；MMA、跨 lane reduce、
-#   布局转换、DMA、wait/barrier 仍受集合参与及调度边界约束。无内存效果不等于任意可移动。
-#   算术/cast 只对具体 memref operand 标记 Read；scalar/vector operand 不产生内存读取。
-#   matrix read 去掉重复的泛化读效应，仍保留 source 上的读取及 collective 约束。
-#   26/41 的 MMA 识别共用 ThreadScheduleUtils，不依赖 inline asm 的 has_side_effects；
-#   MLIR 阶段保留调度锚点，到 LLVM translation 才对严格匹配的寄存器 MMA 清除 sideeffect。
-#   这提供通用合法性查询，不代表所有优化已统一成可任意组合的接口调度器。
-#   源码：include/Dialect/Frisk/IR/FriskInterfaces.{h,td}、
-#         src/Dialect/Frisk/IR/FriskInterfaces.cpp（均在 Frisk 下）。
-
 
 # 第 40 项：TileAttention（frisk-tile-attention）
+# Pattern[40]：thread_num kernel 中恰好两个不转置 GEMM，共处一个 affine key 循环；静态 rank-2 FP16 Q/V 和可切片 producer 图。
+# 通用性/边界：Attention 结构专用：tile 为 16 的正倍数且整除 D；改变 QK 归约需 reassociation，无既有 schedule，失败可能报错。
+# 匹配源码：src/Conversion/FriskToBase/TileAttention.cpp::runOnOperation / tileQK / tileOutput。
 #   输入：每个 key tile 一次 full-D QK、一次 softmax、一次 full-D PV；O/L/M 共享。
 #   输出：QK 用 qk_tile 沿归约轴切 Q/K，PV 用 vo_tile 沿输出列切 V/O。
 #   切片沿 SSA producer 图推到 global buffer_view、copy 和 alloc_buffer，
@@ -1086,12 +1440,15 @@ PIPELINE = [
 # =============================================================================
 # 第 5 部分：Pass 前后对比
 # =============================================================================
-# 每个 Pass 一组 *_before / *_after，末尾注明：
+# 有调度/计算示例的 Pass 用 *_before / *_after 表示；分析/转换项以总表 Pattern 和文字为准：
 #   省了什么：对应第 1 部分的三类损失
 #   限制：什么时候不生效，或者有什么代价
 
 
 # ---- 2. ReorderWorkgroups：工作组分组 ---------------------------------------
+# Pattern[2]：gpu.block_id 的两个不同轴及一致的正 range；动态 query 由 seq_len_args/query_tile 提供 ceil-div 网格。
+# 通用性/边界：布局模式：静态二维网格可复用；动态路径仍依赖 Attention 长度契约，不能任意重排未知 grid。
+# 匹配源码：src/Conversion/FriskToBase/ReorderWorkgroups.cpp::runOnOperation。
 # 实测：L2 命中 74% -> 94%，耗时 1.957 -> 1.839 ms，是 non-causal 收益最大的一项。
 # 上述是历史静态配置。动态 query 轴由 frisk.seq_len_args + frisk.query_tile 绑定：
 # queries = (qLen - 1) // BM + 1（qLen>0），避免 qLen+BM-1 溢出。
@@ -1139,6 +1496,9 @@ def reorder_workgroups_after_group32(linear):
 
 
 # ---- 4. PromoteGlobalToSharedAsync：把搬运变成异步 DMA ------------------------
+# Pattern[4]：frisk.copy 的 GM(1)→LDS(3) 路径，静态 tile、兼容元素类型与可表达的 offset/view。
+# 通用性/边界：访存模式：受保护的 masked copy 不直接变无条件 DMA；alignment 必须有证据或显式契约。
+# 匹配源码：src/Conversion/FriskToBase/PromoteGlobalToSharedAsync.cpp。
 
 def promote_async_before():
     for i in range(128):
@@ -1155,6 +1515,9 @@ def promote_async_after():
 
 
 # ---- 5. PromoteGemmMatrixLoads：V 用矩阵读指令 --------------------------------
+# Pattern[5]：GEMM 操作数的共享读取及 LowerInfo 推断出的线程/WMMA 布局，可映射到支持的 matrix-read 指令。
+# 通用性/边界：硬件/布局模式：不能仅按“这是 V”判断；形状、对齐及目标指令共同限制。
+# 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
 
 def matrix_load_before():
     # 每个 fragment 分别从 LDS 读一次，每次 8 B
@@ -1173,6 +1536,9 @@ def matrix_load_after():
 
 
 # ---- 7. FuseFragmentAccumulator：把整块 add 融入 fragment 循环 ------------------
+# Pattern[7]：producer 循环生成 MMA delta tile；consumer 用相同 fragment 坐标 extract(old/delta)→add→insert，且覆盖/用途可证明。
+# 通用性/边界：局部模式：合并逐片 add 与生产循环，保持 K 归约从零开始；不等同于把 old 塞进 MMA 初值。
+# 匹配源码：src/Conversion/ConvertToLLVM/FuseFragmentAccumulator.cpp::fuseTypedAccumulator。
 
 def fuse_fragment_acc_before(S, Q, K):
     # 第 1 个循环：算这一片 DK 的 QK 结果
@@ -1197,6 +1563,9 @@ def fuse_fragment_acc_after(S, Q, K):
 
 
 # ---- 8. FriskFragIRReorder：循环融合 + 下一片提前读 ----------------------------
+# Pattern[8]：可证明依赖/别名安全的相邻 affine fragment 循环，以及可构造下一片 load/MMA lookahead 的循环。
+# 通用性/边界：循环模式：融合和预取分别检查；已有显式调度、未知写别名、同步边界会限制移动。
+# 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp::tryFuse / pipelineFragments。
 
 def frag_reorder_before():
     for i in range(N):
@@ -1218,6 +1587,9 @@ def frag_reorder_after():
 
 
 # ---- 9. SimplifyLoopControl：展开小循环 ----------------------------------------
+# Pattern[9]：带 pipeline.scheduled 或 frisk.simplify_loop 的 affine/scf 小循环，常量有符号边界、合法步长和可证明 trip。
+# 通用性/边界：通用循环模式：默认 trip<=8、每函数 2048 op 预算；动态、unsigned、溢出或超预算保留循环。
+# 匹配源码：src/Pipeline/SimplifyLoopControl.cpp。
 
 def simplify_loop_before():
     for dk in range(0, 128, 32):            # 只循环 4 次
@@ -1232,6 +1604,9 @@ def simplify_loop_after():
 
 
 # ---- 10. RetainInvariantFragments：跨 BN 保留 Q --------------------------------
+# Pattern[10]：入口层 collective 循环中不变且不可写的 GM→LDS→fragment 读及纯计算链；常驻结果在 word 预算内。
+# 通用性/边界：数据流模式：不识别 Q 名称；检查零轮安全、别名、调度和驻留预算，不能任意外提嵌套读取。
+# 匹配源码：src/Conversion/FriskToBase/RetainInvariantFragments.cpp::Candidate。
 # 实测（causal）：每多保留一个 DK 分片少 0.12~0.14 ms，累计约占 causal 总节省的一半。
 
 def retain_q_before():
@@ -1267,6 +1642,9 @@ def retain_q_after():
 
 
 # ---- 11. ScheduleAsyncCopies：提前发 DMA，推迟 wait -----------------------------
+# Pattern[11]：同块 async_copy、task/wait 和直接读者；依赖允许时提前 issue、把 wait 推到首次真实使用前。
+# 通用性/边界：调度模式：受写冲突、collective、已有 schedule 约束；thread 再跑是基于新暴露的物理访问。
+# 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp::scheduleAsyncCopies。
 
 def schedule_copies_before():
     task = async_copy(K1, dst=b)
@@ -1287,6 +1665,9 @@ def schedule_copies_after():
 
 
 # ---- 14. sinkLoopLayoutConversions：布局转换移出循环（第 6 项内部）-----------
+# Pattern[14]：循环携带值上的往返 convert_layout，内外使用允许改为 native 布局并在出口转换。
+# 通用性/边界：布局模式：必须证明完整 lane/register 坐标对应；主/尾 O 衔接不是只比较向量 shape。
+# 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp::sinkLoopLayoutConversions。
 # 历史实测（causal，与第 25 项合计）：1.449 -> 1.243 ms，smem 9.22M -> 5.16M。
 # 当前在 block IR 的布局推断和转换插入之后、shared planning 和 fragment tiling 之前。
 
@@ -1312,6 +1693,9 @@ def layout_sink_after():
 
 
 # ---- 15. LowerFriskFragments：联合规划 LDS 槽位、生命周期与执行时序 -----------
+# Pattern[15]：已展开 fragment 的物理共享访问、task 依赖，以及早期存储/发射或 CP-SAT 契约。
+# 通用性/边界：存储实现：重新校验物理槽、读者交接和容量；不能凭早期 marker 无条件双缓冲或删 barrier。
+# 匹配源码：src/Conversion/FriskToBase/FriskFragIRReorder.cpp。
 # 物理布局 / DMA 映射已由第 28 项确定；这里规划 pool offset、发射点及同步。
 # 第 27/32 项在此消费早期 V / 跨轮 K0 计划并做物理验证；
 # 两项均不在 LLVM 再改槽位或移动 DMA。
@@ -1341,6 +1725,9 @@ def lds_plan_after():
 
 
 # ---- 17. SimplifyBoundedAffine：用循环范围消掉除法【仅组合实测】---------------
+# Pattern[17]：affine.apply 等索引表达式中的 div/mod/min 及可从循环、launch range 推导的有界变量。
+# 通用性/边界：算术模式：仅在范围/符号/溢出证明成立时折叠；不依赖固定 Attention 尺寸。
+# 匹配源码：src/Conversion/ConvertToLLVM/SimplifyBoundedAffine.cpp。
 
 def simplify_affine_before(iv, s0, s1):             # iv 在 [0, 32) 内
     return ((iv + s0 * 4096 + s1 * 131072 + 1024) // 4096) % 32
@@ -1358,6 +1745,9 @@ def simplify_affine_after(iv, s0, s1):
 
 
 # ---- 18. HoistWaveInvariants：循环不变的 wave 级计算外提【仅组合实测】---------
+# Pattern[18]：循环不变的 LDS 地址准备和受支持的 lane shuffle/setup，其操作数和参与线程满足外提条件。
+# 通用性/边界：硬件/数据流模式：只外提已证明不变且合法的部分；不是任意 collective 的 LICM。
+# 匹配源码：src/Conversion/ConvertToLLVM/HoistWaveInvariants.cpp。
 
 def hoist_wave_before():
     for n in tiles:
@@ -1386,6 +1776,9 @@ def hoist_wave_after():
 
 
 # ---- 19. ApproximateThreadMath：Thread IR 倒数复用 + native exp2 lowering ------
+# Pattern[19]：同一基本块内 f32 标量/向量 divf(x,d)，d 非常量且是同一个 SSA 值。
+# 通用性/边界：局部模式：缓存 1/d(arcp) 并改乘法；不跨分支/循环，跳过 strictfp/optnone，不附加 nnan/ninf。
+# 匹配源码：src/Conversion/ConvertToLLVM/ApproximateThreadMath.cpp::runOnOperation。
 
 def approx_math_before(x, L):
     return libm_exp2(x), a / L, b / L, c / L, d / L
@@ -1404,6 +1797,9 @@ def approx_math_after(x, L):
 
 
 # ---- 83. BlockMaskAddBypass：布局规划前绕过整 tile 的零 mask 加法 ------------
+# Pattern[83]：相邻单用户 MaskOp→AddOp，同静态 rank-2 浮点 tile/layout；causal(+padding) mask 的 clear 值为 +0。
+# 通用性/边界：mask 模式：起点/长度须 workgroup 一致，score 是 ComputedTile 或合法 vector；不能绕过 KV padding。
+# 匹配源码：src/Conversion/FriskToBase/BlockMaskAddBypass.cpp::runOnOperation。
 # 实际先执行本项；稳定编号沿用历史，不按编号排序。34 若开启，必须先完成基准递推改写。
 # FriskExe 调用条件：mask-add-bypass=approx 且 uniform-masks=1，
 #   且（fuse-mask-add=1 或 causal-mask=finite）；approx 另经全局 math=approx 校验。
@@ -1434,6 +1830,9 @@ def block_mask_bypass_after(score_tile):
 
 
 # ---- 20. ThreadMaskAddBypass：线程 SSA 暴露后继续处理剩余零 mask 加法 --------
+# Pattern[20]：uniform-mask clear 分支中的 score+0，或 scf.if/select 产生零/非零 mask 后被 score 加法消费。
+# 通用性/边界：局部模式：验证零值、用途、支配和可复制纯依赖；approx 允许 signed-zero 差异，非任意 mask 消除。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadMaskAddBypass.cpp。
 # 当前仍在 FriskExe 主线调用，不只是独立工具里保留的历史兼容入口。
 # 实际顺序：19（若开启）→ 20 → 21/22 的 thread 归约（若开启）→ 71/29/26/41/30/33。
 # 调用只要求 mask-add-bypass=approx（全局已要求 math=approx），不要求 uniform-masks，
@@ -1469,6 +1868,9 @@ def mask_bypass_after(S):
 # 历史记录：Frisk/generated_ir/thread_mask_add_bypass/README.md，不代表本次重新实测。
 
 # ---- 21. ThreadLocalReduction：局部四链归约 ----------------------------------
+# Pattern[21]：带 frisk.try_multichain 的标量浮点 add/mul/min/max 单用户同种归约链，长度达到 min-inputs。
+# 通用性/边界：归约模式：legal 逐节点检查 nsz+reassoc 或 nsz+nnan；approx 允许重组；不是所有 add 树都改写。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadLocalReduction.cpp::classify / rewrite。
 
 def local_sum_before(x):                             # x 是本线程的 32 个值
     total = x[0]
@@ -1485,7 +1887,11 @@ def local_sum_after(x):
 # 省了什么：空转。max 同理，依赖深度 32 -> 10。
 # 代价：同时存活的值变多；sum 的浮点结合顺序变了（approx 约定）。
 # 当前在 Thread 展开后匹配带 frisk.try_multichain 的同块标量链，不任意重排所有算术。
-# 支持 add/mul/minnum/maxnum，默认 chains=4、min-inputs=16；上限和保护函数按源码检查。
+# 支持 add/mul/minnum/maxnum，以及传播 NaN 的 minimum/maximum；默认 chains=4、min-inputs=16。
+# minimum/maximum 链另匹配出独立 NaN 保护：freeze 输入，成对 ORD 检查并合并谓词，
+# 内部数值链保留 minimum/maximum 并只加 nnan，最后 select(ordered, result, qNaN)。
+# 这样避免逐节点传播 NaN 形成串行比较/select；不把 maximum 偷换成 maxnum，不新增 nsz。
+# 该改写仍要求上面的候选标记、链长与模式许可；不是在任意 FP 计算上假定没有 NaN。
 # legal 模式需原节点提供相应 fast-math 许可；approx 模式需显式开启 math=approx。
 # 第 22 项 f32 approx 已前移到 fragment 调度前，独立于本项；本项仍在 CP-SAT 时跳过。
 # 原 ThreadReductions 组合入口及两个 thread 独立入口保留兼容，支持旧 threadIR 输入。
@@ -1495,6 +1901,9 @@ def local_sum_after(x):
 
 
 # ---- 22. FragmentDeferLaneSum：调度前延迟跨 lane 求和 -------------------------
+# Pattern[22]：零初值循环状态 s'=s+lane_sum(x) 或 s'=a*s+lane_sum(x)，a 在归约组内一致；允许已证明的 uniform lazy 分支。
+# 通用性/边界：递推模式：fragment 为 f32 approx、寄存器元素<=128、无中间逃逸；thread legal 另匹配 i32 精确递推。
+# 匹配源码：src/Conversion/FriskToBase/FragmentDeferLaneSum.cpp::match；src/Conversion/ConvertToLLVM/ThreadDeferLaneSum.cpp。
 
 def defer_sum_before():
     L = 0
@@ -1531,6 +1940,9 @@ def defer_sum_after():
 
 
 # ---- 23. optimizeRegisterLifetimes：缩短寄存器生命周期（概括自 1014.md）---------
+# Pattern[23]：LLVM thread-id/range、整数地址/GEP 的可化简或重算 DAG，以及已识别数学 producer/consumer 的生命周期。
+# 通用性/边界：LLVM/目标模式：有启发式与保序两条路径；不是物理寄存器分配器，也不保证减少 VGPR。
+# 匹配源码：src/Conversion/ConvertToLLVM/OptimizeRegisterLifetimes.cpp。
 
 def lifetimes_before():
     addr = compute_address()                         # 算得早
@@ -1561,6 +1973,9 @@ def lifetimes_after():
 
 
 # ---- 24. CanonicalizeThreadLDSAddresses：公共地址锚点 + 常量偏移 ---------------
+# Pattern[24]：ThreadIR 共享地址可证明为共同基址+常量差，且能推出 load 的对齐和访问宽度。
+# 通用性/边界：地址模式：依赖范围与布局证明；未知差值不配对，不能凭相邻文本地址认定 read2。
+# 匹配源码：src/Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.cpp。
 
 def lds_gep_before(lane):
     # 每个 load 单独算地址；编译器看不出它们相邻，只能生成两条读
@@ -1585,6 +2000,9 @@ def lds_gep_after(lane):
 
 
 # ---- 25. cleanupLLVMInstructions：通用清理与导出契约分离 ---------------------
+# Pattern[25]：LLVM InstCombine 的局部折叠规则；late 另加 SimplifyCFG，再运行两轮 InstCombine。
+# 通用性/边界：标准清理集合：无单一业务 Pattern，不负责恢复 MMA/转换锚点契约。
+# 匹配源码：src/Conversion/ConvertToLLVM/CleanupRegisterMMA.cpp::cleanupLLVMInstructions。
 # 整数表达式示意，涵盖 late 的常量分支与指令折叠；不表示浮点 add 可以任意删掉。
 
 def llvm_cleanup_before(x):
@@ -1617,6 +2035,9 @@ def llvm_cleanup_after(x):
 
 
 # ---- 26. ThreadInterleavePV：PV 四链交错 ---------------------------------------
+# Pattern[26]：同块 MMA 的 C 操作数串起单用户累加链，按独立等深链分组；B 追溯至已就绪 matrix-read packet。
+# 通用性/边界：硬件局部模式：当前 matrix reader 为 llvm.hcu.ds.read.m32x16.b16/vector<4xi32>；保留内存/同步序位。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadInterleaveMMAChains.cpp::getChain / operandOrigin / schedule。
 
 def pv_interleave_before(a, b, c, d):
     # 一条链做完再做下一条。同链相邻 MMAC 有累加器依赖，下一条要等上一条的 C
@@ -1649,6 +2070,9 @@ def pv_interleave_after(a, b, c, d):
 
 
 # ---- 27. V 双缓冲：独立存储/调度契约 + execution 物理落实 -----------------
+# Pattern[27]：同 GM source 的 2..32 个顺序 async-copy/wait/GEMM-B 阶段，同 shape、owned LDS，读者在下次 copy 前结束。
+# 通用性/边界：流模式：不按 V 参数名匹配；目前每块优先尾部的一条双槽流，别名/额外读者/交错副作用会拒绝。
+# 匹配源码：src/Pipeline/MultiVersionBuffer.cpp::planSharedCopyStream；src/Analysis/SharedMemoryPlan.cpp。
 # 历史实测：1.822 -> 1.768 ms；不代表本次迁移或 V0 修复的单项收益。
 # 当前第 84 项声明 V 的 slots/slot，第 51 项写 stage/count/issue-after；
 # 第 15 项联合验证两份契约，落实物理分配、handoff 和发射点，细节见 4D.2。
@@ -1688,6 +2112,9 @@ def v_double_buffer_after():
 
 
 # ---- 28. SharedMemoryPlan.layout：联合选择 packing / DMA / swizzle ------------
+# Pattern[28]：共享分配及所有 producer/consumer 的访问映射、对齐、DMA 宽度、matrix-read 与 swizzle 约束。
+# 通用性/边界：布局求解：按资源联合选合法方案；硬件代价/支持宽度限制通用性，不是只改 K 的地址位。
+# 匹配源码：src/Analysis/SharedMemoryPlan.cpp。
 # 历史 K 优化实测：bank 冲突 15.90% -> 0.125%，smem 不变，1.768 -> 1.742 ms。
 # 当前在第 6 项的布局推断后收集 owned allocation 的全部访问和别名，统一选择
 # pack axis、XOR 组合、DMA 宽度、参与线程与源/目的映射，再把唯一方案发布给所有访问。
@@ -1721,6 +2148,12 @@ def k_address_swizzle(a):
 
 
 # ---- 29/31. PrefetchFragmentLDS 提前读取，ThreadPrefetchPairedLDS 落实物理读对 --
+# Pattern[29]：LDS load_frag 的所有 use 都是同块 gemm_frag 的 A/B，依赖允许跨更早 MMA 提前读；thread 消费 fragment marker 配对。
+# 通用性/边界：两层模式：逻辑层不限 K 名称；物理层仍要求支持的读宽、对齐和常量差，不能重新自选距离。
+# 匹配源码：src/Conversion/FriskToBase/PrefetchFragmentLDS.cpp::candidate；src/Conversion/ConvertToLLVM/ThreadPrefetchPairedLDS.cpp。
+# Pattern[31]：第 29 项 LDS→GEMM 候选之前存在 local reduce_frag(lane_extent=1) 或支持的 add/min/max 计算窗口。
+# 通用性/边界：局部窗口模式：仅移动合法地址依赖和读取，不跨 readiness/写入/collective；由 reduction-distance 单独控制。
+# 匹配源码：src/Conversion/FriskToBase/PrefetchFragmentLDS.cpp::localReduction。
 
 def paired_prefetch_before():
     unrelated_mmac_1()
@@ -1753,6 +2186,9 @@ def paired_prefetch_after():
 
 
 # ---- 30. ThreadScheduleSoftmaxFragments：softmax 与 PV 交错 ---------------------
+# Pattern[30]：同块 exp2(vector<4xf32>)→truncf(vector<4xf16>)→MMA A，连同可移动的 score/sum 纯寄存器 DAG。
+# 通用性/边界：softmax 局部模式：不要求完整 Attention，但形状固定；sum shuffle 只接受 wave64 XOR 16/32，保持固定 IO/MMA/guard 次序。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadScheduleSoftmaxFragments.cpp::matchPacket / preservesFixedSchedule。
 
 def softmax_fragments_before():
     # 先把所有 P 和分母一次算完，这段全是 ALU，然后才开始 PV
@@ -1784,6 +2220,9 @@ def softmax_fragments_after():
 
 
 # ---- 31. PrefetchFragmentLDS：局部归约窗口 -------------------------------------
+# Pattern[31]：第 29 项 LDS→GEMM 候选之前存在 local reduce_frag(lane_extent=1) 或支持的 add/min/max 计算窗口。
+# 通用性/边界：局部窗口模式：仅移动合法地址依赖和读取，不跨 readiness/写入/collective；由 reduction-distance 单独控制。
+# 匹配源码：src/Conversion/FriskToBase/PrefetchFragmentLDS.cpp::localReduction。
 
 def tail_prefetch_before():
     mmac_1()
@@ -1810,6 +2249,9 @@ def tail_prefetch_after():
 
 
 # ---- 32. SharedMemoryPlan.execution：跨轮首 DMA 预取 + LLVM 分母锚定 ------------
+# Pattern[32]：workgroup 一致外循环的首个随 iv 变化的 DMA，已有单槽跨轮存储契约，且最后读者/尾部锚点允许重发。
+# 通用性/边界：跨轮模式：先证明存储释放、未来地址和退出 drain；K0 是典型实例，不是任意循环首 load 都能预取。
+# 匹配源码：src/Pipeline/AutoPipeline.cpp::planCrossIteration；src/Analysis/SharedMemoryPlan.cpp。
 # --cross-bn-k0=1 同时映射为 MultiVersionBuffer / AutoPipeline / lower-frisk-fragments 的 cross-iteration=true。
 # FriskExe 还会先运行 PreparePipeline；存储侧声明首 DMA 的单槽复用，调度侧声明首发/末片锚点。
 # SharedMemoryPlan.execution 联合验证两份契约和物理生命周期，再落实跨轮发射。
@@ -1860,6 +2302,9 @@ def sum_anchor_why():
 
 
 # ---- 33. ThreadElideBackedgeBarrier：删除循环尾 barrier【历史组合实测】--------
+# Pattern[33]：函数/外循环带 frisk.cross_bn_k0=shared-plan-v1 契约，尾 reader barrier、首 loop-carried task wait、出口匹配 drain。
+# 通用性/边界：契约特例：替代同步之间仅允许寄存器计算/shuffle；不独立推导通用循环内存依赖。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadElideBackedgeBarrier.cpp::runOnOperation。
 # 位置：第 30 项之后、async/GPU 局部 lowering 之前。
 
 def elide_barrier_before():
@@ -1894,6 +2339,9 @@ def elide_barrier_after():
 
 
 # ---- 34. BlockLazySoftmaxBase：BlockIR 改写滞后 softmax 基准 ----------------
+# Pattern[34]：带 online_softmax=exp2-v1 / softmax_role=running_max 的 max，完整匹配零种子 QK、row max、exp2、L/O 重缩放与最终 O/L。
+# 通用性/边界：算法模式：函数顶层 affine key 循环、M=-inf/L=O=0、状态不逃逸、wave64 且一行不跨 wave；不是通用 exp2/max 优化。
+# 匹配源码：src/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp::match / runOnOperation。
 # 开关：--lazy-softmax-base=off|<T>，默认 off；开启时要求 0 < T <= 15，实验取 T=8。
 # 位置：BlockIR tile/fuse 之后，布局转换之前；非 CP-SAT、非 strict 路径。
 # 作用：每轮不必都把基准推进到最新最大值。把 -B 放进 QK 的累加器初值，
@@ -1950,9 +2398,17 @@ def lazy_base_after(T=8, use_cvt_pack=False):
 # 代码：Frisk/src/Conversion/FriskToBase/BlockLazySoftmaxBase.cpp；
 #   src/main.cpp 接入；FriskBaseToTheadlevelIR.cpp 降低谓词及 score 返回值。
 #   旧 ThreadIR 兼容入口仍在 src/Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.cpp。
+# 当前额外功能：eliminate-nan-guards=true（独立 Pass 选项默认开启）。仅在 match 已证明
+# 完整归一化递推、权重与状态无额外观察者时，删除 peak row-max 的 frisk.nan_propagate。
+# 依据是 NaN score 会通过 exp2/sum 进入 L，最终 O/L 仍传播 NaN；不会添加 nnan/ninf。
+# 这是整条 softmax 递推上的观察性证明，不等同于第 21 项局部 maximum 链的 guard 提取。
+# NaN 行可能改变同 wave 的 rebase 投票与其他行舍入，仍属于显式许可的 lazy 近似模式。
 
 
 # ---- 35. ThreadSoftmaxCvtPack：每两个 FP32 的转换与打包合成一条指令 -----------
+# Pattern[35]：exp2(vector<4xf32>)→无显式 roundingmode 的 truncf(vector<4xf16>)，所有用户都是 MMA 的 A operand。
+# 通用性/边界：目标局部模式：native-exp2+rtz 显式许可；只改窄化边，不改 FP32 分母；其他向量宽度/用户不命中。
+# 匹配源码：src/Conversion/ConvertToLLVM/SoftmaxCvtPack.cpp::match。
 # 开关：--softmax-cvt-pack=off|rtz，默认 off；rtz 显式允许改变 P 的舍入方式。
 # 位置：ThreadIR 第 18 项之后、firstLowering 之前；匹配线程向量类型和 SSA 使用关系。
 # 第 34 项已在 block 阶段完成；本项不重新匹配或改写基准递推。
@@ -2004,6 +2460,9 @@ def softmax_cvt_pack_rocm_lowering(w):
 
 
 # ---- 36. FriskOpFuse：在 block IR 给 GEMM 放入显式累加器 ----------------------
+# Pattern[36]：同块、单用户、零累加器的 GEMM 后接同形状浮点 tile add；另一操作数可作 seed，间隔无写/同步/region。
+# 通用性/边界：局部模式：需 allow-reassociation 且未 tiled/显式 scheduled；不要求 seed 一定是 alpha*O。
+# 匹配源码：src/Dialect/Frisk/Transforms/FriskOpFuse.cpp::FuseGemmAdd。
 # 当前在 ConvertFriskToBase 之后运行两次：先融合完整 PV，再 TileAttention，最后再尝试融合。
 
 def block_gemm_fuse_before(A, B, old, alpha):
@@ -2025,6 +2484,9 @@ def block_gemm_fuse_after(A, B, old, alpha):
 
 
 # ---- 37. SinkWaitBufferReady：block tiling 内延迟 readiness --------------------
+# Pattern[37]：wait_buffer_ready 与对应 async task，等待之后存在尚未读取其目标缓冲的安全操作窗口。
+# 通用性/边界：依赖模式：只下沉到首个真实读者之前；未知效果/别名/同步阻止继续移动。
+# 匹配源码：src/Conversion/FriskToBase/SinkWaitBufferReady.cpp::sinkWaitBufferReady。
 
 def sink_ready_before():
     task = async_copy_gm_to_shm(src, dst)
@@ -2046,6 +2508,9 @@ def sink_ready_after():
 
 
 # ---- 38. CoalesceWaitsAndBarriers：合并同块重复 wait-all / publication ---------
+# Pattern[38]：同一基本块中的相邻或可安全合并的 wait-all/publication barrier，同步之间没有需要单独保留的发射/效果。
+# 通用性/边界：同步局部模式：CP-SAT 保序仍允许这一阶段；不能将任意不同 task 的 wait 当成重复。
+# 匹配源码：src/Conversion/ConvertToLLVM/CoalesceWaitsAndBarriers.cpp。
 # secondLowering 中，任务 readiness 已变成 target wait-all 后、SCF → CFG 之前运行。
 
 def coalesce_sync_before():
@@ -2069,6 +2534,9 @@ def coalesce_sync_after():
 
 
 # ---- 39. CoalesceWaitsAndBarriers 的依赖分析阶段 -------------------------------
+# Pattern[39]：barrier 前后的共享读写、别名与跨线程依赖均可分析，证明该 barrier 不承担必要交接。
+# 通用性/边界：依赖模式：保守处理未知访问/控制流；CP-SAT 关闭，独立入口默认也不启用此阶段。
+# 匹配源码：src/Conversion/ConvertToLLVM/CoalesceWaitsAndBarriers.cpp；src/Conversion/ConvertToLLVM/IROptimize.cpp。
 # 启发式路径在同一次 Pass 调用中分析结构化 loop、回边和 zero-trip 路径。
 # --coalesce-waits=0 时只做此阶段。CP-SAT 保序时只做第 38 项。
 
@@ -2092,6 +2560,12 @@ def barrier_dependency_after():
 
 
 # ---- 6/13 补充. causal mask lowering：窄化比较并融合 mask 加法 -----------------
+# Pattern[6]：支持的 block GEMM、elementwise、reduce、copy、mask、循环携带 tile，结合线程与布局信息生成 fragment。
+# 通用性/边界：转换：按 op/type/layout 分派，不存在单一 Attention Pattern；未知 op 或布局不合法可能报错。
+# 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
+# Pattern[13]：带类型/布局的 fragment 访存、GEMM、elementwise、reduce、lane_reduce、layout conversion、wave_any。
+# 通用性/边界：转换：按 fragment 寄存器形状和通信布局展开；受目标 MMA/shuffle 能力约束。
+# 匹配源码：src/Conversion/FriskToBase/FriskBaseToTheadlevelIR.cpp。
 # 这是已有 ConvertFriskBaseToFragmentIR / ConvertFragmentToThreadIR 的新增能力。
 # 开关：--causal-mask=off|i32|finite，默认 off；以下是 causal 分支，不用于上面的无 mask 主线。
 
@@ -2132,6 +2606,9 @@ def causal_mask_finite_after(score, row, col, diagonal=1, kv_len=None):
 
 
 # ---- 41. ThreadInterleaveQK：QK 独立累加链交错与受预算约束的 K 预读 ----------
+# Pattern[41]：第 26 项独立 MMA 累加链，但 B 来源改为对齐>=8 的 frisk.lds_load vector<4xf16>。
+# 通用性/边界：硬件局部模式：同一内存 epoch 内按 word 预算提前 B；已有 pair/guard、晚到地址或未知效果拒绝。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadInterleaveMMAChains.cpp::operandOrigin / schedule。
 # 与第 26 项共用通用入口 frisk-thread-interleave-mma-chains；
 # 本项使用 operand-source=lds load-motion=bounded；旧 qk 名称仅为兼容别名。
 # 默认关闭；--qk-interleave=0|1|2|4，guard 默认 2，prefetch-words 默认 32。
@@ -2174,6 +2651,9 @@ def qk_interleave_after(a, b):
 
 
 # ---- 71. ThreadPrefetchGlobalPackets：用 exp2 计算窗口覆盖普通 GM 读取 ------
+# Pattern[71]：同块 f32 exp2 后的普通 GM load packet，地址可提前计算，每包<=128 bit、默认每批<=8 words。
+# 通用性/边界：局部延迟覆盖：窗口仍绑定 exp2；不跨控制流、同步、已有 pair/guard 或潜在 GM 写冲突。
+# 匹配源码：src/Conversion/ConvertToLLVM/ThreadPrefetchGlobalPackets.cpp::prefetch。
 
 def global_packets_before(x, ptr):
     w = exp2(x)
@@ -2216,6 +2696,9 @@ def global_packets_after(x, ptr):
 
 
 # ---- 86. PeelMaskedLoopTails：把最多一个不完整 KV tile 从主循环分离 ---------
+# Pattern[86]：未调度 affine.for 的 mem_mask 原点等于 iv、tile extent 等于 step，常量尾部或受支持的有界动态上界。
+# 通用性/边界：IO 循环模式：仅函数入口层，动态路径还需 seq_len_args；保留状态、零轮语义和同一 clamped-end SSA。
+# 匹配源码：src/Conversion/FriskToBase/CheckedGlobalIO.cpp::PeelMaskedLoopTailsPass。
 # 源码：FriskToBase/CheckedGlobalIO.cpp；先做 34/83，再拆尾，保持 lazy rebase 递推。
 
 def masked_loop_before(q_start, kv_len, state):
@@ -2243,6 +2726,9 @@ def masked_loop_after(q_start, kv_len, state):
 
 
 # ---- 87. SpecializeBlockIO：完整块保留快路径，尾块执行有界访存 --------------
+# Pattern[87]：copy+mem_mask 的访问 footprint 与边界可比较；score mask 可证明恒值或完整主循环可去 padding。
+# 通用性/边界：IO 模式：能证明则去 mask，否则建立完整/尾块分支；已证明不完整的快分支延至布局后折叠。
+# 匹配源码：src/Conversion/FriskToBase/CheckedGlobalIO.cpp::canOmitCopyMask / foldScoreMask。
 # 源码：FriskToBase/CheckedGlobalIO.cpp；在 PromoteGlobalToSharedAsync 之前。
 
 def block_io_before(view, valid_mask):
@@ -2266,6 +2752,12 @@ def block_io_after(view, valid_mask):
 
 
 # ---- 88/10. HoistInvariantBlockInputs：在 BlockIR 提前保留带保护的 Q ---------
+# Pattern[88]：入口循环的不变 block 输入链：完整或 full/tail 保护的 copy、寄存器读和缩放，源内存不可写且预算允许。
+# 通用性/边界：数据流模式：不依赖 Q 名称；动态零轮的投机安全和主/尾等价输入复用均单独验证。
+# 匹配源码：src/Conversion/FriskToBase/RetainInvariantFragments.cpp::HoistInvariantBlockInputsPass。
+# Pattern[10]：入口层 collective 循环中不变且不可写的 GM→LDS→fragment 读及纯计算链；常驻结果在 word 预算内。
+# 通用性/边界：数据流模式：不识别 Q 名称；检查零轮安全、别名、调度和驻留预算，不能任意外提嵌套读取。
+# 匹配源码：src/Conversion/FriskToBase/RetainInvariantFragments.cpp::Candidate。
 # 源码：FriskToBase/RetainInvariantFragments.cpp；88 与 fragment 第 10 项使用同一预算选项。
 
 def guarded_q_before(kv_tiles):
@@ -2288,8 +2780,37 @@ def guarded_q_after(kv_tiles):
 # 布局；只绕过匹配的 init 边，其他消费者仍保留布局边界，不是任意非恒定初值都可改写。
 
 
-# ---- 89. materializeDynamicAttentionABI：运行时长度绑定与接口物化 ----------
-# 源码：ConvertToLLVM/LowerPipe.cpp；这是 secondLowering 内部函数，不是独立优化 Pass。
+# ---- 90. LowerFriskGraph：新前端的 tile SSA 降为 BlockIR ------------------
+# Pattern[90]：func 内支持的 friskgraph op 与 tile 控制流；按 op/type 分派，不匹配 Attn_p2 名称。
+# 通用性/边界：是 dialect conversion；未实现的 tile consumer、masked shared IO 会报错。
+# 匹配源码：src/Conversion/FriskGraphLowering/FriskGraphLowering.cpp::GraphLowering。
+# load/store→buffer_view/copy（保留 mem_mask）；matmul→零初值 gemm，gemm 保留显式 acc；
+# online_softmax→row-max/max/sub/exp2/scale/sum，携带 online_softmax/softmax_role 与 NaN 语义。
+# affine/scf 循环、分支等支持的容器保留 tile SSA 状态；launch 静态维度提供 range，
+# 动态 grid 不猜静态上界。先在 Module 克隆上转换并 verify，成功才替换原 Module。
+# 通用入口不会自动给所有计算套 Attention 分块：第 40 项仍有两个 GEMM 等结构要求。
+
+# ---- 91. materializeSignatureABI：按参数声明重建裸指针接口 ----------------
+# Pattern[91]：frisk.kernel_signature 数组与 func 参数逐一对应，名称唯一、type 匹配；
+#   kernel 有 thread_num、无返回值且在 Module 内没有符号使用，buffer 位于 GM 地址空间 1。
+# 通用性/边界：不依赖固定参数数目、顺序、rank、Attention 角色或所有 buffer 形状相同；
+#   仍限零 offset 的 strided 浮点 memref，以及 index/i1/f16/bf16/f32/f64 标量。
+# 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::materializeSignatureABI。
+# before：buffer 参数包含 shape/strides 声明，可引用任意 index 参数位置；
+# after：每个 buffer 只传一个 allocation 裸指针，入口用 reinterpret_cast 重建实际 descriptor；
+#   标量参数位置不变，静态 memref 尺寸/stride 必须与声明常量一致。
+# 表达式目前支持 i64 常量、index 参数、+/-/*/floor-div/ceil-div；常量除数须正，
+#   动态表达式的运行时合法值仍是调用契约，不代表自动生成所有 shape/除零检查。
+# 这一层可表达 Q/KV 不同 head 数、独立维度/stride；是否能完整编译、执行某个变体，
+#   还由前端、分块、布局、DMA 与目标指令决定，不能从 ABI 能表达推出全链支持。
+# 在 89 之前运行并移除 kernel_signature/seq_len_args，避免同一 kernel 重复套 legacy ABI。
+# DMA 的容量/有界窗口证明是 75 的独立约束；新的签名能力不自动扩展旧动态 DMA 推导。
+
+# ---- 89. materializeDynamicAttentionABI：旧输入的运行时长度兼容接口 ----------
+# Pattern[89]：没有 signature 已处理掉的 seq_len_args=[4,5,5,4] 六参数外部 kernel，四个 dense rank-4 FP16 memref 仅 S 动态。
+# 通用性/边界：legacy ABI 特例：B/H/D 必须匹配，不能覆盖 GQA/任意 rank/dtype；新版声明 ABI 见 91。
+# 匹配源码：src/Conversion/ConvertToLLVM/LowerPipe.cpp::materializeDynamicAttentionABI。
+# 源码：ConvertToLLVM/LowerPipe.cpp；这是 secondLowering 在 91 之后的兼容内部函数，不是独立优化 Pass。
 # 输入绑定 frisk.seq_len_args=[4,5,5,4]：Q/O 绑定参数 4，K/V 绑定参数 5。
 # 校验六参数、无返回值、无内部调用、全局 FP16 rank-4 memref、只有 S 动态、
 # B/H/D 一致且静态、offset=0，以及 Q/V/O [?,?,D,1]、K [?,?,1,D] strides。
@@ -2300,6 +2821,12 @@ def guarded_q_after(kv_tiles):
 
 
 # ---- 75/76. 动态 asm128 DMA：用局部窗口消除整块容量分支 --------------------
+# Pattern[75]：已 lower 的 async DMA 调用及其源指针、宽度、对齐和源分配容量信息。
+# 通用性/边界：目标导出：asm128/split32/hcu128 分支不同；动态局部窗口须证明边界，失败保留保护/回退。
+# 匹配源码：src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp::boundedDMAWindow / lowerWideAsyncDMAToBufferAsm。
+# Pattern[76]：LLVM 导出产生的整数地址/GEP、重复 descriptor 与可规范化表达式。
+# 通用性/边界：标准清理组合：给 DMA 证明暴露结构，不代替内存越界证明。
+# 匹配源码：src/Conversion/ConvertToLLVM/TranslateToLLVM.cpp::canonicalizeLLVMExport。
 # 源码：ConvertToLLVM/TranslateToLLVM.cpp::boundedDMAWindow / lowerWideAsyncDMAToBufferAsm。
 # 前提：上游已经证明本次 DMA 的所有真实读取均在有效完整 tile 内。
 
@@ -2515,6 +3042,62 @@ def dynamic_dma_after(allocation_base, allocation_bytes, offset, packet_bytes):
 #    复现入口：generate_kernel_causal_dynshape.sh、script/analyze_attention_codegen.py、
 #    Frisk/src/test/unittest/check_dynamic_attention.py；硬件入口为 launchKernel_ds.py
 #    和 script/validate_dynamic_attention.py，具体命令见 RunAttention.md。
+
+
+# =============================================================================
+# frisk.GraphIR -> frisk.BlockIR 时，内存空间的确定方法：
+
+# 当前实现中，**外部 buffer 的 memspace 由 GraphIR 类型指定；中间 tile 的 memspace 由 `LowerFriskGraph` 按固定规则选择。这里没有运行全局存储空间优化分析。**
+
+# 你看到的“不体现内存位置”，主要指计算结果的 `tensor<...>`。GraphIR 区分两种对象：
+
+# | 对象 | GraphIR 表达 | 是否包含位置 |
+# |---|---|---|
+# | 输入/输出 buffer | `memref<..., 1>` | 是，`1` 为 global |
+# | 显式 shared buffer | `memref<..., 3>` / `alloc_shm` | 是，`3` 为 shared |
+# | 中间计算 tile | `tensor<MxNxf16>` | 否，只表示逻辑值 |
+
+# 这个区分在 [FriskGraphTypes.td](/data2/xsl/DeepGenGraph/Frisk/include/Dialect/FriskGraph/IR/FriskGraphTypes.td:22) 中明确规定。你的 [GraphIR 文件](/data2/xsl/DeepGenGraph/blockIR_causal_dynshape.graph.mlir:2) 中，Q/K/V/O 参数类型末尾就有 `1`。
+
+# **中间 tile 降到 BlockIR 时，目前采用以下规则：**
+
+# | GraphIR 操作/位置 | BlockIR 中的选择 |
+# |---|---|
+# | `load` 的结果 | 创建 `space=3` 的 `alloc_buffer`，再从源 buffer `copy` 进去 |
+# | `gemm/matmul` | A、B 转为 `space=3` 的表示；acc 和结果为默认 `space=0` |
+# | `reduce` | 输入转为 `space=3`；目标分配也指定 `space=3` |
+# | 普通逐元素计算、tile cast、部分 full | 根据结果的**直接用户**选择 `3` 或 `0` |
+# | 循环携带值、分支等结构边界 | tile 转成 `vector`，保持 SSA 值传递 |
+# | `store` | 源 tile 转为 `space=3` 表示；目标 buffer 保留原 memspace |
+# | `alloc_shm` | 继承其显式 shared 类型 |
+
+# 逐元素结果的选择集中在 [needsShared / resultType](/data2/xsl/DeepGenGraph/Frisk/src/Conversion/FriskGraphLowering/FriskGraphLowering.cpp:47)：
+
+# ```python
+# # 概括当前代码：只检查直接用户
+# needs_shared = any(
+#     用作_gemm或matmul的A或B
+#     or 用作_reduce输入
+#     or 用作_online_softmax的scores
+#     or 用作_store的数据
+# )
+# result_space = 3 if needs_shared else 0
+# ```
+
+# 这是局部规则，没有沿整张图递归传播，也没有比较寄存器压力和 LDS 成本。GEMM、load、reduce、online_softmax 等还有自己的专门规则，不都走这个函数。具体见 [lowerGraph](/data2/xsl/DeepGenGraph/Frisk/src/Conversion/FriskGraphLowering/FriskGraphLowering.cpp:151)。
+
+# **但最容易误读的一点是：BlockIR 中 `memref<..., 3>` 不一定意味着实际写入 LDS。**
+
+# `gemm/add/mul/cast` 等带有 `ComputedTile` trait，其结果是新的逻辑 tile 值。源码明确规定：结果的 memref 类型**不强制物化到该地址空间**，后续 lowering 可以一直保存在寄存器里，直到显式 copy/store 边界。因此：
+
+# - `alloc_buffer(space=3) + copy`：表达共享存储与搬运。
+# - `add/cast/... -> memref<...,3>`：可能只是计算值的 BlockIR 表示，不能据此推断新增 LDS 读写。
+# - 默认 `space=0` 是这里的 local 表示，也不保证最终物理寄存器分配没有 spill。
+
+# 这份契约见 [FriskTraits.h](/data2/xsl/DeepGenGraph/Frisk/include/Dialect/Frisk/IR/FriskTraits.h:8)。
+
+# 所以，针对你后续判断通用性的目的，当前值得关注的是：**GraphIR 的 tile 本身保持位置无关，但 Graph→Block lowering 已嵌入了“load 先 shared staging、GEMM 输入用 shared 表示”等策略；同时 BlockIR 的 memref 又兼作逻辑值表示。** 后续若要整理设计，可以把“真实 buffer 的地址空间”和“计算 tile 的布局/存储偏好”分开表达，让这些选择更容易独立调整。
+
 
 
 # =============================================================================
