@@ -200,6 +200,9 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
         return report
 
     launcher = build_launcher(compiled.metadata)
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+    compiled_flex_attention = torch.compile(flex_attention, fullgraph=True)
     with torch.cuda.device(device), torch.inference_mode():
         torch.manual_seed(seed)
         q = torch.randn((B, H, q_len, D), device="cuda", dtype=torch.float16)
@@ -209,16 +212,28 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
         out = torch.full_like(q, float("nan"))
         # Attention-specific shape and non-aliasing checks stay with this benchmark.
         build_attention_args(q, k, v, out)
-        qi = torch.arange(q_len, device=q.device)[:, None]
-        kj = torch.arange(kv_len, device=q.device)[None, :]
-        window_mask = (qi >= kj) & (qi - kj < WINDOW)
+        def swa_mask(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (q_idx - kv_idx < WINDOW)
+
+        block_mask = create_block_mask(
+            swa_mask,
+            B=None,
+            H=None,
+            Q_LEN=q_len,
+            KV_LEN=kv_len,
+            device=q.device,
+            BLOCK_SIZE=128,
+        )
+        # Exclude compilation from timing, including when warmup=0.
+        compiled_flex_attention(q, k, v, block_mask=block_mask)
+        torch.cuda.synchronize(device)
+
         print(f"GPU: {torch.cuda.get_device_name(device)}; "
               f"grid={report['grid']}, block={report['block']}", flush=True)
         with launcher.launch_binary(compiled.hsaco, Q=q, K=k, V=v, O=out,
                                     qLen=q_len, kvLen=kv_len) as launch:
             baseline, baseline_ms, kernel_ms = benchmark_attention(
-                lambda: torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, attn_mask=window_mask, dropout_p=0.0, is_causal=False),
+                lambda: compiled_flex_attention(q, k, v, block_mask=block_mask),
                 launch, warmup=warmup, repeat=repeat)
         actual, reference = out.float(), baseline.float()
         difference = (actual - reference).abs()
@@ -231,8 +246,8 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
             atol=1e-2, rtol=1e-2, seed=seed, warmup=warmup, repeat=repeat,
             device=torch.cuda.get_device_name(device), pytorch=str(torch.__version__),
             hip=torch.version.hip, hsaco_sha256=hashlib.sha256(compiled.hsaco.read_bytes()).hexdigest(),
-            kernel_samples_ms=kernel_ms, sdpa_samples_ms=baseline_ms,
-            kernel_median_ms=kernel_median, sdpa_median_ms=baseline_median,
+            kernel_samples_ms=kernel_ms, flex_attention_samples_ms=baseline_ms,
+            kernel_median_ms=kernel_median, flex_attention_median_ms=baseline_median,
             speedup=baseline_median / kernel_median if kernel_median > 0 else None)
     # JSON does not have NaN/Infinity; preserve a failing result as null + passed=false.
     import math
@@ -241,11 +256,11 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
             report[key] = None
     result_file = compiled.directory / "result.json"
     result_file.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print(f"HSACO median: {kernel_median:.6f} ms; SDPA median: {baseline_median:.6f} ms")
+    print(f"HSACO median: {kernel_median:.6f} ms; Flex Attention median: {baseline_median:.6f} ms")
     print(f"Correctness: {'PASS' if passed else 'FAIL'}; "
           f"max_abs_error={report['max_abs_error']}; report: {result_file}")
     if not passed:
-        raise RuntimeError(f"Attention result differs from SDPA; see {result_file}")
+        raise RuntimeError(f"Attention result differs from Flex Attention; see {result_file}")
     return report
 
 
