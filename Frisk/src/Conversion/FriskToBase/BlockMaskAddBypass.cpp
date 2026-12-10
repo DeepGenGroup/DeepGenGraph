@@ -66,16 +66,24 @@ public:
           })) continue;
       if (triangle->keyLimit &&
           getControlUniformity(triangle->keyLimit) != ControlUniformity::Workgroup) continue;
+      if (triangle->runtimeOffset &&
+          getControlUniformity(triangle->runtimeOffset) != ControlUniformity::Workgroup) continue;
       OpBuilder b(mask);
       auto loc = mask.getLoc();
       Value complete = causal_mask::buildClearTileCondition(
-          b, loc, tile, mask.getStarts(), triangle->diagonal);
+          b, loc, tile, mask.getStarts(), *triangle);
       if (!complete) continue;
       if (triangle->keyLimit) {
         Value last = b.create<arith::AddIOp>(loc, mask.getStarts()[1],
             b.create<arith::ConstantIndexOp>(loc, tile.getDimSize(1) - 1));
         Value validKeys = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
                                                last, triangle->keyLimit);
+        // Padding uses unsigned coordinates even for a signed triangle. A
+        // signed-monotone interval [-1, BN-2] wraps in the unsigned domain;
+        // its last key alone cannot prove that every key is below the limit.
+        Value noWrap = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge,
+                                             last, mask.getStarts()[1]);
+        validKeys = b.create<arith::AndIOp>(loc, validKeys, noWrap);
         complete = b.create<arith::AndIOp>(loc, complete, validKeys);
       }
       auto branch = b.create<scf::IfOp>(loc, TypeRange{result}, complete, true);

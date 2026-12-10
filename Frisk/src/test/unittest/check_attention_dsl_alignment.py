@@ -39,12 +39,17 @@ def check(path, variant):
     cases = ((2048, 1024, 0, 0), (2048, 1024, 31, 8), (2048, 1024, 0, 15),
              (129, 127, 3, 0), (129, 127, 4, 1), (127, 129, 31, 0),
              (128, 128, 31, 0), (1, 1, 0, 0), (1, 1024, 31, 0),
-             (257, 1, 4, 0), (257, 1, 31, 2), (17, 1025, 0, 0))
+             (257, 1, 4, 0), (257, 1, 31, 2), (17, 1025, 0, 0),
+             # Regression: unaligned negative causal offset (-2052), including
+             # an empty tile, first visible rows, main/tail handoff and Q tail.
+             (4100, 2048, 0, 0), (4100, 2048, 31, 16),
+             (4100, 2048, 0, 17), (4100, 2048, 31, 32),
+             (4096, 4096, 31, 31))
     records = []
     for kind in ('random', 'zero_scores'):
         # Directed zero-score cases detect padding in the denominator,
         # incorrect all-masked rows and stale state across expired SWA tiles.
-        selected = cases if kind == 'random' else (cases[0], cases[3], cases[8])
+        selected = cases if kind == 'random' else (cases[0], cases[3], cases[8], cases[13])
         for qlen, kvlen, head, block in selected:
             kv_heads = 8 if variant == 'gqa' else 32
             kv_head = head // (32 // kv_heads)

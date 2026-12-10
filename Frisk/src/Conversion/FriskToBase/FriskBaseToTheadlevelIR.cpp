@@ -2708,6 +2708,31 @@ struct MaskTileElement {
 
       Value compactPredicate;
       auto triangle = causalMask != "off" ? causal_mask::match(body, /*allowPadding=*/true) : std::nullopt;
+      if (triangle && triangle->runtimeOffset && relativeExtent) {
+        auto col = causal_mask::indexRange(accessIndices[1]);
+        if (col && col->lo >= 0 && col->hi < relativeExtent) {
+          // Aligned power-of-two key tiles cannot cross the signed index
+          // boundary. Clamp each row's inclusive boundary to [-1, BN-1],
+          // then compare local i32 keys. Wide arithmetic is shared per row,
+          // with the original modular row+offset addition preserved.
+          Value end = rewriter.create<arith::AddIOp>(loc, regionArgs[0], triangle->runtimeOffset);
+          Value last = rewriter.create<arith::AddIOp>(loc, starts[1],
+              rewriter.create<arith::ConstantIndexOp>(loc, relativeExtent - 1));
+          Value before = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, end, starts[1]);
+          Value after = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, end, last);
+          Value delta = rewriter.create<arith::SubIOp>(loc, end, starts[1]);
+          Value boundary = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), delta);
+          Value upper = rewriter.create<arith::ConstantIntOp>(loc, relativeExtent - 1, 32);
+          Value lower = rewriter.create<arith::ConstantIntOp>(loc, -1, 32);
+          boundary = rewriter.create<arith::SelectOp>(loc, after, upper, boundary);
+          boundary = rewriter.create<arith::SelectOp>(loc, before, lower, boundary);
+          Value c = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), accessIndices[1]);
+          auto local = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, c, boundary);
+          local->setAttr("frisk.causal_mask_relative", rewriter.getUnitAttr());
+          compactPredicate = local;
+          ++relativeCount;
+        }
+      }
       if (triangle && triangle->diagonal == 1 && relativeExtent) {
         auto row = causal_mask::indexRange(accessIndices[0]);
         auto col = causal_mask::indexRange(accessIndices[1]);
@@ -2729,7 +2754,7 @@ struct MaskTileElement {
           ++relativeCount;
         }
       }
-      if (triangle && !compactPredicate) {
+      if (triangle && !triangle->runtimeOffset && !compactPredicate) {
         auto row = causal_mask::indexRange(regionArgs[0]);
         auto col = causal_mask::indexRange(regionArgs[1]);
         auto shifted = causal_mask::combine(row,
@@ -2753,15 +2778,18 @@ struct MaskTileElement {
       }
 
       // Finite-score fusion is independent of index narrowing. Dynamic
-      // coordinates retain the original unsigned index arithmetic; padding
+      // coordinates retain the original index comparison semantics; padding
       // remains part of the predicate, including in the partial KV tile.
       if (triangle && causalMask == "finite" && addend &&
           causal_mask::isNegativeInfinityAndZero(*triangle)) {
         Value predicate = compactPredicate;
         if (!predicate) {
-          Value diagonal = rewriter.create<arith::ConstantIndexOp>(loc, triangle->diagonal);
+          Value diagonal = triangle->runtimeOffset;
+          if (!diagonal)
+            diagonal = rewriter.create<arith::ConstantIndexOp>(loc, triangle->diagonal);
           Value end = rewriter.create<arith::AddIOp>(loc, regionArgs[0], diagonal);
-          predicate = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule,
+          predicate = rewriter.create<arith::CmpIOp>(loc,
+              triangle->runtimeOffset ? arith::CmpIPredicate::slt : arith::CmpIPredicate::ule,
                                                     end, regionArgs[1]);
         }
         if (triangle->keyLimit) {
@@ -2823,6 +2851,12 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
                             resultTy, starts, body,       yieldOp,
                             addend, maskOnLhs, {}, causalMask};
     auto triangle = causalMask != "off" ? causal_mask::match(body, /*allowPadding=*/true) : std::nullopt;
+    if (triangle && triangle->runtimeOffset && resultTy.getRank() == 2 && starts.size() == 2) {
+      int64_t extent = resultTy.getDimSize(1);
+      if (extent > 0 && extent <= INT32_MAX && llvm::isPowerOf2_64(extent) &&
+          causal_mask::alignedOrigin(starts[1], extent))
+        element.relativeExtent = extent;
+    }
     if (triangle && triangle->diagonal == 1 && resultTy.getRank() == 2 &&
         resultTy.getDimSize(0) == resultTy.getDimSize(1)) {
       int64_t extent = resultTy.getDimSize(0);
@@ -2849,7 +2883,7 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
                             : arith::ConstantOp{};
       if (clear) {
         complete = causal_mask::buildClearTileCondition(
-            rewriter, loc, resultTy, starts, triangle->diagonal);
+            rewriter, loc, resultTy, starts, *triangle);
         if (complete)
           unmasked = rewriter.create<arith::ConstantOp>(loc, clear.getValue());
       }

@@ -133,7 +133,13 @@ inline Bounds indexRange(Value v, unsigned depth) {
   return {};
 }
 
-struct Triangle { int64_t diagonal; Value masked, clear, predicate, keyLimit; };
+struct Triangle {
+  int64_t diagonal;
+  Value masked, clear, predicate, keyLimit;
+  // Signed, inclusive bottom-right boundary: key > row + runtimeOffset.
+  // Keep this distinct from the legacy unsigned row + diagonal <= key.
+  Value runtimeOffset;
+};
 
 // Only prove alignment from the actual index expression. In particular, a
 // dynamic loop IV is aligned only if its lower bound and step both are.
@@ -193,6 +199,30 @@ inline Value buildClearTileCondition(OpBuilder &b, Location loc,
   return b.create<arith::AndIOp>(loc, safe, past);
 }
 
+inline Value buildClearTileCondition(OpBuilder &b, Location loc,
+                                     MemRefType tile, ValueRange starts,
+                                     const Triangle &triangle) {
+  if (!triangle.runtimeOffset)
+    return buildClearTileCondition(b, loc, tile, starts, triangle.diagonal);
+  if (tile.getRank() != 2 || !tile.hasStaticShape() || starts.size() != 2 ||
+      tile.getDimSize(0) <= 0 || tile.getDimSize(1) <= 0) return {};
+  auto plus = [&](Value base, int64_t delta) -> Value {
+    return b.create<arith::AddIOp>(loc, base,
+        b.create<arith::ConstantIndexOp>(loc, delta));
+  };
+  auto ge = [&](Value a, Value c) -> Value {
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, a, c);
+  };
+  Value first = b.create<arith::AddIOp>(loc, starts[0], triangle.runtimeOffset);
+  Value last = plus(first, tile.getDimSize(0) - 1);
+  Value colEnd = plus(starts[1], tile.getDimSize(1) - 1);
+  // Both signed intervals must be monotone. In particular, never infer a
+  // clear tile from endpoints that crossed INT64_MAX. Modular addition keeps
+  // (row + local) + offset identical to (row + offset) + local.
+  Value safe = b.create<arith::AndIOp>(loc, ge(last, first), ge(colEnd, starts[1]));
+  return b.create<arith::AndIOp>(loc, safe, ge(first, colEnd));
+}
+
 inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
   if (body->getNumArguments()!=2 || body->getTerminator()->getNumOperands()!=1) return {};
   Value yielded = body->getTerminator()->getOperand(0);
@@ -230,12 +260,19 @@ inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
     }
   }
   auto cmp=condition.getDefiningOp<arith::CmpIOp>();
+  if (cmp && cmp.getPredicate() == arith::CmpIPredicate::sgt &&
+      cmp.getLhs() == body->getArgument(1)) {
+    auto shifted = cmp.getRhs().getDefiningOp<arith::AddIOp>();
+    if (shifted && shifted.getLhs() == body->getArgument(0) &&
+        shifted.getRhs().getParentBlock() != body)
+      return Triangle{0, masked, clear, condition, keyLimit, shifted.getRhs()};
+  }
   auto add=cmp ? cmp.getLhs().getDefiningOp<arith::AddIOp>() : arith::AddIOp{};
   APInt diagonal;
   if (!cmp || cmp.getPredicate()!=arith::CmpIPredicate::ule || !add ||
       add.getLhs()!=body->getArgument(0) || cmp.getRhs()!=body->getArgument(1) ||
       !matchPattern(add.getRhs(),m_ConstantInt(&diagonal)) || diagonal.isNegative()) return {};
-  return Triangle{diagonal.getSExtValue(),masked,clear,condition,keyLimit};
+  return Triangle{diagonal.getSExtValue(),masked,clear,condition,keyLimit,{}};
 }
 
 inline bool isNegativeInfinityAndZero(const Triangle &t) {

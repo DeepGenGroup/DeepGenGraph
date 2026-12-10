@@ -97,12 +97,17 @@ def main():
         assert run(SOURCE, PASS + '=mode=off')[0] == run(SOURCE)[0]
         # A rectangular causal mask may bypass addition only when both the
         # triangle and the runtime KV padding predicate are clear.
-        dynamic = (Path(__file__).resolve().parents[4] / 'blockIR_causal_dynshape.mlir').read_text()
+        # Keep the fixture independent of generated/user-edited root artifacts.
+        dynamic = SOURCE.replace('%O: memref<1x32x4096x128xf16, 1>)',
+            '%O: memref<1x32x4096x128xf16, 1>, %kvLen: index)')
+        dynamic = dynamic.replace('%25 = arith.select %24,',
+            '%padding = arith.cmpi uge, %arg8, %kvLen : index\n'
+            '%both = arith.ori %24, %padding : i1\n%25 = arith.select %both,')
         padded, log = run(dynamic, PASS)
-        assert '1 groups, 16384 additions' in log
+        assert '1 groups, 2048 additions' in log
         assert 'arith.cmpi ult' in padded and 'arith.cmpi uge' in padded
         assert len(list(uniform_branches(padded))) == 1
-        varying = dynamic.replace('uge, %arg9, %kvLen', 'uge, %arg9, %thread_id_x')
+        varying = dynamic.replace('uge, %arg8, %kvLen', 'uge, %arg8, %thread_id_x')
         assert varying != dynamic
         assert run(varying, PASS)[0] == run(varying)[0]
         print('PASS dynamic KV padding guard and nonuniform rejection', flush=True)
