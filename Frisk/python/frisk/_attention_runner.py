@@ -20,6 +20,19 @@ def timing_summary(samples):
     return dict(min=ordered[0], median=median(ordered), p90=p90, max=ordered[-1])
 
 
+def attention_mask(q_len, kv_len, *, causal, window=None, device=None):
+    """SDPA mask matching FA's bottom-right causal/window semantics."""
+    if not causal:
+        return None
+    import torch
+    qi = torch.arange(q_len, device=device)[:, None] + kv_len - q_len
+    kj = torch.arange(kv_len, device=device)[None, :]
+    mask = kj <= qi
+    if window is not None:
+        mask = mask & (qi - kj < window)
+    return mask
+
+
 def attention_layout(metadata, q_len, kv_len):
     """Resolve dense BHSD Q/V/O and logical BHDS K without fixing ABI order."""
     buffers = [arg for arg in metadata.arguments if isinstance(arg.type, BufferType)]
@@ -109,15 +122,12 @@ def attention_main(metadata_data, test_spec, argv=None):
         # always receives the original physical KV heads.
         kr = k.repeat_interleave(groups, dim=1) if groups != 1 else k
         vr = v.repeat_interleave(groups, dim=1) if groups != 1 else v
-        mask = None
-        if test_spec['window'] is not None:
-            qi = torch.arange(args.q_len, device=q.device)[:, None]
-            kj = torch.arange(args.kv_len, device=q.device)[None, :]
-            mask = (qi >= kj) & (qi - kj < test_spec['window'])
+        mask = attention_mask(args.q_len, args.kv_len, causal=test_spec['causal'],
+                              window=test_spec['window'], device=q.device)
         def reference():
             return torch.nn.functional.scaled_dot_product_attention(
                 q, kr, vr, attn_mask=mask, dropout_p=0.0,
-                is_causal=test_spec['causal'] and mask is None)
+                is_causal=False)
         with Launcher(metadata).launch_binary(args.hsaco, **values) as launch:
             # Check the first launch too, before repeated launches could hide
             # missing stores by leaving values from a previous invocation.

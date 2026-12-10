@@ -90,7 +90,7 @@ ExecutionSemantics inferExecutionSemantics(Operation *op) {
     return {S::Workgroup, K::Copy, false, false, true};
   if (isa<FillOp>(op))
     return {S::Workgroup, K::Store, false, false, true};
-  if (isa<AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, CastOp, ZeroOp>(op)) {
+  if (isa<AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp, ZeroOp>(op)) {
     bool registers = registerValues(op);
     return {S::Workgroup, K::Compute, registers, false, !registers};
   }
@@ -138,6 +138,7 @@ COMPUTED_READ_EFFECTS(SubOp)
 COMPUTED_READ_EFFECTS(MulOp)
 COMPUTED_READ_EFFECTS(DivOp)
 COMPUTED_READ_EFFECTS(MaxOp)
+COMPUTED_READ_EFFECTS(SoftmaxRebaseDeltaOp)
 COMPUTED_READ_EFFECTS(Exp2Op)
 COMPUTED_READ_EFFECTS(CastOp)
 #undef COMPUTED_READ_EFFECTS

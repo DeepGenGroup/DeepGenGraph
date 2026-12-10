@@ -5,6 +5,7 @@ CPU 编译：PYTHONPATH=Frisk/python python3 本文件 --stage compile
 调用形式：Attn_p2[dict(stage=stage)](q, k, v, o, qlen, kvlen)
 compile 返回 LLVM IR 路径；执行模式返回 O；metadata 均自动从 DSL 解析生成。
 GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
+causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
 全局缓冲区使用连续 BHSD 物理布局，尾块用 mask 处理。
 """
 
@@ -53,15 +54,19 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     zero = fr.constant(0.0, fr.f32)
     zero_half = fr.constant(0.0, fr.f16)
     q0 = bx * BM
+    causal_offset = kvLen - qLen
 
     q_mask = fr.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
     acc_init = fr.zeros((BM, D), fr.f32)
     l_init = fr.zeros((BM, 1), fr.f32)
-    m_init = fr.full((BM, 1), neg_inf, fr.f32)
+    # 右下对齐可能产生全遮蔽行；有限初值避免 -inf - (-inf)。
+    max_init = fr.constant(-3.4028234663852886e38, fr.f32)
+    m_init = fr.full((BM, 1), max_init, fr.f32)
 
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
+    # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
     with fr.affine_for(
-        0, fr.minimum(bx * BM + BM, qLen, kvLen), step=BN,
+        0, fr.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
     ) as loop:
         kv0 = loop.iv
@@ -85,11 +90,11 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         )
 
         # qi/kj 是全局逻辑坐标；if_value -> scf.if + scf.yield。
-        # mask 的 body 返回值 -> frisk.mask_yield。
+        # 使用有符号比较：qi + causal_offset 可能为负（全遮蔽行）。
         bias = fr.mask(
             starts=(q0, kv0), sizes=(BM, BN), dtype=fr.f32,
             body=lambda qi, kj: fr.if_value(
-                fr.ule(qi + 1, kj) | fr.uge(kj, kvLen), neg_inf, zero
+                (kj > qi + causal_offset) | fr.uge(kj, kvLen), neg_inf, zero
             ),
         )
         scores = fr.add(scores, bias)
@@ -113,7 +118,9 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         fr.yield_(acc_new, l_new, m_new)
 
     acc_final, l_final, _ = loop.results
-    result = fr.div(acc_final, l_final)
+    # 空行/零次循环的 acc 和 l 都为零；非空行至少有一个 exp2(0)=1。
+    denominator = fr.max(l_final, fr.constant(1.0, fr.f32))
+    result = fr.div(acc_final, denominator)
     fr.store(
         O, fr.cast(result, fr.f16),
         starts=(bz, by, bx * BM, 0), mask=q_mask,
@@ -134,6 +141,8 @@ def run(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output-dir")
     parser.add_argument("--pipeline")
+    parser.add_argument("--compiler", help="FriskExe path; overrides FRISK_EXE_PATH")
+    parser.add_argument("--codegen", help="HSACO script; overrides FRISK_CODEGEN_PATH")
     parser.add_argument("--llvm-dir")
     parser.add_argument("--rocm-bc")
     parser.add_argument("--gpu-arch")
@@ -153,8 +162,7 @@ def run(argv=None):
 
     q = k = v = o = None  # compile 只依赖 DSL 声明，不需要 torch 或 GPU。
     if stage in ("compile-run", "run"):
-        from frisk.runtime import require_hip
-        torch = require_hip()
+        import torch
         if args.device >= torch.cuda.device_count():
             raise ValueError(f"GPU device {args.device} is unavailable")
         with torch.cuda.device(args.device):
@@ -168,6 +176,7 @@ def run(argv=None):
     # Python 下标不支持 [stage=...]，因此使用 [dict(stage=...)]。
     invoke = Attn_p2[dict(
         stage=stage, hsacopath=args.hsacopath,
+        compiler=args.compiler, codegen=args.codegen,
         output_dir=args.output_dir, pipeline=args.pipeline, timeout=args.timeout,
         opt_level=args.opt_level, llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc,
         gpu_arch=args.gpu_arch,
@@ -195,6 +204,8 @@ def run(argv=None):
         return flash_attn_2_cuda.fwd(
             q, k, v, None, None, 0.0, D ** -0.5, True, -1, -1,
             0.0, False, None, True, None, 0.0)[0]
+
+    print("baseline=FlashAttention, causal_alignment=bottom-right")
 
     with torch.cuda.device(args.device), torch.inference_mode():
         # 先校验首次执行，防止重复执行掩盖未写入的输出。

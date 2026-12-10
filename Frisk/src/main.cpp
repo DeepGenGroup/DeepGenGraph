@@ -1155,6 +1155,10 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   mlir::PassManager pm(ctx.get());
 
   auto AddPass = [&](std::unique_ptr<Pass> pass){
+    // Use a fresh manager for each new pass instance. clear() retains the
+    // initialization key: reusing a pass allocation address can otherwise
+    // skip initialize(), leaving the new canonicalizer's pattern set null.
+    mlir::PassManager pm(ctx.get());
     pm.addPass(std::move(pass));
     if(failed(pm.run(src->getOperation()))) {
       std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.

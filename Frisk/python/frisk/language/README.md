@@ -70,13 +70,17 @@ every backend optimization supports every kernel.
 
 ## Compile locally, launch on a separate GPU machine
 
-The examples `mha_attention_noncausal_dynshape.py`, `gqa_attention_causal_dynshape.py`, and
-`swa_attention_causal_dynshape.py` automatically export `run_attention.py`
-and `GenHsaco.sh` beside their compilation artifacts. For example:
+All four attention examples support `--stage compile` on a CPU host. To also
+create an optional standalone `run_attention.py` and `GenHsaco.sh`, explicitly
+export from the resulting build directory:
 
 ```bash
 PYTHONPATH=Frisk/python python3 Frisk/python/examples/gqa_attention_causal_dynshape.py \
-  --stage llvm --q-len 4100 --kv-len 4097
+  --stage compile --q-len 4100 --kv-len 4097
+PYTHONPATH=Frisk/python python3 -m frisk.export \
+  --metadata /path/to/build/metadata.json \
+  --output /path/to/build/run_attention.py \
+  --causal --q-len 4100 --kv-len 4097
 ```
 
 Copy `kernel.ll`, `run_attention.py`, and `GenHsaco.sh` from the printed artifact
@@ -174,31 +178,100 @@ PYTHONPATH=Frisk/python python3 Frisk/python/examples/mha_attention_causal_dynsh
   --gpu-arch gfx936 --q-len 4100 --kv-len 4097 --warmup 10 --repeat 50
 ```
 
-The causal example defaults to `compile-run`. `compile` stops at LLVM;
+All four MHA/GQA/SWA examples default to `compile-run`. `compile` stops at LLVM;
 `run --hsaco /path/kernel.hsaco` executes an existing binary using metadata
 automatically parsed from the DSL declaration, without reading a metadata file. Both execution modes raise if the binary or HIP runtime is unavailable.
-The causal example exposes these three modes. Lower-level `compile_kernel`
+The examples expose these three modes. Lower-level `compile_kernel`
 still supports `graph_ir`, `block_ir`, `llvm`, and `hsaco`. `compile` imports
 neither torch nor HIP.
-The example additionally validates and benchmarks against FlashAttention using
-`FA_SO_PATH`; direct kernel calls below do not require FlashAttention.
+Each example validates and benchmarks against `flash_attn_2_cuda.fwd` using
+the extension specified by `FA_SO_PATH`; direct kernel calls below do not
+require FlashAttention. Noncausal MHA disables causal masking, GQA passes its
+original 8-head K/V buffers, and SWA uses left/right windows of 511/0.
+Each `run` prints max absolute error and min/median/p90/max timings for both
+implementations, with speedup computed from median timings.
 
-The compiler defaults to this checkout's `Frisk/build/src/FriskExe`.
-Code-object generation invokes `Frisk/GenHsaco.sh`. Explicit `--llvm-dir`,
+Causal MHA, GQA and SWA use **bottom-right** alignment, matching FA 2.1+:
+`key_index <= query_index + kvLen - qLen`. SWA additionally requires
+`query_index + kvLen - qLen - key_index < 512`. If Q is longer than K/V,
+the first `qLen - kvLen` output rows are zero. The KV loop bound includes the
+alignment offset; finite running-max initialization and guarded normalization
+keep fully masked rows and zero-iteration blocks finite.
+The examples call FA directly on the original tensors; no slicing or split
+calls are needed. The exported SDPA runner uses an explicit bottom-right mask
+because SDPA's `is_causal=True` uses top-left alignment.
+Recompile existing top-left HSACO binaries before running these examples.
+
+CPU numerical regression for the compiled example LLVM (repeat with
+`--variant gqa` or `--variant swa` and that example's LLVM):
+
+```bash
+OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 python3 \
+  Frisk/src/test/unittest/check_attention_dsl_alignment.py \
+  --variant mha --llvm /path/to/kernel.ll --json /tmp/mha-validation.json
+```
+
+This checks sampled workgroups against bottom-right SDPA, including all-masked
+rows, decode, tail tiles, GQA head sharing and SWA boundaries, with allocation
+bounds, exact stores and delayed DMA checks. GPU/FA validation remains separate.
+
+Compiler selection is resolved on each call, in this order:
+explicit `compiler=...` (examples: `--compiler`), `FRISK_EXE_PATH`,
+this checkout's `Frisk/build/bin/FriskExe`, the legacy
+`Frisk/build/src/FriskExe`, then `FriskExe` on `PATH`.
+An invalid explicit/environment path raises an error instead of falling back.
+The Python API's `env={"FRISK_EXE_PATH": ...}` overrides the process environment;
+importing `frisk` before setting the variable is supported. Paths can contain
+spaces or `~`.
+
+Code-object generation uses explicit `codegen=...` (examples: `--codegen`),
+then `FRISK_CODEGEN_PATH`, then this checkout's `Frisk/GenHsaco.sh`.
+Custom scripts use the same `input.ll opt_level output.hsaco` arguments and
+own their toolchain checks. Explicit `--llvm-dir`,
 `--rocm-bc`, and `--gpu-arch` override `LLVM_DIR`, `ROCM_BC`, and `GPU_ARCH`.
 Otherwise known DTK/ROCm installation directories are checked. The default GPU
 code is `gfx936`; use the LLVM target code understood by your toolchain, not a
 board/product name. `GPU_FEATURES` and `DWARF_VERSION` are inherited. Required
 LLVM executables and device bitcode are checked before invoking codegen.
 
-Each build gets a fresh directory under `Frisk/build/python-kernels` (or
-`--output-dir`) with `kernel.ast.txt`, `metadata.json`, intermediate IR,
+Each build gets a fresh directory under `Frisk/build/python-kernels` in a
+checkout, or `./frisk-build` for a detached Python copy. `--output-dir`
+overrides either default. The directory contains `kernel.ast.txt`,
+`metadata.json`, intermediate IR,
 per-stage logs and `build.json`. The causal example prints correctness and
 timing results from its own `run` function.
 `metadata.json` records the kernel symbol, ordered arguments and ABI types,
 shape/stride expression trees, and grid/block. It can be loaded without the
 original Python source. `build.json` records pipeline configuration, actual
 completed stage, and artifacts; a failed rebuild invalidates later artifacts.
+
+To deploy without cloning/building the repository on the test machine, copy
+`Frisk/python/frisk/`, the desired `Frisk/python/examples/` scripts and their
+pipeline JSON files, the prebuilt `FriskExe`, and (for HSACO generation)
+`Frisk/GenHsaco.sh`. For example, arrange them as:
+
+```text
+/opt/frisk-runtime/
+  python/frisk/...
+  python/examples/*attention*dynshape.py
+  python/examples/attention.*.pipeline.json
+  build/bin/FriskExe
+  tools/GenHsaco.sh
+```
+
+```bash
+export PYTHONPATH=/opt/frisk-runtime/python${PYTHONPATH:+:$PYTHONPATH}
+export FRISK_EXE_PATH=/opt/frisk-runtime/build/bin/FriskExe
+export FRISK_CODEGEN_PATH=/opt/frisk-runtime/tools/GenHsaco.sh
+python /opt/frisk-runtime/python/examples/mha_attention_causal_dynshape.py \
+  --stage compile --output-dir ./artifacts
+```
+
+This LLVM-only step needs neither torch nor a GPU. For `compile-run`, also
+configure the target's `LLVM_DIR`, `ROCM_BC`, `GPU_ARCH`, HIP-enabled PyTorch
+and `FA_SO_PATH`. For `run --hsaco ...`, FriskExe and the codegen toolchain are
+not used. Use a FriskExe build compatible with the copied frontend's IR and
+pipeline options, and ship any shared libraries it needs (`ldd FriskExe`).
 
 The attention preset is `Frisk/python/examples/attention.pipeline.json`. It
 explicitly lists all 68 currently exposed backend options other than stage
@@ -466,14 +539,7 @@ order, overlaying each candidate on the base pipeline. `compile_candidates`
 builds them in isolated directories and raises on compilation failure; it does
 not claim to select a fastest kernel from compilation alone.
 
-The noncausal example retains its batch tuning CLI:
-
-```bash
-PYTHONPATH=Frisk/python python3 Frisk/python/examples/mha_attention_noncausal_dynshape.py \
-  --stage llvm --tune-space Frisk/python/examples/attention.tuning.json
-```
-
-The causal example leaves tuning policy to the user. Iterate over configurations
+The examples leave tuning policy to the user. Iterate over configurations
 in `run`, call `Attn_p2[dict(stage="compile-run", pipeline=config)](...)`, check
 correctness and compare timings using the same inputs.
 

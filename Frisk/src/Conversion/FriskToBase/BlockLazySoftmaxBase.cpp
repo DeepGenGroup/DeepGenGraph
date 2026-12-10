@@ -13,6 +13,7 @@
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <cmath>
+#include <limits>
 
 namespace mlir::frisk {
 namespace {
@@ -49,6 +50,22 @@ bool constant(Value v, bool negInf = false) {
 bool uniform(Value v) {
   return getControlUniformity(v) == ControlUniformity::Workgroup;
 }
+bool constantFloat(Value v, float expected) {
+  v = peel(v);
+  Attribute attr;
+  if (matchPattern(v, m_Constant(&attr))) {
+    if (auto dense = dyn_cast<DenseElementsAttr>(attr)) {
+      if (!dense.isSplat()) return false;
+      attr = dense.getSplatValue<Attribute>();
+    }
+    if (auto f = dyn_cast<FloatAttr>(attr))
+      return f.getType().isF32() && f.getValueAsDouble() == expected;
+  }
+  if (auto add = v.getDefiningOp<AddOp>())
+    return (constant(add.getLhs()) && constantFloat(add.getRhs(), expected)) ||
+           (constant(add.getRhs()) && constantFloat(add.getLhs(), expected));
+  return false;
+}
 // Read through representation casts, but never through memory aliases. Writes
 // are accepted only when explicitly listed by the recurrence matcher.
 bool usesOnly(Value v, const llvm::SmallPtrSetImpl<Operation *> &allowed) {
@@ -76,6 +93,8 @@ struct Plan {
   CopyOp maxWrite;
   unsigned baseIndex;
   Value scores;
+  Value denominatorState;
+  bool finiteMaxInit = false;
 };
 bool match(MaxOp maximum, Plan &p, std::string &why) {
   auto fail = [&](StringRef reason) { why = reason.str(); return false; };
@@ -101,8 +120,11 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
       (backedge->getOperand(p.baseIndex) != base || !uniqueYield(base)))
     return fail("invalid running-max backedge");
   auto rowType = dyn_cast<VectorType>(base.getType());
+  p.finiteMaxInit = constantFloat(p.loop.getInits()[p.baseIndex],
+                                 std::numeric_limits<float>::lowest());
   if (!rowType || rowType.getRank() != 2 || rowType.getDimSize(1) != 1 ||
-      !rowType.getElementType().isF32() || !constant(p.loop.getInits()[p.baseIndex], true) ||
+      !rowType.getElementType().isF32() ||
+      !(constant(p.loop.getInits()[p.baseIndex], true) || p.finiteMaxInit) ||
       !p.loop.getResult(p.baseIndex).use_empty()) return fail("invalid or escaped running max");
   Value peak = peel(maximum.getLhs());
   if (!peak.getDefiningOp<AllocBufferOp>()) return fail("peak is not owned reduction storage");
@@ -213,6 +235,7 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
         return fail("denominator does not sum weights");
       weightUsers.insert(sum);
       denominator = state.getArgNumber() - 1;
+      p.denominatorState = state;
     }
     Operation *consumer = add ? add.getOperation() : gemm.getOperation();
     if (!usesOnly(scale, llvm::SmallPtrSet<Operation *, 4>{consumer}) ||
@@ -226,16 +249,30 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
       if (!weightedProducts.contains(use.getOwner()) || use.getOperandNumber() != 0)
         return fail("converted weights escape weighted recurrence");
   llvm::SmallPtrSet<Operation *, 8> normalizers;
+  llvm::SmallPtrSet<Operation *, 8> denominatorUsers;
+  SmallVector<MaxOp> guards;
   for (unsigned index : outputs) {
     Value result = p.loop.getResult(index);
     for (Operation *use : result.getUsers()) {
       auto divide = dyn_cast<DivOp>(use);
-      if (!divide || divide.getLhs() != result || divide.getRhs() != p.loop.getResult(denominator))
+      if (!divide || divide.getLhs() != result)
         return fail("output state escapes normalization");
+      Value divisor = peel(divide.getRhs());
+      if (divisor != p.loop.getResult(denominator)) {
+        auto guard = divisor.getDefiningOp<MaxOp>();
+        if (!guard ||
+            !((peel(guard.getLhs()) == p.loop.getResult(denominator) && constantFloat(guard.getRhs(), 1)) ||
+              (peel(guard.getRhs()) == p.loop.getResult(denominator) && constantFloat(guard.getLhs(), 1))))
+          return fail("unsupported denominator guard");
+        denominatorUsers.insert(guard);
+        guards.push_back(guard);
+      } else denominatorUsers.insert(divide);
       normalizers.insert(divide);
     }
   }
-  if (!usesOnly(p.loop.getResult(denominator), normalizers)) return fail("denominator escapes normalization");
+  for (auto guard : guards)
+    if (!usesOnly(guard, normalizers)) return fail("guarded denominator escapes normalization");
+  if (!usesOnly(p.loop.getResult(denominator), denominatorUsers)) return fail("denominator escapes normalization");
   Value product = p.scores;
   if (auto add = product.getDefiningOp<AddOp>()) {
     auto mask = peel(add.getRhs()).getDefiningOp<MaskOp>();
@@ -318,7 +355,8 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
   Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, p.loop.getInductionVar(), c0);
   Value peak = p.peak.getDst();
-  Value take = b.create<SoftmaxRebaseRequiredOp>(loc, b.getI1Type(), peak, first, b.getF32FloatAttr(threshold));
+  Value take = b.create<SoftmaxRebaseRequiredOp>(loc, b.getI1Type(), peak, first,
+      b.getF32FloatAttr(threshold), p.finiteMaxInit ? p.denominatorState : Value{});
   SmallVector<Type> types{p.shift.getType()};
   for (auto scale : p.scales) types.push_back(scale.getType());
   types.push_back(p.maximum.getType());
@@ -326,34 +364,46 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   uniformAttrs(branch, false, b);
   branch->setAttr("frisk.lazy_rebase_score", b.getI64IntegerAttr(0));
   b.setInsertionPointToStart(&branch.getThenRegion().front());
-  // Both choices are workgroup-uniform first-iteration control. Once layouts
-  // are resolved they can become register selects. Bound exp2's argument even
-  // when speculated on a first tile with a very negative peak.
-  auto chooseDelta = b.create<scf::IfOp>(loc, TypeRange{row}, first, true);
-  uniformAttrs(chooseDelta, true, b);
-  b.setInsertionPointToStart(&chooseDelta.getThenRegion().front());
-  b.create<scf::YieldOp>(loc, castTo(b, loc, peak, row));
-  b.setInsertionPointToStart(&chooseDelta.getElseRegion().front());
-  Value positive = b.create<MaxOp>(loc, row, peak, zero);
-  b.create<scf::YieldOp>(loc, positive);
-  b.setInsertionPointAfter(chooseDelta);
-  Value delta = chooseDelta.getResult(0);
-  auto chooseAlpha = b.create<scf::IfOp>(loc, TypeRange{row}, first, true);
-  uniformAttrs(chooseAlpha, true, b);
-  b.setInsertionPointToStart(&chooseAlpha.getThenRegion().front());
-  Value oneScalar = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(1));
-  Value one = b.create<AddOp>(loc, row, zero, oneScalar);
-  b.create<scf::YieldOp>(loc, one);
-  b.setInsertionPointToStart(&chooseAlpha.getElseRegion().front());
-  Value alphaDelta = b.create<MaxOp>(loc, row, peak, zero);
-  Value negative = b.create<SubOp>(loc, row, zero, alphaDelta);
-  Value alpha = b.create<Exp2Op>(loc, row, negative);
-  b.create<scf::YieldOp>(loc, alpha);
-  b.setInsertionPointAfter(chooseAlpha);
+  Value delta, rescale;
+  if (p.finiteMaxInit) {
+    // Empty rows keep base=0 until their first visible tile. Clamping -inf to
+    // the lowest float would instead seed QK with FLT_MAX and lose its scores.
+    // A row may first become visible after iteration zero (e.g. window masks).
+    delta = b.create<SoftmaxRebaseDeltaOp>(loc, row, peak, p.denominatorState);
+    Value positive = b.create<MaxOp>(loc, row, delta, zero);
+    Value negative = b.create<SubOp>(loc, row, zero, positive);
+    rescale = b.create<Exp2Op>(loc, row, negative);
+  } else {
+    // Both choices are workgroup-uniform first-iteration control. Once layouts
+    // are resolved they can become register selects. Bound exp2's argument even
+    // when speculated on a first tile with a very negative peak.
+    auto chooseDelta = b.create<scf::IfOp>(loc, TypeRange{row}, first, true);
+    uniformAttrs(chooseDelta, true, b);
+    b.setInsertionPointToStart(&chooseDelta.getThenRegion().front());
+    b.create<scf::YieldOp>(loc, castTo(b, loc, peak, row));
+    b.setInsertionPointToStart(&chooseDelta.getElseRegion().front());
+    Value positive = b.create<MaxOp>(loc, row, peak, zero);
+    b.create<scf::YieldOp>(loc, positive);
+    b.setInsertionPointAfter(chooseDelta);
+    delta = chooseDelta.getResult(0);
+    auto chooseAlpha = b.create<scf::IfOp>(loc, TypeRange{row}, first, true);
+    uniformAttrs(chooseAlpha, true, b);
+    b.setInsertionPointToStart(&chooseAlpha.getThenRegion().front());
+    Value oneScalar = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(1));
+    Value one = b.create<AddOp>(loc, row, zero, oneScalar);
+    b.create<scf::YieldOp>(loc, one);
+    b.setInsertionPointToStart(&chooseAlpha.getElseRegion().front());
+    Value alphaDelta = b.create<MaxOp>(loc, row, peak, zero);
+    Value negative = b.create<SubOp>(loc, row, zero, alphaDelta);
+    Value alpha = b.create<Exp2Op>(loc, row, negative);
+    b.create<scf::YieldOp>(loc, alpha);
+    b.setInsertionPointAfter(chooseAlpha);
+    rescale = chooseAlpha.getResult(0);
+  }
   SmallVector<Value> slow;
   slow.push_back(b.create<SubOp>(loc, p.shift.getType(), p.scores, delta));
   for (auto scale : p.scales)
-    slow.push_back(b.create<MulOp>(loc, scale.getType(), scale.getLhs(), chooseAlpha.getResult(0)));
+    slow.push_back(b.create<MulOp>(loc, scale.getType(), scale.getLhs(), rescale));
   slow.push_back(b.create<SubOp>(loc, p.maximum.getType(), base, delta));
   b.create<scf::YieldOp>(loc, slow);
   b.setInsertionPointToStart(&branch.getElseRegion().front());

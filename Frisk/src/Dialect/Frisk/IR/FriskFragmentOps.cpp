@@ -108,7 +108,8 @@ LogicalResult ElementwiseFragOp::verify() {
   StringRef kind = getKind();
   unsigned count = (kind == "exp2" || kind == "cast") ? 1 : 2;
   if (kind != "add" && kind != "sub" && kind != "mul" && kind != "div" &&
-      kind != "max" && kind != "maximum" && kind != "exp2" && kind != "cast")
+      kind != "max" && kind != "maximum" && kind != "exp2" && kind != "cast" &&
+      kind != "softmax_rebase_delta")
     return emitOpError("unsupported elementwise fragment operation");
   if (getInputs().size() != count) return emitOpError("wrong operand count");
   auto result = cast<FragmentType>(getResult().getType());
@@ -193,6 +194,11 @@ LogicalResult SoftmaxRebaseRequiredOp::verify() {
       type.getDimSize(1) != 1 || !type.getElementType().isF32() ||
       !(limit > 0 && limit <= 15))
     return emitOpError("requires an f32 row tile and threshold in (0,15]");
+  if (getMass()) {
+    auto mass = cast<ShapedType>(getMass().getType());
+    if (mass.getShape() != type.getShape() || !mass.getElementType().isF32())
+      return emitOpError("mass must match the f32 peak row shape");
+  }
   return success();
 }
 void SoftmaxRebaseRequiredOp::getEffects(

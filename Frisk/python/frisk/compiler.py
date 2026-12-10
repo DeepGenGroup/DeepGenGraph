@@ -22,7 +22,8 @@ from .metadata import KernelMetadata
 from .pipeline import PipelineConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_COMPILER = REPO_ROOT / "Frisk/build/src/FriskExe"
+DEFAULT_COMPILER = REPO_ROOT / "Frisk/build/bin/FriskExe"
+LEGACY_COMPILER = REPO_ROOT / "Frisk/build/src/FriskExe"
 DEFAULT_CODEGEN = REPO_ROOT / "Frisk/GenHsaco.sh"
 
 
@@ -124,7 +125,11 @@ def ast_to_graphir(parsed, *, output_dir=None, verify=False):
     kernel._ast = deepcopy(parsed.ast)
     current = parse_and_get_ast(kernel)
     module = compile_graph(kernel, verify=verify)
-    parent = Path(output_dir or REPO_ROOT / "Frisk/build/python-kernels").resolve()
+    # A copied Python frontend need not live in a writable source checkout.
+    default_output = (REPO_ROOT / "Frisk/build/python-kernels"
+                      if (REPO_ROOT / "Frisk/CMakeLists.txt").is_file()
+                      else Path.cwd() / "frisk-build")
+    parent = Path(output_dir or default_output).expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=kernel.__name__ + "-", dir=parent))
     result = CompiledKernel(module, directory, directory / "kernel.graph.mlir", current.metadata)
@@ -181,7 +186,26 @@ def _environment(env):
     return result
 
 
-def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=DEFAULT_COMPILER,
+def _resolve_compiler(compiler=None, *, env=None):
+    """Resolve at call time, so changing the environment after import works."""
+    environment = _environment(env)
+    selected = compiler if compiler is not None else environment.get("FRISK_EXE_PATH")
+    if selected:
+        return Path(selected).expanduser().resolve()
+    for candidate in (DEFAULT_COMPILER, LEGACY_COMPILER):
+        if candidate.is_file():
+            return candidate.resolve()
+    found = shutil.which("FriskExe", path=environment.get("PATH", os.defpath))
+    return Path(found).resolve() if found else DEFAULT_COMPILER.resolve()
+
+
+def _resolve_codegen(codegen=None, *, env=None):
+    environment = _environment(env)
+    selected = codegen if codegen is not None else environment.get("FRISK_CODEGEN_PATH")
+    return Path(selected or DEFAULT_CODEGEN).expanduser().resolve()
+
+
+def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
                      timeout=600, opt_level=3, env=None):
     """Run GraphIR -> BlockIR -> LLVM using the selected JSON pass options."""
     _validate_build(timeout, opt_level)
@@ -190,11 +214,14 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=DEFAULT
     if pipeline is None:
         manifest = compiled.directory / "build.json"
         pipeline = json.loads(manifest.read_text()).get("pipeline") if manifest.exists() else None
-    compiler, config = Path(compiler).resolve(), PipelineConfig.load(pipeline)
-    if not compiler.is_file():
-        raise KernelBuildError(f"FriskExe not found: {compiler}; build target FriskExe first")
+    config = PipelineConfig.load(pipeline)
     environment = _environment(env)
     environment.update(config.environment)
+    compiler = _resolve_compiler(compiler, env=environment)
+    if not compiler.is_file():
+        raise KernelBuildError(
+            f"FriskExe not found: {compiler}; set FRISK_EXE_PATH to your prebuilt "
+            "FriskExe or pass compiler=... (examples: --compiler /path/build/bin/FriskExe)")
     _check_artifact(compiled.graph_ir)
     # Invalidate later stages before rebuilding so failures cannot reuse binaries.
     compiled.block_ir = compiled.llvm_ir = compiled.hsaco = None
@@ -275,7 +302,7 @@ class Toolchain:
         return result
 
 
-def llvmir_to_binary(compiled, *, toolchain=None, codegen=DEFAULT_CODEGEN,
+def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
                      timeout=600, opt_level=3, env=None):
     """Optionally produce HSACO; missing tools leave LLVM and a recorded reason.
 
@@ -286,7 +313,7 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=DEFAULT_CODEGEN,
     if compiled.llvm_ir is None:
         raise ValueError("llvmir_to_binary requires a completed LLVM stage")
     _check_artifact(compiled.llvm_ir)
-    codegen = Path(codegen).resolve()
+    codegen = _resolve_codegen(codegen, env=env)
     toolchain = toolchain or Toolchain.detect(env=env)
     environment = _environment(env)
     environment.update(toolchain.environment())
@@ -313,8 +340,8 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=DEFAULT_CODEGEN,
     return compiled
 
 
-def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=DEFAULT_COMPILER,
-                   codegen=DEFAULT_CODEGEN, timeout=600, opt_level=3, env=None,
+def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=None,
+                   codegen=None, timeout=600, opt_level=3, env=None,
                    pipeline=None, llvm_dir=None, rocm_bc=None, gpu_arch=None):
     """Compose the independent stages; never import torch or launch a GPU.
 
@@ -327,6 +354,9 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=DEFAULT_C
     if pipeline is None and isinstance(kernel, Kernel):
         pipeline = kernel.options.get("pipeline")
     config = PipelineConfig.load(pipeline)
+    environment = _environment(env)
+    environment.update(config.environment)
+    codegen = _resolve_codegen(codegen, env=environment)
     compiled = ast_to_graphir(parse_and_get_ast(kernel), output_dir=output_dir)
     if Path(codegen).is_file():
         shutil.copyfile(codegen, compiled.directory / "GenHsaco.sh")
@@ -337,8 +367,6 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=DEFAULT_C
     graphir_to_llvmir(compiled, pipeline=config, stage="block_ir" if stage == "block_ir" else "llvm",
                      compiler=compiler, timeout=timeout, opt_level=opt_level, env=env)
     if stage == "hsaco":
-        environment = _environment(env)
-        environment.update(config.environment)
         llvmir_to_binary(compiled, codegen=codegen, timeout=timeout, opt_level=opt_level,
                          env=environment, toolchain=toolchain)
     return compiled

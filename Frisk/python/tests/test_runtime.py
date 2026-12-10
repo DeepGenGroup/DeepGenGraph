@@ -85,19 +85,31 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stage'):
             compiler.compile_kernel(self.example['Attn_p2'], stage='unknown')
 
-    def test_noncausal_report_for_rectangular_and_tail_shapes(self):
-        import json
-        example = runpy.run_path(str(EXAMPLE.with_name('mha_attention_noncausal_dynshape.py')))
-        with tempfile.TemporaryDirectory() as directory:
-            for q_len, kv_len in ((1, 129), (129, 1), (4100, 4097)):
-                with self.subTest(q_len=q_len, kv_len=kv_len):
-                    report = example['run'](stage='graph_ir', q_len=q_len, kv_len=kv_len,
-                                            output_dir=directory)
-                    self.assertIs(report['causal'], False)
-                    persisted = json.loads((Path(report['directory']) / 'launch.json').read_text())
-                    self.assertIs(persisted['causal'], False)
-                    self.assertEqual(persisted['grid'], [(q_len + 127) // 128, 32, 1])
-                    self.assertEqual(persisted['kv_len'], kv_len)
+    def test_attention_variants_compile_without_gpu_dependencies(self):
+        variants = (
+            ('mha_attention_noncausal_dynshape.py', 'noncausal'),
+            ('gqa_attention_causal_dynshape.py', 'causal'),
+            ('swa_attention_causal_dynshape.py', 'prefill'),
+        )
+        for filename, pipeline in variants:
+            with self.subTest(example=filename), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(sys.modules, {'torch': None, 'flash_attn_2_cuda': None}):
+                example = runpy.run_path(str(EXAMPLE.with_name(filename)))
+                built = compiler.ast_to_graphir(compiler.parse_and_get_ast(example['Attn_p2']),
+                                               output_dir=directory)
+                built.llvm_ir = built.directory / 'kernel.ll'
+                built.llvm_ir.write_text('artifact')
+                self.assertEqual(built.metadata.outputs, ('O',))
+                for q_len, kv_len in ((1, 129), (129, 1), (4100, 4097)):
+                    with patch('frisk.compile_kernel', return_value=built) as compile_:
+                        result = example['run'](['--stage', 'compile', '--q-len', str(q_len),
+                                                 '--kv-len', str(kv_len)])
+                    self.assertEqual(result, built.llvm_ir)
+                    self.assertEqual(compile_.call_args.kwargs['stage'], 'llvm')
+                    self.assertEqual(Path(example['Attn_p2'].options['pipeline']).name,
+                                     f'attention.{pipeline}.pipeline.json')
+                    self.assertEqual(built.launch_config(qLen=q_len, kvLen=kv_len)['gridDims'],
+                                     [(q_len + 127) // 128, 32, 1])
 
 
 class Tensor:

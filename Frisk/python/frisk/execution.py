@@ -1,7 +1,7 @@
 """One-call compilation/execution and source-free loading of offline binaries."""
 from pathlib import Path
 
-from .compiler import CompiledKernel, DEFAULT_CODEGEN, DEFAULT_COMPILER, _check_artifact
+from .compiler import CompiledKernel, _check_artifact
 from .runtime import build_launcher
 
 
@@ -68,7 +68,7 @@ def run_kernel(kernel, *args, **kwargs):
 
 
 def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=None,
-               output_dir=None, compiler=DEFAULT_COMPILER, codegen=DEFAULT_CODEGEN,
+               output_dir=None, compiler=None, codegen=None,
                timeout=600, opt_level=3, env=None, pipeline=None,
                llvm_dir=None, rocm_bc=None, gpu_arch=None, **kwargs):
     """Compile to LLVM, compile and execute, or execute a supplied binary.

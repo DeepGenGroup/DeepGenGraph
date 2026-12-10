@@ -11,6 +11,7 @@ import shutil
 
 from ._attention_runner import attention_layout
 from .metadata import KernelMetadata
+from .compiler import _resolve_codegen
 
 
 class _StandaloneImports(ast.NodeTransformer):
@@ -34,6 +35,7 @@ def export_attention_runner(metadata, output, *, causal, window=None, q_len=4100
 
     Numerical semantics cannot be inferred from a signature: callers must
     specify causal/noncausal and, for causal SWA, the window size explicitly.
+    Causal/window masks use bottom-right alignment, as in the example DSLs.
     The parameter order, head counts, strides and launch grid come from metadata.
     """
     if isinstance(metadata, (str, Path)):
@@ -66,7 +68,7 @@ def export_attention_runner(metadata, output, *, causal, window=None, q_len=4100
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(source)
-    codegen = root.parents[1] / 'GenHsaco.sh'
+    codegen = _resolve_codegen()
     destination = output.parent / 'GenHsaco.sh'
     if codegen.is_file() and codegen.resolve() != destination.resolve():
         shutil.copyfile(codegen, destination)

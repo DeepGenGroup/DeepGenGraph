@@ -836,6 +836,11 @@ def Frisk_MulOp : Frisk_ArithmeticOp<"mul", [Commutative]>; // 乘法支持交�
 def Frisk_DivOp : Frisk_ArithmeticOp<"div">;
 def Frisk_Exp2Op : Frisk_UnaryArithmeticOp<"exp2">;
 
+// Lazy-softmax shift for a row with peak lhs and accumulated mass rhs.
+// Before its first visible key, use the peak (or zero for an all-masked tile).
+// Once populated, only positive shifts may rescale the accumulated state.
+def Frisk_SoftmaxRebaseDeltaOp : Frisk_ArithmeticOp<"softmax_rebase_delta">;
+
 // Element-wise data type conversion.
 def Frisk_CastOp : Frisk_Op<"cast", [
     Frisk_ComputedTile, DeclareOpInterfaceMethods<MemoryEffectsOpInterface>, SameOperandsAndResultShape
@@ -1448,9 +1453,9 @@ def Frisk_ReduceFragOp : Frisk_Op<"reduce_frag", [MemoryEffects<[]>]> {
 def Frisk_SoftmaxRebaseRequiredOp : Frisk_Op<"softmax_rebase_required", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins Frisk_ScalarOrMemRefOrVector:$peak, I1:$first,
-                        F32Attr:$threshold);
+                        F32Attr:$threshold, Optional<Frisk_MemRefOrVector>:$mass);
   let results = (outs I1:$result);
-  let assemblyFormat = "$peak `,` $first attr-dict `:` type($peak)";
+  let assemblyFormat = "$peak `,` $first (`,` $mass^ `:` type($mass))? attr-dict `:` type($peak)";
   let hasVerifier = 1;
 }
 

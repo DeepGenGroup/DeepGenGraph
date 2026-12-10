@@ -2,9 +2,12 @@
 import ast
 from copy import copy
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -156,6 +159,91 @@ class StagedCompilerTests(unittest.TestCase):
                      {'environment': {'PATH': '/bad'}}):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 PipelineConfig.load(data)
+
+    def test_compiler_environment_is_late_bound_and_explicit_path_wins(self):
+        alternate = self.directory / 'alternate compiler'
+        alternate.touch()
+        # Import already happened, and even bracket configuration precedes the
+        # environment change: resolution must happen when compiling.
+        invoke = self.kernel[dict(stage='compile', output_dir=self.directory)]
+        with patch.dict(os.environ, FRISK_EXE_PATH=str(self.tool)), \
+             patch.object(compiler, '_invoke', side_effect=self.invoke):
+            invoke()
+            self.assertEqual(self.commands[-1][0][0], self.tool)
+            invoke(env={'FRISK_EXE_PATH': str(alternate)})
+            self.assertEqual(self.commands[-1][0][0], alternate)
+            self.kernel(stage='compile', compiler=alternate, output_dir=self.directory)
+            self.assertEqual(self.commands[-1][0][0], alternate)
+        with patch.dict(os.environ, FRISK_EXE_PATH=str(self.directory / 'missing')), \
+             patch.object(compiler, '_invoke') as backend:
+            with self.assertRaisesRegex(compiler.KernelBuildError, 'FRISK_EXE_PATH'):
+                invoke()
+            backend.assert_not_called()  # No silent fallback from an invalid override.
+
+    def test_compiler_discovery_prefers_build_bin_then_legacy_then_path(self):
+        preferred = self.directory / 'build/bin/FriskExe'
+        legacy = self.directory / 'build/src/FriskExe'
+        on_path = self.directory / 'tools/FriskExe'
+        for path in (preferred, legacy, on_path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('#!/bin/sh\nexit 0\n')
+            path.chmod(0o755)
+        with patch.object(compiler, 'DEFAULT_COMPILER', preferred), \
+             patch.object(compiler, 'LEGACY_COMPILER', legacy):
+            env = {'FRISK_EXE_PATH': '', 'PATH': str(on_path.parent)}
+            self.assertEqual(compiler._resolve_compiler(env=env), preferred)
+            preferred.unlink()
+            self.assertEqual(compiler._resolve_compiler(env=env), legacy)
+            legacy.unlink()
+            self.assertEqual(compiler._resolve_compiler(env=env), on_path)
+        self.assertEqual(compiler._resolve_compiler('~/build/bin/FriskExe'),
+                         Path.home() / 'build/bin/FriskExe')
+
+    def test_copied_frontend_compiles_without_a_repository(self):
+        python_root = self.directory / 'frontend/python'
+        shutil.copytree(EXAMPLE.parents[1] / 'frisk', python_root / 'frisk',
+                        ignore=shutil.ignore_patterns('__pycache__'))
+        examples = python_root / 'examples'
+        examples.mkdir()
+        shutil.copyfile(EXAMPLE, examples / EXAMPLE.name)
+        shutil.copyfile(EXAMPLE.with_name('attention.causal.pipeline.json'),
+                        examples / 'attention.causal.pipeline.json')
+        backend = self.directory / 'backend/build/bin/FriskExe'
+        backend.parent.mkdir(parents=True)
+        backend.write_text(
+            f'#!{sys.executable}\n'
+            'from pathlib import Path\nimport sys\n'
+            'output = next(x.split("=", 1)[1] for x in sys.argv if x.startswith("--output="))\n'
+            'Path(output).write_text("backend artifact")\n')
+        backend.chmod(0o755)
+        codegen = self.directory / 'external GenHsaco.sh'
+        codegen.write_text('#!/bin/sh\nexit 0\n')
+        work = self.directory / 'work'
+        work.mkdir()
+        env = {**os.environ, 'PYTHONPATH': str(python_root),
+               'FRISK_EXE_PATH': str(backend), 'FRISK_CODEGEN_PATH': str(codegen)}
+        result = subprocess.run(
+            [sys.executable, str(examples / EXAMPLE.name), '--stage', 'compile'],
+            cwd=work, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifests = list((work / 'frisk-build').glob('*/build.json'))
+        self.assertEqual(len(manifests), 1)
+        manifest = json.loads(manifests[0].read_text())
+        self.assertEqual(manifest['compiler'], str(backend))
+        self.assertEqual(manifest['completed_stage'], 'llvm')
+        self.assertEqual((manifests[0].parent / 'GenHsaco.sh').read_text(), codegen.read_text())
+
+    def test_codegen_environment_and_explicit_override(self):
+        script = self.directory / 'external-codegen.sh'
+        script.touch()
+        compiled = self.graph()
+        with patch.object(compiler, '_invoke', side_effect=self.invoke):
+            compiler.graphir_to_llvmir(compiled, compiler=self.tool)
+            compiler.llvmir_to_binary(compiled, env={'FRISK_CODEGEN_PATH': str(script)})
+            self.assertEqual(self.commands[-1][0][1], script)
+            compiler.llvmir_to_binary(compiled, codegen=self.tool,
+                                     env={'FRISK_CODEGEN_PATH': str(script)})
+            self.assertEqual(self.commands[-1][0][1], self.tool)
 
     def test_optional_toolchain_and_binary_failure(self):
         compiled = self.graph()

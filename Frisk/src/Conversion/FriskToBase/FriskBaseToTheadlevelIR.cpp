@@ -2312,18 +2312,49 @@ public:
     auto type = getFullThreadTileType(op.getPeak(), *info);
     if (failed(type)) return failure();
     Value tile = toThreadTile(adaptor.getPeak(), *type, *info, b, op.getLoc());
+    Value mass, initialize;
+    Value zero = b.create<arith::ConstantOp>(op.getLoc(), b.getF32FloatAttr(0));
+    Value negInf = b.create<arith::ConstantOp>(op.getLoc(), b.getF32FloatAttr(-INFINITY));
+    if (op.getMass()) {
+      auto input = materializeElementwiseOperand(op.getMass(), adaptor.getMass(),
+          *info, *type, b, op.getLoc());
+      if (failed(input)) return failure();
+      mass = *input;
+    }
     Value peak;
     for (int64_t r = 0; r < type->getDimSize(0); ++r) {
       Value scalar = b.create<vector::ExtractOp>(op.getLoc(), tile, ArrayRef<int64_t>{r, 0});
       peak = peak ? b.create<arith::MaxNumFOp>(op.getLoc(), peak, scalar) : scalar;
+      if (mass) {
+        Value sum = b.create<vector::ExtractOp>(op.getLoc(), mass, ArrayRef<int64_t>{r, 0});
+        Value empty = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OEQ, sum, zero);
+        Value visible = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OGT, scalar, negInf);
+        Value fresh = b.create<arith::AndIOp>(op.getLoc(), empty, visible);
+        initialize = initialize ? b.create<arith::OrIOp>(op.getLoc(), initialize, fresh) : fresh;
+      }
     }
     Value threshold = b.create<arith::ConstantOp>(op.getLoc(), op.getThresholdAttr());
     Value over = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OGT, peak, threshold);
+    if (initialize) over = b.create<arith::OrIOp>(op.getLoc(), over, initialize);
     Value any = b.create<WaveAnyOp>(op.getLoc(), b.getI1Type(), over, 64);
     b.replaceOpWithNewOp<arith::OrIOp>(op, adaptor.getFirst(), any);
     return success();
   }
 };
+
+// The mass is zero until a row sees its first key. Do not turn an all-masked
+// peak into an infinite base, and normalize a late first tile even if negative.
+static Value softmaxRebaseDelta(OpBuilder &b, Location loc, Value peak, Value mass) {
+  auto type = cast<VectorType>(peak.getType());
+  Value zero = b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
+  Value negInf = b.create<arith::ConstantOp>(loc,
+      DenseElementsAttr::get(type, b.getFloatAttr(type.getElementType(), -INFINITY)));
+  Value masked = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, peak, negInf);
+  Value initial = b.create<arith::SelectOp>(loc, masked, zero, peak);
+  Value positive = b.create<arith::MaxNumFOp>(loc, peak, zero);
+  Value empty = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, mass, zero);
+  return b.create<arith::SelectOp>(loc, empty, initial, positive);
+}
 
 // add/sub/mul/div 共用的重写模板：查询结果 LowerInfo -> 推导线程形状 ->
 // 物化两端线程操作数 -> 逐 fragment 创建 arith 向量计算 ->
@@ -2363,6 +2394,8 @@ public:
           }
           if (isa<frisk::MaxOp>(op) && op->hasAttr("frisk.nan_propagate"))
             return rewriter.create<arith::MaximumFOp>(op.getLoc(), a, b);
+          if (isa<SoftmaxRebaseDeltaOp>(op))
+            return softmaxRebaseDelta(rewriter, op.getLoc(), a, b);
           auto newop = rewriter.create<ToOp>(op.getLoc(), a, b);
           newop->setAttr("origin",rewriter.getStringAttr(op->getName().getStringRef()));
           return newop;
@@ -4508,7 +4541,7 @@ static bool isBlockTileOperation(Operation *op) {
   if (auto read = dyn_cast<frisk::ReadMatrixFromShmOp>(op))
     return read.isBlockForm();
   return isa<frisk::GemmOp, frisk::MaskOp, frisk::AddOp, frisk::SubOp, frisk::MaxOp,
-      frisk::MulOp, frisk::DivOp, frisk::Exp2Op, frisk::CastOp, frisk::CopyOp,
+      frisk::MulOp, frisk::DivOp, frisk::Exp2Op, SoftmaxRebaseDeltaOp, frisk::CastOp, frisk::CopyOp,
       frisk::CopyToRegOp, frisk::FillOp, frisk::ZeroOp, frisk::ReduceOp,
       frisk::BlockOp, frisk::ConvertLayoutOp, frisk::AllocBufferOp, SoftmaxRebaseRequiredOp>(op);
 }
@@ -4827,6 +4860,7 @@ public:
     patterns.add<FriskBinaryOpTiling<frisk::AddOp, arith::AddFOp>,
         FriskBinaryOpTiling<frisk::SubOp, arith::SubFOp>,
         FriskBinaryOpTiling<frisk::MaxOp, arith::MaxNumFOp>,
+        FriskBinaryOpTiling<SoftmaxRebaseDeltaOp, arith::MaxNumFOp>,
         FriskBinaryOpTiling<frisk::MulOp, arith::MulFOp>,
         FriskBinaryOpTiling<frisk::DivOp, arith::DivFOp>>(context);
     if (failed(applyPartialConversion(kernel, target, std::move(patterns)))) {
@@ -6064,6 +6098,7 @@ public:
         else if (kind == "max") result = b.create<arith::MaxNumFOp>(loc, values[0], values[1]);
         else if (kind == "maximum") result = b.create<arith::MaximumFOp>(loc, values[0], values[1]);
         else if (kind == "exp2") result = b.create<math::Exp2Op>(loc, values[0]);
+        else if (kind == "softmax_rebase_delta") result = softmaxRebaseDelta(b, loc, values[0], values[1]);
         else if (kind == "cast") {
           auto casted = finalizeNumericCast(b, loc, values[0], registers);
           if (failed(casted)) { op->emitError("unsupported fragment cast"); return signalPassFailure(); }

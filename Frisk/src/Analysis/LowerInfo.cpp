@@ -625,7 +625,7 @@ static bool isFriskArithmeticOp(Operation *op) {
   }
   // Cast preserves the element distribution, so either its input or output
   // can anchor the same bidirectional layout inference as arithmetic ops.
-  return isa<AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp, FillOp>(op);
+  return isa<AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp, FillOp>(op);
 }
 
 static void

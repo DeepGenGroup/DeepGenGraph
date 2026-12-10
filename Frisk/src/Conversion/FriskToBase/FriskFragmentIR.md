@@ -146,8 +146,10 @@ alpha 和 L/O 缩放等节点添加 `frisk.online_softmax = "exp2-v1"` 与
 的 MAX 归约将 running-max 角色传给合并 init 的 `frisk.max`。标记不是合法性
 证明，也不会自行启用近似优化。未标记、未知版本或验证失败的输入不改写。
 
-Block pass 验证外层 key 递推、零 L/O 初值、不逃逸的 -inf max 初值、完整
-列块缩放、exp2 权重、sum/PV 更新与出口 O/L 归一化。支持裸 QK 和加法 mask；
+Block pass 验证外层 key 递推、零 L/O 初值、不逃逸的 -inf 或 f32 最小有限值
+max 初值、完整列块缩放、exp2 权重、sum/PV 更新与出口 O/L 归一化。
+也识别 O/max(L,1) 空行保护（max 两个操作数可交换），并保留保护；其他
+clamp 常量及原始/保护后分母的额外观察者仍拒绝。支持裸 QK 和加法 mask；
 未知 bias、额外可观察状态及不受支持的 QK 累加链保守跳过。状态改存 `-B`，
 只把 QK K 循环初值改成广播的 `-B`，每个后续 K 块继续使用前一累加结果。
 所有 O 列块和 L 共用重缩放决策。事务式改写在副本中验证后提交。
@@ -158,6 +160,14 @@ Block pass 验证外层 key 递推、零 L/O 初值、不逃逸的 -inf max 初�
 首轮 delta 取实际 peak（包括负数），旧状态缩放因子取 1；后续 delta 取
 `max(peak,0)`、alpha 取 `exp2(-delta)`。未触发时直接返回原 scores/L/O/B。
 归约、GEMM、访存与同步均在条件区域外。
+
+有限 max 初值路径额外检查每行的累计 L：L=0 且 peak>-inf 时，即使不是
+循环首轮也触发重缩放。`frisk.softmax_rebase_delta` 对尚未见到有效 key 的
+行取 peak，全遮蔽 tile 取 0；已有累计质量的行取 max(peak,0)。alpha 使用
+exp2(-max(delta,0))，空行的零状态不会产生 0*inf。这样全遮蔽行保持零，
+窗口 mask 的延迟首个有效 tile 也正确归一化。非空行仍至少保留一个权重
+不小于 1，因此出口 max(L,1) 不改变正常结果。这条路径需要观察完整行 L，
+不能将被观察的 L 递推改成仅 lane-local 的延迟求和。
 
 `frisk.block_uniform` / `frisk.wave_uniform` 是输出的分析提示：首轮条件为
 true/true，重缩放条件为 false/true。`getControlUniformity` 从实际 SSA、
