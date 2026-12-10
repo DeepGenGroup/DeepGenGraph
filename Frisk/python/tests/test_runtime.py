@@ -89,7 +89,7 @@ class BuildTests(unittest.TestCase):
         variants = (
             ('mha_attention_noncausal_dynshape.py', 'noncausal'),
             ('gqa_attention_causal_dynshape.py', 'causal'),
-            ('swa_attention_causal_dynshape.py', 'prefill'),
+            ('swa_attention_causal_dynshape.py', 'swa'),
         )
         for filename, pipeline in variants:
             with self.subTest(example=filename), tempfile.TemporaryDirectory() as directory, \

@@ -178,7 +178,7 @@ def run(argv=None):
     # llvm_path = Attn_p2[dict(stage="compile")]()
     # o = Attn_p2[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen)
     if stage == "compile":
-        print(f"LLVM IR 路径={result}")
+        print(f"LLVM IR 路径= {result}")
         return result
     o = result
 

@@ -112,6 +112,31 @@ def main():
     varying_lower = causal_fixture().replace('%iv = 0 to ', '%iv = %block to ')
     assert '0 iterations peeled' in run(varying_lower, PEEL)[1]
 
+    # SWA needs a max lower bound that is nonnegative, uniform and aligned.
+    # Clamp the peeled end to that original lower bound (not merely to zero),
+    # otherwise an empty window with lower > upper acquires a spurious tail.
+    window = fixture().replace(
+        '%src: memref<1x17xf16, 1>) -> vector<1xf32> {',
+        '%src: memref<1x17xf16, 1>, %start: index, %length: index) -> vector<1xf32> '
+        'attributes {thread_num = 64 : i32, frisk.seq_len_args = array<i64: 4, 5, 5, 4>} {')
+    window = window.replace('%end = arith.constant 17 : index',
+                            '%end = arith.addi %length, %c0 : index')
+    lower = 'max affine_map<()[s0] -> (0, (s0 floordiv 8) * 8)>()[%start]'
+    window = window.replace('%iv = 0 to 17',
+                            f'%iv = {lower} to affine_map<()[s0] -> (s0)>()[%length]')
+    peeled_window, log = run(window, PEEL)
+    assert '1 iterations peeled' in log, log
+    assert 'affine.max' in peeled_window and 'arith.maxsi' in peeled_window
+    assert peeled_window.count('affine.for') == 2
+    assert run(peeled_window, PEEL)[0] == peeled_window
+    for unsafe in ('(0, (s0 floordiv 8) * 8 + 1)',
+                   '(-8, (s0 floordiv 8) * 8)'):
+        assert '0 iterations peeled' in run(window.replace(
+            '(0, (s0 floordiv 8) * 8)', unsafe), PEEL)[1]
+    divergent = window.replace('%end = arith.addi',
+        '%tid = gpu.thread_id x\n        %end = arith.addi').replace('>()[%start]', '>()[%tid]')
+    assert '0 iterations peeled' in run(divergent, PEEL)[1]
+
     # Use a committed input and preserve physical strides for non-divisible S.
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()
     source = source.replace('16777216', '1064960').replace('524288', '33280')

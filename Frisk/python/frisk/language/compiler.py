@@ -90,6 +90,11 @@ class Minimum:
 
 
 @dataclass
+class Maximum:
+    values: tuple
+
+
+@dataclass
 class Lambda:
     node: ast.Lambda
     env: dict
@@ -682,10 +687,10 @@ class Compiler:
             if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1) or alignment >= 2**63:
                 self.error("shared alignment must be a positive i64 power of two")
             return self.builder.operation(f"friskgraph.alloc_shm {{alignment = {alignment} : i64}} : {typ}", (typ,))
-        if name == "minimum":
+        if name in ("minimum", "maximum"):
             if not a["values"]:
-                self.error("minimum requires at least one bound")
-            return Minimum(a["values"])
+                self.error(f"{name} requires at least one bound")
+            return (Minimum if name == "minimum" else Maximum)(a["values"])
         if name == "yield_":
             if not self.loops:
                 self.error("fr.yield_ is only valid inside fr.affine_for")
@@ -819,18 +824,20 @@ class Compiler:
         return result
 
     def affine_bound(self, value, *, upper=False):
-        values = value.values if isinstance(value, Minimum) else (value,)
+        values = value.values if isinstance(value, (Minimum, Maximum)) else (value,)
         if isinstance(value, Minimum) and not upper:
             self.error("minimum is supported only as an affine upper bound")
+        if isinstance(value, Maximum) and upper:
+            self.error("maximum is supported only as an affine lower bound")
         expressions = [self.as_value(v, ty.index).affine for v in values]
         if any(x is None for x in expressions):
             self.error("affine bounds require affine index expressions; runtime products are not affine")
         if all(x.op == "constant" for x in expressions):
-            return str(min(x.args[0] for x in expressions))
+            return str((min if upper else max)(x.args[0] for x in expressions))
         variables = []
         results = ", ".join(expr.render(variables) for expr in expressions)
         dims = ", ".join(f"d{i}" for i in range(len(variables)))
-        prefix = "min " if len(expressions) > 1 else ""
+        prefix = ("min " if upper else "max ") if len(expressions) > 1 else ""
         return f"{prefix}affine_map<({dims}) -> ({results})>({', '.join(variables)})"
 
     def loop(self, node):

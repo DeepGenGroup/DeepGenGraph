@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from check_gqa_dynamic_attention import GQAModel
+from analyze_attention_codegen import llvm_report
 
 
 class ExampleModel(GQAModel):
@@ -24,7 +25,7 @@ class ExampleModel(GQAModel):
         super().__init__(*args, **kwargs)
 
     def call(self, body):
-        # MHA/GQA default to reversed groups of four. SWA's prefill pipeline
+        # MHA/GQA default to reversed groups of four. SWA's pipeline
         # leaves the DSL's query=x, head=y workgroup coordinates unchanged.
         if self.variant == 'swa':
             for axis, value in zip('xyz', (self.block, self.head, 0)):
@@ -35,6 +36,12 @@ class ExampleModel(GQAModel):
 
 def check(path, variant):
     text = path.read_text()
+    if variant == 'swa':
+        loops = llvm_report(text)['repeated_mma_regions']
+        assert len(loops) == 1 and loops[0]['mma'] == 256, 'expected one full-KV loop'
+        assert loops[0]['global_loads'] == 0, 'checked loads remain in the full-KV loop'
+        assert loops[0]['dma128'] and loops[0]['dma64'], 'missing Q/V or K DMA'
+        assert loops[0]['barriers'] <= 9, 'barriers regressed in the full-KV loop'
     rng = np.random.default_rng(2026)
     cases = ((2048, 1024, 0, 0), (2048, 1024, 31, 8), (2048, 1024, 0, 15),
              (129, 127, 3, 0), (129, 127, 4, 1), (127, 129, 31, 0),
@@ -45,6 +52,11 @@ def check(path, variant):
              (4100, 2048, 0, 0), (4100, 2048, 31, 16),
              (4100, 2048, 0, 17), (4100, 2048, 31, 32),
              (4096, 4096, 31, 31))
+    if variant == 'swa':
+        cases += ((1024, 1024, 0, 3), (1024, 1024, 31, 4),
+                  (1024, 1025, 0, 4), (1025, 1024, 31, 4),
+                  (1024, 1151, 0, 4), (1024, 1152, 31, 4),
+                  (2048, 2048, 31, 15), (222, 5555, 0, 0), (222, 5555, 31, 1))
     records = []
     for kind in ('random', 'zero_scores'):
         # Directed zero-score cases detect padding in the denominator,
@@ -81,8 +93,19 @@ def check(path, variant):
             writes[head, start:stop] = True
             np.testing.assert_array_equal(model.written.reshape(q.shape), writes)
             assert np.isnan(output[~writes]).all(), 'unrelated output overwritten'
+            if variant == 'swa':
+                # Check executed traffic, not a source-pattern assertion:
+                # increasing the causal prefix must not reload expired tiles.
+                tile_budget = 5 if (kvlen - qlen) % 128 == 0 else 6
+                assert max(model.global_reads[1:]) <= tile_budget * 128 * 128, 'SWA scanned expired KV tiles'
+                if qlen == kvlen == 4096:
+                    assert model.global_reads[0] == 128 * 128, 'Q reloaded in the window loop'
+                    assert model.dma_calls > 0, 'full tiles did not execute DMA'
+                    assert model.overlapped_mma > 0, 'DMA did not overlap MMA'
             record = dict(q_len=qlen, kv_len=kvlen, head=head, block=block, kind=kind,
-                          max_abs_error=float(np.abs(actual - expected).max()))
+                          max_abs_error=float(np.abs(actual - expected).max()),
+                          global_read_elements=model.global_reads, dma_calls=model.dma_calls,
+                          barriers=model.barriers, overlapped_mma=model.overlapped_mma)
             records.append(record)
             print('PASS', variant, record, flush=True)
     return dict(variant=variant, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),

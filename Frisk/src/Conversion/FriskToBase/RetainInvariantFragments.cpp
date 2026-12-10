@@ -431,8 +431,7 @@ public:
       // Only this guarded block-input path may hoist from an empty loop;
       // unconditional fragment DMA retention still requires nonempty().
       bool checkedDynamic = f->hasAttr("frisk.seq_len_args") &&
-          loop->hasAttr("frisk.peeled_tail") && loop.hasConstantLowerBound() &&
-          loop.getConstantLowerBound() == 0;
+          loop->hasAttr("frisk.peeled_tail");
       bool mayHoist = nonempty(loop) || checkedDynamic;
       if ((!mayHoist && !loop->hasAttr("frisk.peeled_tail")) || hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.retained_words") ||
           !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;

@@ -40,7 +40,7 @@ OType = fr.global_mem(
     query_tile=BM,
     attention_tiles=(32, 32),
     block_warps=(4, 1),
-    pipeline=Path(__file__).with_name("attention.prefill.pipeline.json"),
+    pipeline=Path(__file__).with_name("attention.swa.pipeline.json"),
     outputs=("O",),
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
@@ -63,11 +63,14 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     max_init = fr.constant(-3.4028234663852886e38, fr.f32)
     m_init = fr.full((BM, 1), max_init, fr.f32)
 
-    # 当前 DSL 的 affine 循环从零遍历因果前缀，窗口由分数 mask 实现。
-    # 避免将非 affine 的 max(0, q0-WINDOW) 用作内存访问坐标。
+    # 只遍历与本 Q 块窗口相交的 KV tiles，避免计算整个因果前缀。
+    # 首行最早的 key 是 q0+causal_offset-WINDOW+1；向下对齐 BN，
+    # 再用 affine 多结果下界截到零，保留访存坐标的 affine 性质。
+    # 对齐的 causal_offset 最多 5 个 tile，非对齐时最多 6 个。
+    first_kv = fr.maximum(0, ((q0 + causal_offset - WINDOW + 1) // BN) * BN)
     # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
     with fr.affine_for(
-        0, fr.minimum(q0 + BM + causal_offset, kvLen), step=BN,
+        first_kv, fr.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
     ) as loop:
         kv0 = loop.iv

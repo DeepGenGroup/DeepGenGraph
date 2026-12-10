@@ -413,13 +413,29 @@ bool coversTile(Interval origin, Interval limit, int64_t extent) {
       !llvm::AddOverflow(origin->high, extent - 1, last) && last < limit->low;
 }
 
+// Every possible lower-bound result must have the loop's zero residue, and
+// at least one constant result must clamp the max to a nonnegative value.
+// This admits aligned sliding windows without assuming a runtime length fits
+// in i32 or accepting an arbitrary (possibly negative/unaligned) start.
+bool nonnegativeAlignedLower(affine::AffineForOp loop) {
+  int64_t step = loop.getStepAsInt();
+  if (step <= 0) return false;
+  bool nonnegative = false;
+  for (AffineExpr expr : loop.getLowerBoundMap().getResults()) {
+    if (!expr.isMultipleOf(step)) return false;
+    if (auto c = dyn_cast<AffineConstantExpr>(expr))
+      nonnegative |= c.getValue() >= 0;
+  }
+  return nonnegative;
+}
+
 // Relational proof for the runtime peeled main loop. Absolute intervals lose
 // the correlation iv + step <= floor(min(..., limit, ...)/step)*step <= limit.
 // Recognize the actual bound expression, not just a pass marker. Unknown
 // lower bounds, nonmatching residues and optional tail loops remain checked.
 bool completeLoopTile(Value origin, Value limit, int64_t extent) {
   auto loop = affine::getForInductionVarOwner(origin);
-  if (!loop || !loop.hasConstantLowerBound() || loop.getConstantLowerBound() != 0 ||
+  if (!loop || !nonnegativeAlignedLower(loop) ||
       extent <= 0 || extent > loop.getStepAsInt() ||
       loop.getUpperBoundMap().getNumResults() != 1 ||
       loop.getUpperBoundOperands().size() != 1) return false;
@@ -436,7 +452,13 @@ bool completeLoopTile(Value origin, Value limit, int64_t extent) {
   Value end = rounded.getMapOperands()[0];
   if (auto nonnegative = end.getDefiningOp<arith::MaxSIOp>()) {
     APInt zero;
-    if (!matchPattern(nonnegative.getRhs(), m_ConstantInt(&zero)) || !zero.isZero()) return false;
+    bool zeroClamp = matchPattern(nonnegative.getRhs(), m_ConstantInt(&zero)) && zero.isZero();
+    auto low = nonnegative.getRhs().getDefiningOp<affine::AffineMaxOp>();
+    bool lowerClamp = low && low.getAffineMap() == loop.getLowerBoundMap() &&
+        llvm::equal(low.getMapOperands(), loop.getLowerBoundOperands());
+    // max(end, lower) can exceed the physical limit only when the main loop
+    // is empty. In any executing iteration it therefore preserves end<=limit.
+    if (!zeroClamp && !lowerClamp) return false;
     end = nonnegative.getLhs();
   }
   auto minimum = end.getDefiningOp<affine::AffineMinOp>();
@@ -644,9 +666,13 @@ struct PeelMaskedLoopTailsPass
     });
     unsigned peeled = 0;
     for (auto loop : loops) {
-      if (!loop.hasConstantLowerBound() || hasAnyScheduleAttr(loop) ||
+      if (hasAnyScheduleAttr(loop) ||
           loop->hasAttr("frisk.pipeline_hint") || loop->hasAttr("frisk.peeled_tail")) continue;
-      int64_t lo = loop.getConstantLowerBound(), step = loop.getStepAsInt();
+      bool constantLower = loop.hasConstantLowerBound();
+      bool alignedLower = nonnegativeAlignedLower(loop);
+      if (!constantLower && !alignedLower) continue;
+      int64_t lo = constantLower ? loop.getConstantLowerBound() : 0;
+      int64_t step = loop.getStepAsInt();
       if (step <= 0) continue;
       auto upperMap = loop.getUpperBoundMap();
       SmallVector<Value> upperOperands(loop.getUpperBoundOperands());
@@ -658,7 +684,10 @@ struct PeelMaskedLoopTailsPass
       bool bounded = llvm::all_of(upperOperands, [](Value v) {
         return getControlUniformity(v) == ControlUniformity::Workgroup;
       });
-      bool dynamicTail = bounded && lo == 0 && !loop.hasConstantUpperBound() &&
+      bool dynamicTail = bounded && alignedLower && !loop.hasConstantUpperBound() &&
+          llvm::all_of(loop.getLowerBoundOperands(), [](Value v) {
+            return getControlUniformity(v) == ControlUniformity::Workgroup;
+          }) &&
           getOperation()->hasAttr("frisk.seq_len_args");
       for (AffineExpr expr : upperMap.getResults()) {
         auto next = bounds.expression(expr, upperOperands, upperMap.getNumDims());
@@ -678,7 +707,7 @@ struct PeelMaskedLoopTailsPass
           auto findTail = [&](Value origin, Value limit, int64_t extent) {
             auto c = limit.getDefiningOp<arith::ConstantIndexOp>();
             dynamicMask |= origin == loop.getInductionVar() && !c && extent == step;
-            if (origin != loop.getInductionVar() || !c || extent != step) return;
+            if (!constantLower || origin != loop.getInductionVar() || !c || extent != step) return;
             int64_t span, nextTile;
             if (llvm::SubOverflow(c.value(), lo, span) || span <= step || span % step == 0)
               return;
@@ -740,8 +769,15 @@ struct PeelMaskedLoopTailsPass
         // loop runs zero or one iteration and consumes precisely the main
         // loop's O/l/m state, including an empty main loop for lengths < step.
         Value endValue = b.create<affine::AffineMinOp>(loop.getLoc(), upperMap, upperOperands);
-        Value zero = b.create<arith::ConstantIndexOp>(loop.getLoc(), 0);
-        endValue = b.create<arith::MaxSIOp>(loop.getLoc(), endValue, zero);
+        Value lower;
+        if (constantLower && lo == 0)
+          lower = b.create<arith::ConstantIndexOp>(loop.getLoc(), 0);
+        else
+          lower = b.create<affine::AffineMaxOp>(loop.getLoc(),
+              loop.getLowerBoundMap(), loop.getLowerBoundOperands());
+        // Clamping to the original aligned lower bound preserves zero-trip
+        // windows: rounding an end below lower must not invent a tail read.
+        endValue = b.create<arith::MaxSIOp>(loop.getLoc(), endValue, lower);
         auto symbol = b.getAffineSymbolExpr(0);
         Value start = b.create<affine::AffineApplyOp>(loop.getLoc(),
             AffineMap::get(0, 1, symbol.floorDiv(step) * step), ValueRange{endValue});

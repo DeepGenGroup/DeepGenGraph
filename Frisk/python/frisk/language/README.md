@@ -202,6 +202,25 @@ calls are needed. The exported SDPA runner uses an explicit bottom-right mask
 because SDPA's `is_causal=True` uses top-left alignment.
 Recompile existing top-left HSACO binaries before running these examples.
 
+SWA uses `attention.swa.pipeline.json`: async Q/V 128-bit and K 64-bit DMA,
+K LDS swizzle, retained Q fragments, and V double buffering. Its aligned
+`fr.maximum` loop lower bound skips expired KV tiles. With BM=BN=128 and a
+512-key window, each query block visits at most five tiles for aligned
+`kvLen-qLen`, or six for unaligned offsets, independent of prefix length.
+The compiler peels tails for nonnegative aligned dynamic lower bounds and
+preserves empty loops; full KV tiles retain the unmasked DMA path.
+Rebuild `FriskExe` after updating the compiler, and recompile SWA binaries:
+
+```bash
+cmake --build Frisk/build --target FriskExe -j2
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/swa_attention_causal_dynshape.py \
+  --q-len 4096 --kv-len 4096 --warmup 20 --repeat 100
+```
+
+Run this on the target DCU with `FA_SO_PATH` and the DTK paths configured.
+CPU LLVM validation checks numerical output, bounded KV traffic, Q retention
+and DMA readiness; it does not establish speedup or hardware register spills.
+
 CPU numerical regression for the compiled example LLVM (repeat with
 `--variant gqa` or `--variant swa` and that example's LLVM):
 
@@ -604,8 +623,12 @@ operands. `fr.reduce` takes `axis=0/1` and `kind="max"/"add"`.
 
 Affine bounds support constants, index arguments, GPU IDs, enclosing induction
 variables, addition/subtraction, multiplication by a constant, and floor/ceiling
-division by a positive constant. `fr.minimum` forms the minimum upper bound of
-an affine loop. A product of two runtime values is rejected as non-affine.
+division by a positive constant. `fr.minimum` forms the minimum upper bound and
+`fr.maximum` forms the maximum lower bound of an affine loop. For example,
+`fr.maximum(0, ((q0 + kvLen - qLen - 511) // 128) * 128)` starts a 512-key
+sliding window at its first intersecting aligned KV tile. These bound helpers
+are distinct from the scalar/tile operation `fr.max`. A product of two runtime
+values is rejected as non-affine.
 Loop-carried values must be scalar/tile values; each iteration yields the exact
 same types. Loop-local names cannot escape; use `loop.results` after the loop.
 

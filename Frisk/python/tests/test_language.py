@@ -214,6 +214,23 @@ class LanguageTests(unittest.TestCase):
         # f32 is inferred from the other arm; a Python 0 is not made an index.
         self.assertIn("scf.yield", text)
 
+    def test_affine_maximum_lower_bound(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index):
+                with fr.affine_for(fr.maximum(0, ((N - 511) // 128) * 128),
+                                   fr.minimum(N + 128, N + 256), step=128) as loop:
+                    pass
+                with fr.affine_for(fr.maximum(-128, 0, 128), fr.minimum(512, 256)) as loop:
+                    pass
+                with fr.affine_for(fr.maximum(N), N + 128) as loop:
+                    pass
+        """).text
+        self.assertIn(" = max affine_map<", text)
+        self.assertIn("floordiv 128", text)
+        self.assertIn(" to min affine_map<", text)
+        self.assertIn(" = 128 to 256", text)
+
     def test_mask_uses_global_indices_and_scf_if(self):
         text = self.compile("""
             @kernel_global()
@@ -256,6 +273,10 @@ class LanguageTests(unittest.TestCase):
 
     def test_negative_frontend_cases(self):
         cases = [
+            ("with fr.affine_for(fr.maximum(), N) as loop:\n    pass", "requires at least one bound"),
+            ("with fr.affine_for(fr.minimum(0, N), N) as loop:\n    pass", "only as an affine upper bound"),
+            ("with fr.affine_for(0, fr.maximum(0, N)) as loop:\n    pass", "only as an affine lower bound"),
+            ("with fr.affine_for(fr.maximum(0, N * N), N) as loop:\n    pass", "not affine"),
             ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.zeros((3, 1), fr.f32))", "broadcast"),
             ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.constant(1.0, fr.f16))", "element types"),
             ("x: fr.tile[(4, 7), fr.f32] = fr.zeros((4, 8), fr.f32)", "annotation expects"),

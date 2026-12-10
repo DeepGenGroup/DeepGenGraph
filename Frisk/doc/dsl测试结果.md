@@ -1,7 +1,7 @@
 # 测试数据 qkv f16，bhsd = 1,32,?,128 
 
 # /data2/xsl/DeepGenGraph/Frisk/python/examples/swa_attention_causal_dynshape.py : 
-baseline：FlexAttention库（Pytorch官方实现）+ torch.compile 
+## baseline：FlexAttention库（Pytorch官方实现）+ torch.compile 
 seqlen=4100 时：
 PASS: max_abs_error=0.001953125; HSACO=1.737179 ms; Flex Attention=4.305388 ms
 Benchmark: warmup=10, repeat=50, alternating order
@@ -23,9 +23,38 @@ HSACO (ms): min=0.184960, median=0.190481, p90=0.194880, max=0.203841
 PyTorch Flex Attention (ms): min=0.909602, median=0.918481, p90=0.929026, max=0.963842
 acc=4.821919x (Flex Attention median / HSACO median)
 
+## baseline=FA 
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 2048    --kv-len 2048
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.309762, median=0.315762, p90=0.321633, max=0.334082
+baseline (ms): min=0.268802, median=0.280722, p90=0.284497, max=0.287201
+ours_ms=0.315762, baseline_ms=0.280722, acc=0.8890287686011453
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 1024    --kv-len 1024
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.184961, median=0.193761, p90=0.198577, max=0.211361
+baseline (ms): min=0.167680, median=0.178641, p90=0.180961, max=0.181921
+ours_ms=0.193761, baseline_ms=0.178641, acc=0.921965686440006
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 4096    --kv-len 4096
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.559523, median=0.566403, p90=0.572467, max=0.590723
+baseline (ms): min=0.476002, median=0.489282, p90=0.492322, max=0.514082
+ours_ms=0.566403, baseline_ms=0.489282, acc=0.8638407823573291
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 4096    --kv-len 8192 
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.570723, median=0.579283, p90=0.584355, max=0.595523
+baseline (ms): min=0.489122, median=0.503362, p90=0.506563, max=0.508323
+ours_ms=0.579283, baseline_ms=0.503362, acc=0.8689405310720837
 
 # /data2/xsl/DeepGenGraph/Frisk/python/examples/mha_attention_causal_dynshape.py
-Baseline=torch.sdpa
+## Baseline=torch.sdpa
 
 qkvlen=4096:
 PASS: max_abs_error=0.001953125; HSACO=1.067119 ms; SDPA=1.103279 ms
@@ -77,7 +106,7 @@ PyTorch SDPA (ms): min=3.143467, median=3.158507, p90=3.167722, max=3.285065
 acc=0.849953x (SDPA median / HSACO median)
 
 -------
-baseline=Hygon FA
+## baseline=Hygon FA
 (dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 1024 --kv-len 1024      
 baseline=FlashAttention, causal_alignment=bottom-right
 ==== Pass =====
@@ -115,7 +144,7 @@ baseline (ms): min=0.339520, median=0.349520, p90=0.352176, max=0.353440
 ours_ms=0.207920, baseline_ms=0.349520, acc=1.6810311557680904
 
 # /data2/xsl/DeepGenGraph/Frisk/python/examples/mha_attention_noncausal_dynshape.py
-Baseline=torch.sdpa
+## Baseline=torch.sdpa
 
 qkvlen=4096
 PASS: max_abs_error=0.0003662109375; HSACO=1.505902 ms; SDPA=1.552861 ms
@@ -166,6 +195,48 @@ HSACO (ms): min=5.649075, median=5.655155, p90=5.659491, max=5.661715
 PyTorch SDPA (ms): min=5.624115, median=5.630835, p90=5.636483, max=5.638355
 acc=0.995700x (SDPA median / HSACO median)
 
+----------
+
+## baseline=hygon FA
+
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 555  --kv-len 2222       
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.181760, median=0.187040, p90=0.191040, max=0.191680
+baseline (ms): min=0.196319, median=0.201200, p90=0.202880, max=0.209440
+ours_ms=0.187040, baseline_ms=0.201200, acc=1.0757057297928099
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 1024  --kv-len 1024 
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.164005, median=0.168564, p90=0.171525, max=0.172645
+baseline (ms): min=0.183205, median=0.187765, p90=0.190245, max=0.191206
+ours_ms=0.168564, baseline_ms=0.187765, acc=1.1139059324769813
+
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 2048  --kv-len 2048
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.454251, median=0.457931, p90=0.461452, max=0.462412
+baseline (ms): min=0.481131, median=0.486572, p90=0.489612, max=0.490572
+ours_ms=0.457931, baseline_ms=0.486572, acc=1.0625432845526614
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 4096   --kv-len 4096
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=1.498435, median=1.502355, p90=1.506787, max=1.508035
+baseline (ms): min=1.525794, median=1.532275, p90=1.535075, max=1.536355
+ours_ms=1.502355, baseline_ms=1.532275, acc=1.0199157114651085
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 8192   --kv-len 8192
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=5.650361, median=5.655241, p90=5.658857, max=5.662042
+baseline (ms): min=5.603800, median=5.610281, p90=5.614360, max=5.625081
+ours_ms=5.655241, baseline_ms=5.610281, acc=0.9920497643319084
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 512   --kv-len 1024
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.095522, median=0.100642, p90=0.103522, max=0.104322
+baseline (ms): min=0.112642, median=0.118002, p90=0.119379, max=0.132643
+ours_ms=0.100642, baseline_ms=0.118002, acc=1.1724926164725111
+
 
 # /data2/xsl/DeepGenGraph/Frisk/python/examples/gqa_attention_causal_dynshape.py
 Baseline=torch.sdpa, enable_gqa=True
@@ -191,3 +262,73 @@ HSACO (ms): min=0.122400, median=0.128160, p90=0.134240, max=0.134880
 PyTorch SDPA (ms): min=0.167681, median=0.171840, p90=0.174897, max=0.189921
 acc=1.340824x (SDPA median / HSACO median)
 
+-----------
+
+## baseline=hygon FA
+
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 512   --kv-len 1024
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.102081, median=0.106081, p90=0.110561, max=0.111681
+baseline (ms): min=0.128641, median=0.134961, p90=0.138257, max=0.139042
+ours_ms=0.106081, baseline_ms=0.134961, acc=1.2722448360808671
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 1024    --kv-len 1024
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.126562, median=0.131521, p90=0.135217, max=0.135841
+baseline (ms): min=0.147681, median=0.152162, p90=0.154738, max=0.155362
+ours_ms=0.131521, baseline_ms=0.152162, acc=1.1569407079470555
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 2048    --kv-len 2048
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.322883, median=0.327203, p90=0.330739, max=0.335203
+baseline (ms): min=0.356164, median=0.363203, p90=0.365972, max=0.368323
+ours_ms=0.327203, baseline_ms=0.363203, acc=1.1100234345021196
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 4096    --kv-len 4096
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.965608, median=0.974728, p90=0.980105, max=0.981929
+baseline (ms): min=0.960488, median=0.967369, p90=0.972825, max=0.975688
+ours_ms=0.974728, baseline_ms=0.967369, acc=0.9924496838467158
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 8192    --kv-len 8192
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=3.333148, median=3.350908, p90=3.367884, max=3.371867
+baseline (ms): min=3.053146, median=3.062346, p90=3.068362, max=3.080666
+ours_ms=3.350908, baseline_ms=3.062346, acc=0.9138854818697468
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 222    --kv-len 5555 
+baseline=FlashAttention, causal_alignment=bottom-right
+==== Pass =====
+maxerror=0.00048828125 (max absolute error)
+ours (ms): min=0.324002, median=0.329922, p90=0.338403, max=0.339363
+baseline (ms): min=0.438883, median=0.448324, p90=0.452020, max=0.454884
+ours_ms=0.329922, baseline_ms=0.448324, acc=1.3588752111267905
+
+
+# /data2/xsl/DeepGenGraph/Frisk/python/examples/gemm_dyn_shape.py
+正确性ok，最佳分块 & pipeline 待调优
+
+## baseline=torch.mm 
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 1024 --k 1024 --hsaco=~/deepgengraph/gemm.hsaco 
+GPU: BW1000 64G; M=1024, N=1024, K=1024
+Correctness: PASS; max_abs_error=0.0625; mismatches=0
+GEMM (ms): min=0.102880, median=0.106240, p90=0.108960, max=0.109601
+torch.mm (ms): min=0.027360, median=0.030720, p90=0.032817, max=0.033600
+GEMM TFLOPS: 20.213513143462404; torch.mm TFLOPS: 69.90506631334092; speedup: 0.28915662640040707
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 1024 --k 666  --hsaco=~/deepgengraph/gemm.hsaco 
+GPU: BW1000 64G; M=1024, N=1024, K=666
+Correctness: PASS; max_abs_error=0.0625; mismatches=0
+GEMM (ms): min=0.076800, median=0.079360, p90=0.083040, max=0.083520
+torch.mm (ms): min=0.033280, median=0.038960, p90=0.043840, max=0.067681
+GEMM TFLOPS: 17.59958692176176; torch.mm TFLOPS: 35.849671819101374; speedup: 0.4909274207744454
+(dtk) xushilong@dcu0:~/DeepGenGraph/Frisk/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 2233 --k 666  --hsaco=~/deepgengraph/gemm.hsaco 
+GPU: BW1000 64G; M=1024, N=2233, K=666
+Correctness: PASS; max_abs_error=0.0; mismatches=0
+GEMM (ms): min=0.114241, median=0.119440, p90=0.123521, max=0.124161
+torch.mm (ms): min=0.050560, median=0.059600, p90=0.065136, max=0.072800
+GEMM TFLOPS: 25.500171895021797; torch.mm TFLOPS: 51.103029829032806; speedup: 0.4989953038074968

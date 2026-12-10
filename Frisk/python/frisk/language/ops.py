@@ -58,6 +58,8 @@ def yield_(*values): pass
 @Intrinsic
 def minimum(*values): pass
 @Intrinsic
+def maximum(*values): pass
+@Intrinsic
 def if_value(condition, then, else_): pass
 @Intrinsic
 def ule(lhs, rhs): pass
