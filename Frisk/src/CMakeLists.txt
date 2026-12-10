@@ -6,7 +6,7 @@ add_subdirectory(Pipeline)
 add_subdirectory(test) 
 
 get_property(frisk_libs GLOBAL PROPERTY FRISK_LIBS)
-
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_executable(FriskExe main.cpp)
 llvm_update_compile_flags(FriskExe)
 target_link_libraries(FriskExe PRIVATE

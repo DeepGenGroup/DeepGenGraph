@@ -1,6 +1,6 @@
 # Frisk Python AST frontend
 
-This package implements the buffer/tile DSL in `Frisk/python/examples/mhd_attention_dynshape.py`.
+This package implements the buffer/tile DSL in `Frisk/python/examples/mha_attention_causal_dynshape.py`.
 It captures Python syntax, checks types and scopes, and emits registered
 `friskgraph` MLIR. The C++ `lower-frisk-graph` pass lowers it to Frisk
 BlockIR. The optional `frisk.runtime` module launches compiled HIP code objects.
@@ -11,7 +11,7 @@ From the repository root:
 
 ```bash
 cmake --build Frisk/build --target FriskGraphOpt -j2
-PYTHONPATH=Frisk/python python3 -m frisk.language Frisk/python/examples/mhd_attention_dynshape.py \
+PYTHONPATH=Frisk/python python3 -m frisk.language Frisk/python/examples/mha_attention_causal_dynshape.py \
   --kernel Attn_p2 -o blockIR_causal_dynshape.graph.mlir \
   --dump-ast /tmp/attention.ast.txt \
   --dim qLen=4100 --dim kvLen=4097 --launch-config /tmp/attention.launch.json
@@ -70,9 +70,8 @@ every backend optimization supports every kernel.
 
 ## Compile locally, launch on a separate GPU machine
 
-The four attention examples (`mha_attention_causal_dynshape.py`,
-`mha_attention_noncausal_dynshape.py`, `gqa_attention_causal_dynshape.py`, and
-`swa_attention_causal_dynshape.py`) automatically export `run_attention.py`
+The examples `mha_attention_noncausal_dynshape.py`, `gqa_attention_causal_dynshape.py`, and
+`swa_attention_causal_dynshape.py` automatically export `run_attention.py`
 and `GenHsaco.sh` beside their compilation artifacts. For example:
 
 ```bash
@@ -160,27 +159,29 @@ by the hardware backend.
 
 ## Compile and run the attention example
 
-The executable example is `Frisk/python/examples/mhd_attention_dynshape.py`.
+The executable example is `Frisk/python/examples/mha_attention_causal_dynshape.py`.
 Its `run()` compiles the captured `Attn_p2` and launches the six-argument HIP
 kernel. Use the repository root as the working directory:
 
 ```bash
 # CPU development host: emit GraphIR, BlockIR and LLVM (no torch/HIP required).
-PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
-  --stage llvm --q-len 17 --kv-len 11
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mha_attention_causal_dynshape.py \
+  --stage compile --q-len 17 --kv-len 11
 
 # AMD GPU host with ROCm/HIP PyTorch and the target DTK toolchain:
-PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mha_attention_causal_dynshape.py \
   --llvm-dir /path/to/dtk/llvm/bin --rocm-bc /path/to/amdgcn/bitcode \
   --gpu-arch gfx936 --q-len 4100 --kv-len 4097 --warmup 10 --repeat 50
 ```
 
-The default stage is `launch`; `graph_ir`, `block_ir`, `llvm`, and `hsaco`
-stop after the requested compilation stage. `--stage llvm` never checks or
-imports torch/HIP. Missing binary tools leave a usable LLVM artifact;
-missing HIP/GPU leaves a usable binary. Both cases report `completed_stage`
-and `skip_reasons` instead of claiming that launch succeeded. Compilation or
-numerical failures still raise errors and preserve diagnostics.
+The causal example defaults to `compile-run`. `compile` stops at LLVM;
+`run --hsaco /path/kernel.hsaco` executes an existing binary using metadata
+automatically parsed from the DSL declaration, without reading a metadata file. Both execution modes raise if the binary or HIP runtime is unavailable.
+The causal example exposes these three modes. Lower-level `compile_kernel`
+still supports `graph_ir`, `block_ir`, `llvm`, and `hsaco`. `compile` imports
+neither torch nor HIP.
+The example additionally validates and benchmarks against FlashAttention using
+`FA_SO_PATH`; direct kernel calls below do not require FlashAttention.
 
 The compiler defaults to this checkout's `Frisk/build/src/FriskExe`.
 Code-object generation invokes `Frisk/GenHsaco.sh`. Explicit `--llvm-dir`,
@@ -192,7 +193,8 @@ LLVM executables and device bitcode are checked before invoking codegen.
 
 Each build gets a fresh directory under `Frisk/build/python-kernels` (or
 `--output-dir`) with `kernel.ast.txt`, `metadata.json`, intermediate IR,
-per-stage logs, `build.json`, and the example's `launch.json`/`result.json`.
+per-stage logs and `build.json`. The causal example prints correctness and
+timing results from its own `run` function.
 `metadata.json` records the kernel symbol, ordered arguments and ABI types,
 shape/stride expression trees, and grid/block. It can be loaded without the
 original Python source. `build.json` records pipeline configuration, actual
@@ -305,8 +307,103 @@ GPU architecture are supplied separately through the example's CLI.
 Q/O are contiguous FP16 `[1,32,qLen,128]`; K/V are contiguous FP16
 `[1,32,kvLen,128]`. Physical K is BHSD; its logical BHDS transpose is described
 by metadata strides. Dimensions remain runtime arguments and do not specialize
-compilation. The example checks non-overlap and compares against top-left
-causal PyTorch SDPA at `atol=rtol=1e-2`, with paired GPU-event timings.
+compilation. The example allocates separate buffers and compares against its
+FlashAttention baseline at `atol=rtol=1e-2`, with paired GPU-event timings.
+
+### One-call execution and offline deployment
+
+`@kernel_global` definitions are callable. Pass tensors and scalar arguments in
+signature order (or by name); grid/block come from metadata, including dynamic
+dimensions. The DSL body is compiled as an AST, never executed as Python.
+
+```python
+from examples.mha_attention_causal_dynshape import Attn_p2
+
+# Compile, produce HSACO, execute once; return the output tensor itself.
+stage = "compile-run"  # selected by the user
+invoke = Attn_p2[dict(stage=stage)]
+result = invoke(q, k, v, out, q_len, kv_len)
+assert result is out
+
+# Optional paired GPU-event timing, reusing the last call's binary and arguments.
+reference, baseline_ms, kernel_ms = invoke.benchmark(baseline, warmup=10, repeat=50)
+```
+
+The default call stage is `compile-run`. `compile` returns the LLVM file's
+`pathlib.Path`; execution returns the buffer arguments named by
+`@kernel_global(outputs=("O",))`. A single output returns the tensor itself,
+multiple outputs return a tuple in declaration order, and no outputs returns
+`None`. These are existing buffers written by the kernel; returning them neither
+copies nor allocates GPU storage. Output declarations form part of the DSL
+metadata and do not change the GPU function ABI.
+
+Each compilation call builds in an isolated directory. `invoke.benchmark(...)`
+uses the last successful execution's binary and arguments without recompiling.
+It keeps the module loaded throughout the timings and unloads it after stream
+synchronization. It returns the baseline result and both timing sample lists;
+correctness checks and reporting stay in the user's `run`. Calling it before a
+successful execution, after compile-only, or after a failed invocation raises.
+For explicit artifact management and reuse with different inputs, the lower-level
+`compile_kernel(...)` / `CompiledKernel.load(...)` APIs remain available.
+
+Compilation controls such as `stage`, `pipeline`, and `hsaco` are
+reserved keyword arguments; pass ABI arguments with colliding names positionally.
+Set a default pass pipeline with `@kernel_global(..., pipeline=path)`; a call's
+`pipeline=...` overrides it. The causal example declares its pipeline this way,
+so callers need only `Attn_p2(...)`. Compilation, binary loading, and execution
+are implemented in `frisk/execution.py` and the existing compiler/runtime modules.
+Mode selection, tensor creation, baseline, correctness checks, timing, and CLI
+parsing belong to the user's `run` function in the example. There is no
+`run_attention` or `attention_cli` wrapper.
+
+Python does not allow keyword assignment in a subscript (`kernel[stage=...]`);
+use `kernel[dict(stage=...)]` or `kernel[{"stage": ...}]`. Brackets accept the
+same compilation options as direct calls, including `hsacopath` (an alias of
+`hsaco`), `pipeline`, and toolchain paths. Creating this configured
+callable neither compiles nor mutates the kernel. Parentheses supply ABI values.
+`compile` also accepts omitted or placeholder tensor arguments because it uses
+the DSL declarations only.
+
+On machine A, no tensors, torch, HIP, or GPU are needed:
+
+```python
+llvm_path = Attn_p2[dict(stage="compile", output_dir="/tmp/frisk-builds")]()
+print(llvm_path)  # <build directory>/kernel.ll
+llvm_text = llvm_path.read_text()
+```
+
+Copy `kernel.ll` and the generated `GenHsaco.sh` to machine B. With the DSL
+definition available on B, no metadata file is needed for kernel invocation.
+In that directory, run the target toolchain without FriskExe:
+
+```bash
+LLVM_DIR=/path/to/dtk/aillvm/bin ROCM_BC=/path/to/amdgcn/bitcode GPU_ARCH=gfx936 \
+  bash GenHsaco.sh kernel.ll 3 kernel.hsaco
+```
+
+On machine B, the same decorated DSL definition supplies ABI and launch metadata:
+
+```python
+Attn_p2[dict(stage="run", hsacopath="/path/to/kernel.hsaco")](q, k, v, out, q_len, kv_len)
+```
+
+All three modes generate metadata automatically from the DSL signature and
+`@kernel_global` declarations. `run` parses these declarations without lowering
+the kernel body or invoking FriskExe/LLVM. It neither reads nor writes an adjacent
+`metadata.json`, and does not accept a metadata option. Use the DSL definition
+corresponding to the binary. `Attn_p2.metadata` also exposes this declaration
+metadata for inspection before any compilation.
+
+Compilation still saves `metadata.json` as an artifact for standalone tools.
+For a deployment that deliberately omits the DSL source, the lower-level
+`load_kernel("kernel.hsaco")` API can still load that saved sidecar; this is
+separate from the decorated kernel's automatic metadata generation.
+
+Alternatively, copy the whole build directory, reopen it with
+`CompiledKernel.load(copied_directory)`, and pass it to `llvmir_to_binary` on B.
+Build manifests use relative artifact paths and also support relocated legacy
+manifests. To test on B without installing Frisk, explicitly export a standalone
+runner with `frisk.export`; see the standalone runner section above.
 
 ### Independent compilation and launch stages
 
@@ -369,18 +466,16 @@ order, overlaying each candidate on the base pipeline. `compile_candidates`
 builds them in isolated directories and raises on compilation failure; it does
 not claim to select a fastest kernel from compilation alone.
 
-The attention example can compile or run the whole space:
+The noncausal example retains its batch tuning CLI:
 
 ```bash
-PYTHONPATH=Frisk/python python3 Frisk/python/examples/mhd_attention_dynshape.py \
+PYTHONPATH=Frisk/python python3 Frisk/python/examples/mha_attention_noncausal_dynshape.py \
   --stage llvm --tune-space Frisk/python/examples/attention.tuning.json
 ```
 
-With `--stage launch` and a working GPU/toolchain it checks each candidate and
-selects the smallest median time among numerically passing runs. Individual
-candidate failures are recorded in `autotune.json`; all failures cause an error.
-Compile-only/skipped runs have no selected winner. This is explicit batch tuning,
-not a persistent timing cache or automatic tuning on every launch.
+The causal example leaves tuning policy to the user. Iterate over configurations
+in `run`, call `Attn_p2[dict(stage="compile-run", pipeline=config)](...)`, check
+correctness and compare timings using the same inputs.
 
 ## Python API
 
@@ -389,7 +484,7 @@ import ast
 import runpy
 import frisk.language as fr
 
-kernel = runpy.run_path("Frisk/python/examples/mhd_attention_dynshape.py")["Attn_p2"]
+kernel = runpy.run_path("Frisk/python/examples/mha_attention_causal_dynshape.py")["Attn_p2"]
 python_ast = kernel.ast                  # independent ast.FunctionDef copy
 print(ast.dump(python_ast, indent=2))
 module = fr.compile(kernel, stage="graph_ir")

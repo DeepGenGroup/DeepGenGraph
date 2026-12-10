@@ -1155,11 +1155,11 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   mlir::PassManager pm(ctx.get());
 
   auto AddPass = [&](std::unique_ptr<Pass> pass){
-    PassManager pm(ctx.get());
     pm.addPass(std::move(pass));
     if(failed(pm.run(src->getOperation()))) {
       std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
     }
+    pm.clear();
   };
 
   auto AddFuncPass = [&](std::unique_ptr<Pass> pass){
@@ -1168,6 +1168,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     if(failed(pm.run(src->getOperation()))) {
       std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
     }
+    pm.clear();
   };
 
   auto AddKernelPass = [&](std::unique_ptr<Pass> pass){
@@ -1176,6 +1177,7 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
     if(failed(pm.run(src->getOperation()))) {
       std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
     }
+    pm.clear();
   };
 
   bool hasFriskGraph = false;

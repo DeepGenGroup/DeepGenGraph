@@ -8,6 +8,7 @@ shape/stride 和 grid/block，build_launcher 可据此启动已有二进制。
 CPU 开发机：PYTHONPATH=Frisk/python python3 本文件 --stage llvm
 后端参数：--pipeline attention.noncausal.pipeline.json；调优空间：--tune-space space.json。
 缺少工具链时保留 LLVM，缺少 HIP/GPU 时跳过启动并记录原因。
+GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
 全局缓冲区使用连续 BHSD 物理布局；tile 是静态形状的不可变块值，
 尾块用 mask 处理。共享存储、vector 循环状态及 softmax 展开由 lowering 决定。
 """
@@ -187,6 +188,16 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
     if torch is None:
         return report
 
+    import os
+    import sys
+
+    extension_path = Path(os.environ["FA_SO_PATH"])
+    sys.path.insert(0, str(extension_path.parent))
+    import flash_attn_2_cuda
+    if not extension_path.samefile(flash_attn_2_cuda.__file__):
+        raise ValueError(f"FlashAttention extension mismatch: {flash_attn_2_cuda.__file__}")
+    report["flash_attention"] = str(extension_path)
+
     launcher = build_launcher(compiled.metadata)
     with torch.cuda.device(device), torch.inference_mode():
         torch.manual_seed(seed)
@@ -202,8 +213,10 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
         with launcher.launch_binary(compiled.hsaco, Q=q, K=k, V=v, O=out,
                                     qLen=q_len, kvLen=kv_len) as launch:
             baseline, baseline_ms, kernel_ms = benchmark_attention(
-                lambda: torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False),
+                # Match run_baseline.py's dense BHSD forward call.
+                lambda: flash_attn_2_cuda.fwd(
+                    q, k, v, None, None, 0.0, D ** -0.5, False, -1, -1,
+                    0.0, False, None, True, None, 0.0)[0],
                 launch, warmup=warmup, repeat=repeat)
         actual, reference = out.float(), baseline.float()
         difference = (actual - reference).abs()
@@ -216,8 +229,8 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
             atol=1e-2, rtol=1e-2, seed=seed, warmup=warmup, repeat=repeat,
             device=torch.cuda.get_device_name(device), pytorch=str(torch.__version__),
             hip=torch.version.hip, hsaco_sha256=hashlib.sha256(compiled.hsaco.read_bytes()).hexdigest(),
-            kernel_samples_ms=kernel_ms, sdpa_samples_ms=baseline_ms,
-            kernel_median_ms=kernel_median, sdpa_median_ms=baseline_median,
+            kernel_samples_ms=kernel_ms, flash_samples_ms=baseline_ms,
+            kernel_median_ms=kernel_median, flash_median_ms=baseline_median,
             speedup=baseline_median / kernel_median if kernel_median > 0 else None)
     # JSON does not have NaN/Infinity; preserve a failing result as null + passed=false.
     import math
@@ -226,11 +239,11 @@ def run(*, q_len=4100, kv_len=None, stage="launch", output_dir=None,
             report[key] = None
     result_file = compiled.directory / "result.json"
     result_file.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print(f"HSACO median: {kernel_median:.6f} ms; SDPA median: {baseline_median:.6f} ms")
+    print(f"HSACO median: {kernel_median:.6f} ms; FlashAttention median: {baseline_median:.6f} ms")
     print(f"Correctness: {'PASS' if passed else 'FAIL'}; "
           f"max_abs_error={report['max_abs_error']}; report: {result_file}")
     if not passed:
-        raise RuntimeError(f"Attention result differs from SDPA; see {result_file}")
+        raise RuntimeError(f"Attention result differs from FlashAttention; see {result_file}")
     return report
 
 

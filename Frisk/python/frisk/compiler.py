@@ -10,6 +10,7 @@ import json
 import math
 import os
 import signal
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -33,7 +34,7 @@ class KernelBuildError(RuntimeError):
 class CompiledKernel:
     module: object
     directory: Path
-    graph_ir: Path
+    graph_ir: Path | None
     metadata: KernelMetadata
     block_ir: Path | None = None
     llvm_ir: Path | None = None
@@ -45,13 +46,31 @@ class CompiledKernel:
     def launch_config(self, **dimensions):
         return self.metadata.launch_config(**dimensions)
 
+    def __call__(self, *args, **kwargs):
+        """Launch once and wait for completion; reuse this build for new shapes."""
+        with self.launch(*args, **kwargs) as launch:
+            launch()
+        values = dict(zip((arg.name for arg in self.metadata.arguments), args))
+        values.update(kwargs)
+        outputs = tuple(values[name] for name in self.metadata.outputs)
+        return outputs[0] if len(outputs) == 1 else outputs or None
+
+    def launch(self, *args, **kwargs):
+        """Keep the module loaded while repeatedly invoking the yielded closure."""
+        from .runtime import build_launcher
+        if self.hsaco is None:
+            raise KernelBuildError("No HSACO available; run llvmir_to_binary first. " +
+                                   "; ".join(self.skip_reasons))
+        _check_artifact(self.hsaco)
+        return build_launcher(self.metadata).launch_binary(self.hsaco, *args, **kwargs)
+
     def save(self, **details):
         path = self.directory / "build.json"
         manifest = json.loads(path.read_text()) if path.exists() else {}
         manifest.update(details)
         manifest.update(kernel=self.metadata.name, completed_stage=self.completed_stage,
                         skip_reasons=self.skip_reasons,
-                        artifacts={name: str(getattr(self, name)) for name in
+                        artifacts={name: os.path.relpath(getattr(self, name), self.directory) for name in
                                    ("graph_ir", "block_ir", "llvm_ir", "hsaco")
                                    if getattr(self, name) is not None})
         path.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -61,9 +80,15 @@ class CompiledKernel:
         """Reopen completed artifacts without importing or recompiling the DSL."""
         directory = Path(directory).resolve()
         data = json.loads((directory / "build.json").read_text())
-        paths = {key: Path(value) for key, value in data["artifacts"].items()}
+        paths = {}
+        for key, value in data["artifacts"].items():
+            path = Path(value)
+            # Legacy manifests used absolute paths. Prefer the copied bundle,
+            # even when the original machine's path still happens to exist.
+            paths[key] = directory / path.name if path.is_absolute() else directory / path
         for path in paths.values():
             _check_artifact(path)
+        paths.setdefault("graph_ir", None)
         return cls(module=None, directory=directory,
                    metadata=KernelMetadata.read(directory / "metadata.json"),
                    completed_stage=data["completed_stage"],
@@ -84,7 +109,8 @@ def parse_and_get_ast(kernel):
     frontend = ASTCompiler(kernel, locations=True)
     frontend.signature()
     metadata = KernelMetadata(kernel.__name__, kernel.signature,
-                              tuple(kernel.options["grid"]), tuple(kernel.options["block"]))
+                              tuple(kernel.options["grid"]), tuple(kernel.options["block"]),
+                              tuple(kernel.options.get("outputs", ())))
     return ParsedKernel(kernel, kernel.ast, metadata)
 
 
@@ -298,8 +324,12 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=DEFAULT_C
     if stage not in ("graph_ir", "block_ir", "llvm", "hsaco"):
         raise ValueError("stage must be graph_ir, block_ir, llvm or hsaco")
     _validate_build(timeout, opt_level)
+    if pipeline is None and isinstance(kernel, Kernel):
+        pipeline = kernel.options.get("pipeline")
     config = PipelineConfig.load(pipeline)
     compiled = ast_to_graphir(parse_and_get_ast(kernel), output_dir=output_dir)
+    if Path(codegen).is_file():
+        shutil.copyfile(codegen, compiled.directory / "GenHsaco.sh")
     toolchain = Toolchain.detect(llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch, env=env)
     compiled.save(stage=stage, pipeline=config.to_dict(), target=toolchain.environment())
     if stage == "graph_ir":

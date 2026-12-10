@@ -84,6 +84,7 @@ class KernelMetadata:
     arguments: tuple[KernelArgument, ...]
     grid: tuple
     block: tuple
+    outputs: tuple[str, ...] = ()
 
     def __post_init__(self):
         names = [arg.name for arg in self.arguments]
@@ -96,6 +97,10 @@ class KernelMetadata:
         if any(type(x) is not int or not 0 < x <= 0xffffffff for x in self.block):
             raise ValueError("block dimensions must be positive uint32 values")
         parameters = {arg.name: arg.type for arg in self.arguments}
+        if (len(set(self.outputs)) != len(self.outputs) or
+                any(not isinstance(parameters.get(name), BufferType) or
+                    parameters[name].space != 1 for name in self.outputs)):
+            raise ValueError("outputs must name distinct global buffer arguments")
         if any(parameters.get(name) != DType("index") for name in self.symbols):
             raise ValueError("dimensions must bind to same-named index arguments")
 
@@ -128,14 +133,16 @@ class KernelMetadata:
     def to_dict(self):
         return {"version": 1, "kernel": self.name,
                 "arguments": [arg.to_dict() for arg in self.arguments],
-                "grid": [_encode(x) for x in self.grid], "block": list(self.block)}
+                "grid": [_encode(x) for x in self.grid], "block": list(self.block),
+                "outputs": list(self.outputs)}
 
     @classmethod
     def from_dict(cls, data):
         if data.get("version") != 1:
             raise ValueError("unsupported kernel metadata version")
         return cls(data["kernel"], tuple(map(KernelArgument.from_dict, data["arguments"])),
-                   tuple(map(_decode, data["grid"])), tuple(data["block"]))
+                   tuple(map(_decode, data["grid"])), tuple(data["block"]),
+                   tuple(data.get("outputs", ())))
 
     def write(self, path):
         path = Path(path)

@@ -54,8 +54,8 @@ class LanguageTests(unittest.TestCase):
         tree = kernel.ast
         tree.body.clear()
         self.assertTrue(kernel.ast.body, "AST mutation must not affect the captured kernel")
-        with self.assertRaisesRegex(RuntimeError, "AST definition"):
-            kernel()
+        with self.assertRaisesRegex(fr.CompileError, "arbitrary Python functions"):
+            kernel(stage="compile")
         with self.assertRaisesRegex(fr.CompileError, "arbitrary Python functions") as error:
             fr.compile(kernel, verify=False)
         self.assertIn(str(path), str(error.exception))

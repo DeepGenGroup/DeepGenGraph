@@ -44,6 +44,7 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual([(p.name, p.abi) for p in signature],
                          [('gain', 'f32'), ('output', 'pointer'), ('N', 'i64'), ('enabled', 'i1')])
         metadata = parse_and_get_ast(kernel).metadata
+        self.assertEqual(kernel.metadata, metadata)
         self.assertEqual(signature, metadata.arguments)
         self.assertEqual(KernelMetadata.from_dict(metadata.to_dict()).to_dict(), metadata.to_dict())
         self.assertEqual(build_launcher(kernel).metadata, metadata)
@@ -54,6 +55,8 @@ class SignatureTests(unittest.TestCase):
         changed._ast.args.args[0].annotation = ast.parse('fr.f64', mode='eval').body
         self.assertEqual(changed.signature[0].abi, 'f64')
         self.assertEqual(kernel.signature[0].abi, 'f32')
+        self.assertEqual(changed.metadata.arguments[0].abi, 'f64')
+        self.assertEqual(kernel.metadata.arguments[0].abi, 'f32')
         with self.assertRaisesRegex(fr.CompileError, 'unsupported_body_call'):
             fr.compile(kernel, verify=False)
 
@@ -67,6 +70,22 @@ class SignatureTests(unittest.TestCase):
         ''')
         with self.assertRaisesRegex(fr.CompileError, 'arbitrary Python'):
             _ = kernel.signature
+
+    def test_output_declarations_and_legacy_metadata(self):
+        kernel = self.kernel('''
+            T = fr.global_mem((4, 4), fr.f32)
+            @kernel_global(outputs=("dst",))
+            def test(src: T, dst: T, N: fr.index):
+                pass
+        ''')
+        self.assertEqual(kernel.metadata.outputs, ('dst',))
+        legacy = kernel.metadata.to_dict()
+        legacy.pop('outputs')
+        self.assertEqual(KernelMetadata.from_dict(legacy).outputs, ())
+        for outputs in (('unknown',), ('N',), ('dst', 'dst')):
+            kernel.options['outputs'] = outputs
+            with self.subTest(outputs=outputs), self.assertRaisesRegex(ValueError, 'global buffer'):
+                _ = kernel.metadata
 
     def test_launcher_preserves_scalar_order_and_types(self):
         kernel = self.kernel('''

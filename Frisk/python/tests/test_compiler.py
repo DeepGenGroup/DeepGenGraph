@@ -4,6 +4,7 @@ from copy import copy
 import json
 from pathlib import Path
 import runpy
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -77,6 +78,78 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertIsNone(reopened.llvm_ir)
         self.assertIsNone(reopened.hsaco)
 
+    def test_direct_compile_and_relocated_bundle_resume_without_frontend(self):
+        with patch.object(compiler, '_invoke', side_effect=self.invoke), \
+             patch('frisk.runtime._torch', side_effect=AssertionError('compile imported torch')):
+            llvm = self.kernel[dict(stage='compile', compiler=self.tool, output_dir=self.directory)]()
+        self.assertIsInstance(llvm, Path)
+        compiled = CompiledKernel.load(llvm.parent)
+        self.assertEqual(compiled.completed_stage, 'llvm')
+        self.assertTrue(compiled.llvm_ir.is_file())
+        self.assertTrue((compiled.directory / 'GenHsaco.sh').is_file())
+        manifest = json.loads((compiled.directory / 'build.json').read_text())
+        self.assertEqual(manifest['pipeline'], PipelineConfig.load(self.kernel.options['pipeline']).to_dict())
+        self.assertTrue(all(not Path(p).is_absolute() for p in manifest['artifacts'].values()))
+        for legacy in (False, True):
+            if legacy:
+                manifest['artifacts'] = {k: str(compiled.directory / v)
+                                         for k, v in manifest['artifacts'].items()}
+                (compiled.directory / 'build.json').write_text(json.dumps(manifest))
+            moved = self.directory / ('legacy' if legacy else 'moved')
+            shutil.copytree(compiled.directory, moved)
+            reopened = CompiledKernel.load(moved)
+            self.assertEqual(reopened.llvm_ir, moved / 'kernel.ll')
+            self.commands.clear()
+            with patch.object(compiler, '_invoke', side_effect=self.invoke), \
+                 patch.object(compiler, 'graphir_to_llvmir', side_effect=AssertionError('FriskExe')):
+                compiler.llvmir_to_binary(reopened, codegen=self.tool)
+            self.assertEqual(len(self.commands), 1)
+            self.assertEqual(self.commands[0][0][0], 'bash')
+            self.assertEqual(reopened.hsaco, moved / 'kernel.hsaco')
+
+    def test_new_execution_stages_validate_options_and_missing_binary(self):
+        for options in ({'stage': 'invalid'}, {'stage': 'run'},
+                        {'stage': 'compile', 'hsaco': 'ignored.hsaco'}):
+            with self.subTest(options=options), self.assertRaises(ValueError), \
+                 patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')):
+                self.kernel(**options)
+        compiled = self.graph()
+        compiled.skip_reasons.append('toolchain unavailable')
+        with patch('frisk.compile_kernel', return_value=compiled), \
+             self.assertRaisesRegex(compiler.KernelBuildError, 'toolchain unavailable'):
+            self.kernel(stage='compile-run')
+
+    def test_call_pipeline_overrides_decorator_default(self):
+        pipeline = {'options': {'qk-tile': 16}}
+        with patch.object(compiler, '_invoke', side_effect=self.invoke):
+            llvm = self.kernel(stage='compile', compiler=self.tool,
+                                output_dir=self.directory, pipeline=pipeline)
+        self.assertEqual(json.loads((llvm.parent / 'build.json').read_text())['pipeline'],
+                         PipelineConfig.load(pipeline).to_dict())
+
+    def test_bracket_options_are_independent_and_do_not_compile_until_called(self):
+        options = dict(stage='compile', compiler=self.tool, output_dir=self.directory)
+        with patch('frisk.compile_kernel', side_effect=AssertionError('eager compilation')):
+            invoke = self.kernel[options]
+            run = self.kernel[dict(stage='run', hsacopath='missing.hsaco')]
+        options['stage'] = 'run'
+        with patch.object(compiler, '_invoke', side_effect=self.invoke):
+            llvm = invoke(None, None, None, None, 17, 11)
+        self.assertEqual(CompiledKernel.load(llvm.parent).completed_stage, 'llvm')
+        with self.assertRaisesRegex(RuntimeError, 'successful'):
+            invoke.benchmark(lambda: None)
+        with self.assertRaises(compiler.KernelBuildError):
+            run()
+        for invalid in ('compile', (1, 32, 1), {'grid': (1, 32, 1)}, {'stgae': 'compile'},
+                        {'stage': 'run', 'metadata': 'metadata.json'}):
+            with self.subTest(invalid=invalid), self.assertRaises(TypeError):
+                self.kernel[invalid]
+        with self.assertRaisesRegex(TypeError, 'duplicate'):
+            invoke(stage='compile-run')
+        with self.assertRaisesRegex(ValueError, 'only one'):
+            self.kernel[dict(stage='run', hsaco='a', hsacopath='b')]()
+
+
     def test_pipeline_rejects_routing_geometry_and_malformed_values(self):
         for data in ({'options': {'output': 'elsewhere'}}, {'options': {'threads': 64}},
                      {'options': {'math': []}}, {'unknown': {}}, {'options': []},
@@ -120,47 +193,6 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertTrue(all(x['math'] == 'approx' for x in options))
         with self.assertRaisesRegex(ValueError, 'nonempty'):
             list(autotune({'options': {'qk-tile': []}})(copy(self.kernel)).autotune.configs())
-
-    def test_example_skips_launch_without_binary_and_without_hip(self):
-        compiled = self.graph()
-        compiled.skip_reasons.append('binary unavailable')
-        with patch('frisk.compile_kernel', return_value=compiled), \
-             patch('frisk.runtime.hip_available') as probe:
-            report = self.example['run'](stage='launch', q_len=17, kv_len=11)
-        probe.assert_not_called()
-        self.assertIn('launch skipped: no binary was generated', report['skip_reasons'])
-        compiled.hsaco = self.directory / 'fake.hsaco'
-        compiled.completed_stage = 'hsaco'
-        with patch('frisk.compile_kernel', return_value=compiled), \
-             patch('frisk.runtime.hip_available', return_value=(False, 'no GPU')):
-            report = self.example['run'](stage='launch', q_len=17, kv_len=11)
-        self.assertIn('launch skipped: no GPU', report['skip_reasons'])
-
-    def test_example_tuning_without_gpu_does_not_select_winner(self):
-        report = self.example['run'](stage='graph_ir', q_len=17, kv_len=11,
-                                    output_dir=self.directory,
-                                    tune_space={'options': {'qk-tile': [32, 64]}})
-        self.assertEqual(len(report['candidates']), 2)
-        self.assertIsNone(report['best_directory'])
-
-    def test_tuning_selects_only_passing_runs_and_records_failures(self):
-        tune = self.example['_tune']
-        results = [RuntimeError('compile failed'),
-                   {'passed': True, 'kernel_median_ms': 2.0, 'directory': 'slower'},
-                   {'passed': False, 'kernel_median_ms': 0.1, 'directory': 'wrong'},
-                   {'passed': True, 'kernel_median_ms': 1.0, 'directory': 'best'}]
-        with patch.dict(tune.__globals__, run=lambda **kwargs: next_result(results)):
-            report = tune({'output_dir': self.directory, 'pipeline': None,
-                           'tune_space': {'options': {'qk-tile': [16, 32, 64, 128]}}})
-        self.assertEqual(report['best_directory'], 'best')
-        self.assertEqual(report['candidates'][0]['error'], 'compile failed')
-
-
-def next_result(results):
-    result = results.pop(0)
-    if isinstance(result, Exception):
-        raise result
-    return result
 
 
 if __name__ == '__main__':

@@ -40,6 +40,7 @@ class BuildTests(unittest.TestCase):
             with patch.object(compiler, '_invoke', side_effect=invoke):
                 compiled = compiler.compile_kernel(self.example['Attn_p2'], stage='hsaco',
                     output_dir=directory, compiler=tool, codegen=codegen, opt_level=2,
+                    pipeline={},
                     env={'GPU_ARCH': 'gfx936', 'FRISK_GM_TO_SHM_MODE': 'async'})
                 second = compiler.compile_kernel(self.example['Attn_p2'], stage='block_ir',
                     output_dir=directory, compiler=tool)
@@ -70,16 +71,19 @@ class BuildTests(unittest.TestCase):
 
     def test_example_compile_only_and_argument_validation(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.example['run'](stage='graph_ir', q_len=17, kv_len=11, output_dir=directory)
-            self.assertEqual(result['grid'], [1, 32, 1])
-            self.assertEqual(result['block'], [256, 1, 1])
-            self.assertNotIn('hsaco', result['artifacts'])
-            self.assertTrue(Path(result['artifacts']['graph_ir']).is_file())
+            built = compiler.ast_to_graphir(compiler.parse_and_get_ast(self.example['Attn_p2']),
+                                           output_dir=directory)
+            built.llvm_ir = built.directory / 'kernel.ll'
+            built.llvm_ir.write_text('artifact')
+            with patch('frisk.compile_kernel', return_value=built) as compile_, \
+                 patch.object(runtime, 'require_hip', side_effect=AssertionError('compile requires no GPU')):
+                result = self.example['run'](['--stage', 'compile', '--q-len', '17', '--kv-len', '11'])
+            self.assertEqual(result, built.llvm_ir)
+            self.assertEqual(compile_.call_args.kwargs['stage'], 'llvm')
         with self.assertRaisesRegex(ValueError, 'positive signed i64'):
-            self.example['run'](q_len=0, stage='graph_ir')
+            self.example['run'](['--q-len', '0', '--stage', 'compile'])
         with self.assertRaisesRegex(ValueError, 'stage'):
             compiler.compile_kernel(self.example['Attn_p2'], stage='unknown')
-
 
     def test_noncausal_report_for_rectangular_and_tail_shapes(self):
         import json
@@ -197,6 +201,108 @@ class RuntimeTests(unittest.TestCase):
         k.contiguous = False
         with self.assertRaisesRegex(ValueError, 'shape/strides'):
             launcher.bind(q, k, v, out, 17, 11)
+
+    def test_callable_kernel_builds_and_runs_without_metadata_file(self):
+        from frisk import load_kernel
+        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        metadata = compiler.parse_and_get_ast(kernel).metadata
+        metadata.write(self.hsaco.parent / 'metadata.json')
+        compiled = load_kernel(self.hsaco)
+        q, k, v, out = self.inputs
+        commands = []
+        def invoke(command, directory, log_name, timeout, env):
+            commands.append(command)
+            output = next((str(x).removeprefix('--output=') for x in command
+                           if str(x).startswith('--output=')), command[-1])
+            Path(output).write_text('artifact')
+        with patch.object(compiler, '_invoke', side_effect=invoke):
+            result = kernel[dict(stage="compile-run", compiler=self.hsaco, codegen=self.hsaco,
+                                output_dir=self.hsaco.parent)](q, k, v, out, qLen=17, kvLen=11)
+        self.assertIs(result, out)
+        built = compiler.CompiledKernel.load(Path(commands[-1][-1]).parent)
+        self.assertEqual(len(commands), 3)  # graph -> block -> LLVM -> HSACO
+        self.assertEqual(commands[-1][0], 'bash')
+        self.assertTrue(built.hsaco.is_file())
+        self.assertIsNotNone(built.llvm_ir)
+        self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'])
+        self.events.clear()
+        (self.hsaco.parent / 'metadata.json').unlink()
+        # Run parses the DSL declaration, but never lowers/compiles the body.
+        with patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')), \
+             patch.object(compiler, 'ast_to_graphir', side_effect=AssertionError('must not lower')), \
+             patch.object(compiler, '_invoke', side_effect=AssertionError('must not invoke tools')):
+            offline = kernel[dict(stage='run', hsacopath=self.hsaco)]
+            self.assertIs(offline(q, k, v, out, 17, 11), out)
+            self.assertEqual(kernel.metadata, built.metadata)
+            self.assertIs(offline(q, k, v, out, 17, 11), out)
+            compiled(q, k, v, out, 17, 11)
+        self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'] * 3)
+        self.assertFalse((self.hsaco.parent / 'metadata.json').exists())
+
+    def test_callable_binary_recomputes_dynamic_grid(self):
+        from contextlib import contextmanager
+        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        invoke = kernel[dict(stage='run', hsacopath=self.hsaco)]
+        launches = []
+        @contextmanager
+        def loaded(binary, name, args, grid, block):
+            yield lambda: launches.append((grid, block, args[-2].value, args[-1].value))
+        with patch.object(runtime, 'loaded_hsaco', side_effect=loaded):
+            for q_len, kv_len in ((17, 11), (129, 131), (4100, 4097)):
+                q, k, v, out = [Tensor(length=n) for n in (q_len, kv_len, kv_len, q_len)]
+                invoke(q, k, v, out, q_len, kv_len)
+        self.assertEqual(launches, [([1, 32, 1], [256, 1, 1], 17, 11),
+                                    ([2, 32, 1], [256, 1, 1], 129, 131),
+                                    ([33, 32, 1], [256, 1, 1], 4100, 4097)])
+
+    def test_run_ignores_stale_or_invalid_metadata_file(self):
+        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        path = self.hsaco.parent / 'metadata.json'
+        path.write_text('invalid stale JSON')
+        with patch('frisk.metadata.KernelMetadata.read', side_effect=AssertionError('must not read sidecar')):
+            result = kernel[dict(stage='run', hsacopath=self.hsaco)](*self.inputs, 17, 11)
+        self.assertIs(result, self.inputs[3])
+        self.assertEqual(path.read_text(), 'invalid stale JSON')
+        self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'])
+
+    def test_invocation_benchmark_reuses_last_arguments_without_compiling(self):
+        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        invoke = kernel[dict(stage='run', hsacopath=self.hsaco)]
+        with self.assertRaisesRegex(RuntimeError, 'successful'):
+            invoke.benchmark(lambda: None)
+        q, k, v, out = self.inputs
+        self.assertIs(invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=11), out)
+        def benchmark(baseline, launch, warmup, repeat):
+            self.assertEqual((warmup, repeat), (0, 2))
+            launch()
+            launch()
+            return baseline(), [2.0, 3.0], [1.0, 1.5]
+        self.events.clear()
+        with patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')), \
+             patch.object(runtime, 'benchmark_attention', side_effect=benchmark):
+            self.assertEqual(invoke.benchmark(lambda: 'reference', warmup=0, repeat=2),
+                             ('reference', [2.0, 3.0], [1.0, 1.5]))
+        self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch', 'sync', 'unload'])
+        with self.assertRaises(ValueError):
+            invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=12)
+        with self.assertRaisesRegex(RuntimeError, 'successful'):
+            invoke.benchmark(lambda: None)
+
+    def test_outputs_return_none_single_tensor_or_tuple_in_declared_order(self):
+        from dataclasses import replace
+        from frisk import load_kernel, KernelMetadata
+        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        q, k, v, out = self.inputs
+        for outputs, expected in (((), None), (('O',), out), (('O', 'Q'), (out, q))):
+            with self.subTest(outputs=outputs):
+                metadata = replace(kernel.metadata, outputs=outputs)
+                metadata = KernelMetadata.from_dict(metadata.to_dict())
+                built = load_kernel(self.hsaco, metadata=metadata)
+                actual = built(q, k, v, O=out, qLen=17, kvLen=11)
+                if isinstance(expected, tuple):
+                    self.assertEqual(actual, expected)
+                else:
+                    self.assertIs(actual, expected)
 
     def test_metadata_driven_arbitrary_scalar_argument_order(self):
         from frisk.metadata import KernelArgument, KernelMetadata
