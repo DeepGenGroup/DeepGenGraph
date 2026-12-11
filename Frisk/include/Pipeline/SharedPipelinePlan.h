@@ -13,17 +13,17 @@ namespace mlir::pipeline {
 // Storage-only contracts, independent of issue order. Shared streams carry
 // [member, member count, slot count, slot]. Cross-iteration storage carries
 // [slot count, slot]; its current one-slot policy requires last-reader release.
-inline constexpr StringLiteral sharedBufferPlanAttr = "frisk.shared_buffer_plan";
-inline constexpr StringLiteral crossIterationBufferAttr = "frisk.cross_iteration_buffer";
-inline constexpr StringLiteral sharedPipelinePlanAttr = "frisk.shared_pipeline_plan";
+inline constexpr StringLiteral sharedBufferPlanAttr = "weft.shared_buffer_plan";
+inline constexpr StringLiteral crossIterationBufferAttr = "weft.cross_iteration_buffer";
+inline constexpr StringLiteral sharedPipelinePlanAttr = "weft.shared_pipeline_plan";
 // Provisional cross-iteration contract, scoped to one outer loop. The loop,
 // opening DMA and overlap-anchor DMA each carry one unit attribute. Readiness
 // is always recovered from the named DMA's task, never from wait proximity.
 // The next address substitutes IV + original step; the first issue substitutes
 // the original lower bound. Physical validation owns guards/task materialization.
-inline constexpr StringLiteral crossIterationPlanAttr = "frisk.cross_iteration_plan";
-inline constexpr StringLiteral crossIterationIssueAttr = "frisk.cross_iteration_issue";
-inline constexpr StringLiteral crossIterationAnchorAttr = "frisk.cross_iteration_anchor";
+inline constexpr StringLiteral crossIterationPlanAttr = "weft.cross_iteration_plan";
+inline constexpr StringLiteral crossIterationIssueAttr = "weft.cross_iteration_issue";
+inline constexpr StringLiteral crossIterationAnchorAttr = "weft.cross_iteration_anchor";
 } // namespace mlir::pipeline
 
 #endif

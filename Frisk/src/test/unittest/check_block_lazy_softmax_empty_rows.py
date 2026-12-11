@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Empty-row lazy softmax: matcher contracts and exported LLVM numerics.
 
-Build FriskExe, FriskGraphOpt and ThreadTilingTest first. The CPU lane model
+Build WeftExe, WeftGraphOpt and ThreadTilingTest first. The CPU lane model
 checks numerical results, DMA readiness and writes, not GPU performance.
 """
 import argparse
@@ -15,27 +15,27 @@ import tempfile
 from check_graph_attention_performance import BUILD, LAZY, ROOT, run
 
 sys.path.insert(0, str(ROOT / 'Frisk/python'))
-from frisk import compile_kernel
+from weft import compile_kernel
 
 
 def contracts(work):
     kernel = runpy.run_path(str(ROOT / 'Frisk/python/examples/mha_attention_causal_dynshape.py'))['Attn_p2']
     compiled = compile_kernel(kernel, output_dir=work, stage='graph_ir')
-    block, _ = run(BUILD / 'test/FriskGraphOpt', compiled.graph_ir.read_text(), '--cse', '--lower-frisk-graph')
+    block, _ = run(BUILD / 'test/WeftGraphOpt', compiled.graph_ir.read_text(), '--cse', '--lower-weft-graph')
     tool = BUILD / 'test/ThreadTilingTest'
-    tiled, _ = run(tool, block, '--frisk-op-fuse=allow-reassociation=true',
-                   '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true')
+    tiled, _ = run(tool, block, '--weft-op-fuse=allow-reassociation=true',
+                   '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true')
     optimized, log = run(tool, tiled, LAZY)
     assert 'scaled-state=5' in log, log
-    assert 'frisk.softmax_rebase_delta' in optimized
+    assert 'weft.softmax_rebase_delta' in optimized
     assert run(tool, optimized, LAZY)[0] == run(tool, optimized)[0]
     # The guard must remain; normal rows still have mass >= 1 after rebasing.
     guard = next(line for line in tiled.splitlines()
-                 if 'frisk.max' in line and 'frisk.softmax_role' not in line)
-    match = re.search(r'(%\w+) = frisk.max (%[\w#]+), (%[\w#]+)(.*)', guard)
+                 if 'weft.max' in line and 'weft.softmax_role' not in line)
+    match = re.search(r'(%\w+) = weft.max (%[\w#]+), (%[\w#]+)(.*)', guard)
     assert match, guard
     name, lhs, rhs, suffix = match.groups()
-    swapped = tiled.replace(guard, f'    {name} = frisk.max {rhs}, {lhs}{suffix.replace("vector<128x1xf32>, f32", "f32, vector<128x1xf32>")}')
+    swapped = tiled.replace(guard, f'    {name} = weft.max {rhs}, {lhs}{suffix.replace("vector<128x1xf32>, f32", "f32, vector<128x1xf32>")}')
     assert 'scaled-state=5' in run(tool, swapped, LAZY)[1]
     one = re.search(r'(%\w+) = arith.constant 1\.000000e\+00 : f32', tiled)
     assert one
@@ -86,7 +86,7 @@ def numerics(work, variants):
             config['options']['lazy-softmax-base'] = mode
             # The model uses the causal examples' standard workgroup mapping.
             compiled = compile_kernel(kernel, output_dir=work, stage='llvm', pipeline=config,
-                                      compiler=ROOT / 'Frisk/build/bin/FriskExe')
+                                      compiler=ROOT / 'Frisk/build/bin/WeftExe')
             log = (compiled.directory / 'block-to-llvm.log').read_text()
             assert ('Block lazy softmax base: scaled-state=5' in log) == (mode == 8)
             exported[mode] = compiled.llvm_ir.read_text()

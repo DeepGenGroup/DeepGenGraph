@@ -10,9 +10,9 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[3]
 TOOL = ROOT / 'build/src/test/ThreadTilingTest'
 LLVM = Path('/data2/xsl/install/bin')
-MAIN = '--frisk-thread-prefetch-paired-lds=distance='
-TAIL = '--frisk-thread-prefetch-paired-lds-tail=distance='
-SOFT = '--frisk-thread-schedule-softmax-fragments=mode='
+MAIN = '--weft-thread-prefetch-paired-lds=distance='
+TAIL = '--weft-thread-prefetch-paired-lds-tail=distance='
+SOFT = '--weft-thread-schedule-softmax-fragments=mode='
 
 
 def run(source, *passes, ok=True):
@@ -34,7 +34,7 @@ def paired(count=8, spacing=128, tail=False, boundary='', align=8, views=False):
              '%seed: vector<4xf32>, %other: index) -> (vector<4xf32>, f32) {',
              '%i = arith.constant 0 : index', '%zero = arith.constant 0.0 : f32']
     for i in range(count):
-        lines += [f'%b{i} = frisk.lds_load %sm[%i] {{alignment = {align} : i64, '
+        lines += [f'%b{i} = weft.lds_load %sm[%i] {{alignment = {align} : i64, '
                   f'byte_offset = {i*spacing} : i64}} : memref<65536xf16, 3> -> vector<4xf16>']
         b = f'%b{i}'
         if views:
@@ -99,7 +99,7 @@ def graph(text):
         match = re.match(r'\s*(%\w+) = (.*)', line)
         if match:
             name, body = match.groups()
-            body = re.sub(r',? frisk\.(?:k_(?:lds|tail)_pair|lds_pair) = \d+ : i64', '', body)
+            body = re.sub(r',? weft\.(?:k_(?:lds|tail)_pair|lds_pair) = \d+ : i64', '', body)
             body = re.sub(r'%\w+', resolve, body)
             values[name] = hashlib.sha256(body.encode()).hexdigest()
             if 'v_mmac_' in body: mmas.append(values[name])
@@ -141,7 +141,7 @@ def export(source):
                                input=p.stdout, text=True, capture_output=True, check=True).stdout
     expected = []
     for line in source.splitlines():
-        if 'frisk.sched_barrier' in line:
+        if 'weft.sched_barrier' in line:
             mask = re.search(r'mask = (\d+) : i32', line)
             expected.append(int(mask[1]) if mask else 0)
     for ir in (p.stdout, optimized):
@@ -164,17 +164,17 @@ def main():
                     result = run(source, option + str(distance))
                     assert graph(result) == graph(source)
                     expected_mask = 1028 if tail else 1030
-                    masks = re.findall(r'frisk.sched_barrier[^\n]*mask = (\d+) : i32', result)
+                    masks = re.findall(r'weft.sched_barrier[^\n]*mask = (\d+) : i32', result)
                     assert masks and set(masks) == {str(expected_mask)}, masks
                     pairs = defaultdict(list)
                     lines = result.splitlines()
                     for n, line in enumerate(lines):
-                        if tag := re.search(r'frisk\.(?:k_(?:lds|tail)_pair|lds_pair) = (\d+)', line):
+                        if tag := re.search(r'weft\.(?:k_(?:lds|tail)_pair|lds_pair) = (\d+)', line):
                             pairs[tag[1]].append(n)
                     assert len(pairs) == count//2, result
                     for positions in pairs.values():
                         assert len(positions) == 2
-                        assert not any('frisk.sched_barrier' in line for line in lines[min(positions):max(positions)])
+                        assert not any('weft.sched_barrier' in line for line in lines[min(positions):max(positions)])
                         names = [re.search(r'(%\w+) =', lines[p])[1] for p in positions]
                         use = min(n for n, line in enumerate(lines) if 'v_mmac_' in line and
                                   any(re.search(re.escape(name)+r'[, ]', line) for name in names))
@@ -188,29 +188,29 @@ def main():
         for boundary in ('gpu.barrier', 'func.call @unknown() : () -> ()',
                          'vector.store %a, %sm[%i] : memref<65536xf16, 3>, vector<4xf16>'):
             source = paired(tail=tail, boundary=boundary)
-            assert 'frisk.lds_pair' not in run(source, option+'4')
+            assert 'weft.lds_pair' not in run(source, option+'4')
         for source in (paired(tail=tail, align=4), paired(tail=tail, spacing=0),
                        paired(tail=tail, spacing=3)):
-            assert 'frisk.lds_pair' not in run(source, option+'4')
+            assert 'weft.lds_pair' not in run(source, option+'4')
         protected = paired(tail=tail).replace('-> (vector<4xf32>, f32) {',
                                              '-> (vector<4xf32>, f32) attributes {strictfp} {')
         assert run(protected, option+'4') == run(protected)
         result = run(paired(tail=tail), option+'4')
         run(result, option+'2', ok=False)
-        assert 'frisk.lds_pair' in run(paired(tail=tail, views=True), option+'4')
+        assert 'weft.lds_pair' in run(paired(tail=tail, views=True), option+'4')
         ll = export(result)
-        assert '"frisk.lds_prefetch.' in ll and 'call void @llvm.amdgcn.sched.barrier' in ll
+        assert '"weft.lds_prefetch.' in ll and 'call void @llvm.amdgcn.sched.barrier' in ll
     # Tail must not revisit main pairs and must require a local reduction.
     source = run(paired(), MAIN+'4')
     assert run(source, TAIL+'4') == source
-    assert 'frisk.lds_pair' not in run(paired(), TAIL+'4')
+    assert 'weft.lds_pair' not in run(paired(), TAIL+'4')
 
     for mode in ('fragment', 'pv'):
         for count in (2, 4, 8):
             source = run(softmax(count))
             result = run(source, SOFT+mode)
             assert graph(result) == graph(source)
-            assert result.count('frisk.sched_barrier') == count
+            assert result.count('weft.sched_barrier') == count
             assert result.count('mask = 4 : i32') == count
             assert run(result, SOFT+mode) == result
             if mode == 'pv':
@@ -218,7 +218,7 @@ def main():
                 assert events == ['math.exp2', 'v_mmac_f32'] * count, events
             cases += 1
         ll = export(result)
-        assert '"frisk.softmax_fragments"' in ll
+        assert '"weft.softmax_fragments"' in ll
         for boundary in ('func.call @unknown() : () -> ()',):
             source = softmax(boundary=boundary)
             assert run(source, SOFT+mode) == run(source)
@@ -227,7 +227,7 @@ def main():
                                       f'-> (vector<4xf32>, f32) attributes {{{attribute}}} {{')
             assert run(source, SOFT+mode) == run(source)
         # Known synchronization may stay fixed while pure math is scheduled.
-        assert 'frisk.softmax_fragments' in run(softmax(boundary='gpu.barrier'), SOFT+mode)
+        assert 'weft.softmax_fragments' in run(softmax(boundary='gpu.barrier'), SOFT+mode)
     run(softmax(), SOFT+'bad', ok=False)
     assert run(softmax(), SOFT+'off') == run(softmax())
     run(run(softmax(), SOFT+'pv'), SOFT+'fragment', ok=False)
@@ -244,7 +244,7 @@ def main():
             source = run(softmax(wrapped_sum=True, score=score))
             result = run(source, SOFT+mode)
             assert graph(result) == graph(source), score
-            assert result.count('frisk.sched_barrier') == 4
+            assert result.count('weft.sched_barrier') == 4
             if mode == 'pv':
                 assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
             assert run(result, SOFT+mode) == result
@@ -280,7 +280,7 @@ def main():
             'scf.if %condition {\n      %loaded = scf.if').replace(
             'vector.store %loaded, %sm[%i] : memref<64xf16, 3>, vector<4xf16>',
             'vector.store %loaded, %sm[%i] : memref<64xf16, 3>, vector<4xf16>\n'
-            'gpu.barrier\n      } {frisk.full_tile_io}')
+            'gpu.barrier\n      } {weft.full_tile_io}')
     source = run(dynamic_io())
     result = run(source, SOFT+'pv')
     assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
@@ -290,7 +290,7 @@ def main():
     assert run(result, SOFT+'pv') == result
     export(result)
     for blocked in (dynamic_io(capture=True),
-                    dynamic_io().replace('{frisk.full_tile_io}', ''),
+                    dynamic_io().replace('{weft.full_tile_io}', ''),
                     dynamic_io().replace('gpu.barrier', 'func.call @unknown() : () -> ()'),
                     dynamic_io().replace('%condition = arith.cmpi eq, %i, %i : index',
                         '%tid = gpu.thread_id x\n%condition = arith.cmpi eq, %tid, %i : index')):
@@ -298,7 +298,7 @@ def main():
     # Unknown nested effects, captured moving values and hard guards must
     # not be bypassed; unrecognized collectives keep their original position.
     for source in (checked_tail(capture=True),
-                   checked_tail(boundary='frisk.sched_barrier'),
+                   checked_tail(boundary='weft.sched_barrier'),
                    checked_tail().replace('%v = vector.load',
                        'func.call @unknown() : () -> ()\n        %v = vector.load')):
         assert run(source, SOFT+'pv') == run(source)
@@ -311,51 +311,51 @@ def main():
     for guards in (-1, 1, 2):
         source = softmax(wrapped_sum=True, boundary='gpu.barrier\n'
             '%i = arith.constant 0 : index\n'
-            '%b = frisk.lds_load %sm[%i] {alignment = 8 : i64, byte_offset = 16 : i64} '
+            '%b = weft.lds_load %sm[%i] {alignment = 8 : i64, byte_offset = 16 : i64} '
             ': memref<64xf16, 3> -> vector<4xf16>').replace(
             '%b: vector<4xf16>', '%sm: memref<64xf16, 3>').replace(
             '%p2, %b, %m1', '%p2, %b, %seed')
         interleaved = run(source,
-            f'--frisk-thread-interleave-mma-chains=width=2 guard-group={guards}')
+            f'--weft-thread-interleave-mma-chains=width=2 guard-group={guards}')
         assert re.findall(r'test.id = "(\d+)"', interleaved) == ['0', '2', '1', '3']
-        assert 'frisk.memory_mma_guard' in interleaved
-        assert interleaved.count('mask = 1030 : i32') == interleaved.count('frisk.sched_barrier')
+        assert 'weft.memory_mma_guard' in interleaved
+        assert interleaved.count('mask = 1030 : i32') == interleaved.count('weft.sched_barrier')
         result = run(interleaved, SOFT+'pv')
         assert graph(result) == graph(interleaved)
         assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
-        assert result.count('frisk.memory_mma_guard') == interleaved.count('frisk.memory_mma_guard')
-        assert result.count('mask = 1030 : i32') == interleaved.count('frisk.memory_mma_guard')
+        assert result.count('weft.memory_mma_guard') == interleaved.count('weft.memory_mma_guard')
+        assert result.count('mask = 1030 : i32') == interleaved.count('weft.memory_mma_guard')
         assert result.count('mask = 4 : i32') == 4
         assert result.index('gpu.barrier') < result.index('math.exp2')
-        assert result.index('frisk.lds_load') < result.index('math.exp2')
+        assert result.index('weft.lds_load') < result.index('math.exp2')
         assert run(result, SOFT+'pv') == result
         export(result)
         # Removing the producer's explicit permission restores hard boundaries.
-        opaque = interleaved.replace('frisk.memory_mma_guard, ', '')
+        opaque = interleaved.replace('weft.memory_mma_guard, ', '')
         assert run(opaque, SOFT+'pv') == run(opaque)
         cases += 1
 
-    for boundary in ('frisk.sched_barrier',
-                     'frisk.sched_barrier {frisk.mma_interleave}',
-                     'frisk.sched_barrier {frisk.memory_mma_guard, mask = 8 : i32}',
-                     'frisk.sched_barrier {frisk.memory_mma_guard, mask = 256 : i32}',
-                     'frisk.sched_barrier {frisk.memory_mma_guard, mask = 4095 : i32}',
-                     'frisk.sched_barrier {frisk.memory_mma_guard = false}'):
+    for boundary in ('weft.sched_barrier',
+                     'weft.sched_barrier {weft.mma_interleave}',
+                     'weft.sched_barrier {weft.memory_mma_guard, mask = 8 : i32}',
+                     'weft.sched_barrier {weft.memory_mma_guard, mask = 256 : i32}',
+                     'weft.sched_barrier {weft.memory_mma_guard, mask = 4095 : i32}',
+                     'weft.sched_barrier {weft.memory_mma_guard = false}'):
         source = softmax(boundary=boundary)
         assert run(source, SOFT+'pv') == run(source)
     # Software refinement is explicitly scoped and still protects fixed ops;
     # it supports both old full guards and purpose-specific nonzero masks.
     for mask in (0, 4, 1026, 1028, 1030):
         source = run(softmax(boundary=
-            f'frisk.sched_barrier {{frisk.memory_mma_guard, mask = {mask} : i32}}'))
+            f'weft.sched_barrier {{weft.memory_mma_guard, mask = {mask} : i32}}'))
         result = run(source, SOFT+'pv')
         assert graph(result) == graph(source)
         assert re.findall(r'math.exp2|v_mmac_f32', result) == ['math.exp2', 'v_mmac_f32'] * 4
-        assert result.count('frisk.memory_mma_guard') == 1
+        assert result.count('weft.memory_mma_guard') == 1
         export(result)
         cases += 1
     # Refinement still cannot cross unknown effects, even with scoped guards.
-    source = softmax(boundary='frisk.sched_barrier {frisk.memory_mma_guard}\n'
+    source = softmax(boundary='weft.sched_barrier {weft.memory_mma_guard}\n'
                              'func.call @unknown() : () -> ()')
     assert run(source, SOFT+'pv') == run(source)
     legacy = ROOT / 'build/src/test/LegacyLLVMExportTest'

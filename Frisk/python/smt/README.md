@@ -1,6 +1,6 @@
-# Frisk Fragment CP-SAT 调度框架
+# Weft Fragment CP-SAT 调度框架
 
-MyTest 在 `ConvertFriskBaseToFragmentIR` 和累加器融合之后、`ConvertFragmentToThreadIR` 之前交换 JSON。
+MyTest 在 `ConvertWeftBaseToFragmentIR` 和累加器融合之后、`ConvertFragmentToThreadIR` 之前交换 JSON。
 此时 LowerInfo/shared layout 已确定，寄存器 fragment 与真实 SHM 访问已经分离：
 
 ```text
@@ -29,7 +29,7 @@ MyTest：重新验证方案 → 同迭代移动，或 PipelineSchedule 展开与
 构建与测试（仓库根目录）：
 
 ```bash
-cmake --build 3rd/deepgengraph/build --target MyTest FriskScheduleJSONTest -j2
+cmake --build 3rd/deepgengraph/build --target MyTest WeftScheduleJSONTest -j2
 python -m unittest discover -s python/smt -v
 ```
 
@@ -62,7 +62,7 @@ python python/smt/run_pipeline.py /path/to/input.mlir \
 支持 `--loop`、`--mytest`，以及求解器的 `--costs`、`--scale-work`、`--max-stages`、
 `--max-slots`、`--lds-budget`、`--dma-capacity`、`--shm-check`、`--workers`、`--seed`。
 `--provenance` 读取 baseline 的完整 MyTest 参数和环境；`--` 后的额外参数追加到其后。
-未指定 provenance 时继承当前环境；`FRISK_GM_TO_SHM_MODE` 未设置时使用 `async`。
+未指定 provenance 时继承当前环境；`WEFT_GM_TO_SHM_MODE` 未设置时使用 `async`。
 `--cpsat-*` 流程控制参数由脚本管理，不接受透传。
 
 默认每次创建 `generated_ir/cpsat_runs/run-*`；显式 `--work-dir` 必须是新目录，避免误用旧产物。
@@ -104,9 +104,9 @@ MyTest 的 CP-SAT 路径自动完整展开所选 mainloop 内所有静态 affine
 mainloop。不再使用 16 次或 2048 新增操作阈值；动态/不支持的内层循环明确报错。
 展开保留 SSA iter_args/yield 依赖，在克隆模块上完成，导出/导入重复同样准备并校验 fingerprint。
 `--unroll-max-trip-count` / `--unroll-max-expanded-ops` 仅保留旧 Base bridge 的兼容语义，
-不会限制 MyTest Fragment 路径。独立 `FriskScheduleJSONTest --fragment` 可测试 Fragment 输入。
+不会限制 MyTest Fragment 路径。独立 `WeftScheduleJSONTest --fragment` 可测试 Fragment 输入。
 
-CP-SAT 路径屏蔽 AutoPipeline、FriskFragIRReorder、
+CP-SAT 路径屏蔽 AutoPipeline、WeftFragIRReorder、
 ScheduleAsyncCopies，以及后续 V 双缓冲、cross-BN、QK/PV interleave、LDS/fragment/packet
 prefetch、Softmax fragment schedule、LazySoftmaxBase、局部归约/延迟 lane sum 重组、
 寄存器 math-consumer 重排、IRDeepOptimize 的 reorder、LLVM cleanup/O3 和全局 barrier 优化。
@@ -200,11 +200,11 @@ MyTest 会产生诊断文件，建议在独立工作目录运行。
 repo="$PWD"
 mytest="$repo/3rd/deepgengraph/build/test/MyTest"
 input="$repo/python/smt/baselines/noncausal/input.mlir"
-mkdir -p /tmp/frisk-cpsat-demo
-cd /tmp/frisk-cpsat-demo
+mkdir -p /tmp/weft-cpsat-demo
+cd /tmp/weft-cpsat-demo
 
 # 1. 导出到 problem.json，保存原始顺序，停在 Fragment 阶段。
-FRISK_GM_TO_SHM_MODE=async FRISK_GM_TO_SHM_ALIGNMENT=16 \
+WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
   "$mytest" "$input" 0 unused.ll \
   --cpsat-export=problem.json --cpsat-baseline=baseline.json \
   --cpsat-dump-ir=base.mlir --cpsat-stop-after=1
@@ -214,7 +214,7 @@ python "$repo/python/smt/cpsat_scheduler.py" problem.json -o schedule.json \
   --mode intra --time-limit 15
 
 # 3. 用相同输入、环境和调优参数重跑前半段，导入后继续 lowering。
-FRISK_GM_TO_SHM_MODE=async FRISK_GM_TO_SHM_ALIGNMENT=16 \
+WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
   "$mytest" "$input" 0 kernel.ll --cpsat-import=schedule.json
 ```
 
@@ -241,7 +241,7 @@ python "$repo/python/smt/cpsat_scheduler.py" problem.json -o pipeline.json \
 `examples/prefetch.mlir` 提供一个可直接演示双缓冲的 Base-IR 小循环，在仓库根目录运行：
 
 ```bash
-bridge=3rd/deepgengraph/build/lib/Pipeline/FriskScheduleJSONTest
+bridge=3rd/deepgengraph/build/lib/Pipeline/WeftScheduleJSONTest
 "$bridge" python/smt/examples/prefetch.mlir --export=/tmp/prefetch.problem.json
 python python/smt/cpsat_scheduler.py /tmp/prefetch.problem.json \
   -o /tmp/prefetch.schedule.json --mode pipeline
@@ -254,9 +254,9 @@ mainloop 自动选择唯一最外层、包含 copy/GEMM 的 affine loop。可在
 歧义时会列出候选并报错，不随意选循环。一次导入只处理一个 loop。
 启用 JSON 路径会跳过前面的 AutoPipeline，防止先展开再调度；输入及配置必须保持一致。
 
-导出点位于 `ConvertFriskBaseToFragmentIR` 之后。启用 CP-SAT 且未设置
-`FRISK_GM_TO_SHM_MODE` 时默认使用 `async`，将可转换的 GM→SHM copy 变为
-`frisk.async_copy_gm_to_shm` + `frisk.wait_buffer_ready`。
+导出点位于 `ConvertWeftBaseToFragmentIR` 之后。启用 CP-SAT 且未设置
+`WEFT_GM_TO_SHM_MODE` 时默认使用 `async`，将可转换的 GM→SHM copy 变为
+`weft.async_copy_gm_to_shm` + `weft.wait_buffer_ready`。
 显式选择 `legacy` 会保留同步 copy；选择 `sync` 时在导出前降回同步 copy，
 求解器按同步占用处理，不假设它能异步重叠。无法提升的 copy 仍按同步 op 建模。
 `dma_summary` 区分直接调度的 DMA/wait 与嵌套 region 内的 DMA/wait；后者仍为原子 fence 的内部实现。
@@ -353,7 +353,7 @@ Python 在每个候选方案上重新计算 `begin = stage(writer)*N + order(wri
 生命周期使用离散 op 顺序，不会因为估计耗时或虚构 idle gap 而提前释放内存。
 仓库已有的 C++ `analyzeShmLiveness` 主要分析 `memref.alloc` 及其逻辑/物理访问；
 MyTest Fragment 路径按 `memref.alloc` 的物理类型和访问导出所有权事实；旧 Base bridge 仍支持
-`frisk.alloc_buffer` 和计算 tile，
+`weft.alloc_buffer` 和计算 tile，
 由 Python 随候选顺序重算，后端再对实际 allocation 做自己的 liveness/reuse 分析。
 
 动态大小在指定预算时拒绝求解；无法证明迭代局部、别名/逃逸未知的 buffer 全程保留。
@@ -419,9 +419,9 @@ identity baseline 回读不移动节点；MyTest 的整个 CP-SAT 路径仍屏�
 
 - 非空、step 整除区间的常量 affine loop；所属函数有 `thread_num`，外层为常量 affine loop。
 - 没有 opaque/nested region；常量边界保证集体 barrier 一致执行。
-- 版本化对象为自有静态 SHM `frisk.alloc_buffer` 或 `memref.alloc`，单个完整 tile 的异步 DMA 写者、唯一局部 wait、直接消费者，无视图或逃逸，源内存不可变。
+- 版本化对象为自有静态 SHM `weft.alloc_buffer` 或 `memref.alloc`，单个完整 tile 的异步 DMA 写者、唯一局部 wait、直接消费者，无视图或逃逸，源内存不可变。
 - 非版本化可变数据、loop carrier 和计算保持在最后 stage。
-- 支持普通 SSA yield 的多 carrier；旧 destination-style `frisk.copy ... to iter_arg` 限单 carrier。
+- 支持普通 SSA yield 的多 carrier；旧 destination-style `weft.copy ... to iter_arg` 限单 carrier。
 - 空循环、动态边界或复杂别名仍可用 intra；跨迭代会说明原因并拒绝。
 
 Fragment 全展开后仍需通过跨迭代合法性、buffer 版本和预算检查；能重排不代表必然能

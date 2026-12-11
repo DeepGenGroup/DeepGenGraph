@@ -21,7 +21,7 @@ def source(stages):
 
 
 def physical_allocations(text):
-    return re.sub(r'frisk\.alloc_buffer \{[^}]*\} -> (memref<[^\n]+>)',
+    return re.sub(r'weft\.alloc_buffer \{[^}]*\} -> (memref<[^\n]+>)',
                   r'memref.alloc() alignment = 4 : \1', text)
 
 
@@ -29,10 +29,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pipeline-shm-") as directory:
         work = Path(directory)
         for stages in (2, 3, 4):
-            pipelined, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source(stages))
+            pipelined, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], source(stages))
             assert "skipped" not in err, err
             physical = physical_allocations(pipelined)
-            _, report = run([TOOL, "--frisk-analyze-shm-liveness"], physical)
+            _, report = run([TOOL, "--weft-analyze-shm-liveness"], physical)
             assert "skipped:" not in report, report
             assert report.count("async across iterations") == 2 * stages, report
             reused, report = run([TOOL, "--test-shm-reuse", "--verify-each"], physical)
@@ -47,11 +47,11 @@ def main():
 
             # Removing any exit-slot completion must make at least one buffer
             # ineligible; the proof must not infer completion just from a marker.
-            drains = list(re.finditer(r'^    frisk.wait_buffer_ready[^\n]+$', physical, re.M))
+            drains = list(re.finditer(r'^    weft.wait_buffer_ready[^\n]+$', physical, re.M))
             assert len(drains) == 2 * (stages - 1), physical
             for drain in drains:
                 missing = physical[:drain.start()] + physical[drain.end():]
-                _, report = run([TOOL, "--frisk-analyze-shm-liveness"], missing)
+                _, report = run([TOOL, "--weft-analyze-shm-liveness"], missing)
                 assert "skipped: async task" in report, report
             # A late prefix read really overlaps the FIFO lifetime.
             late = physical.replace("    return ",

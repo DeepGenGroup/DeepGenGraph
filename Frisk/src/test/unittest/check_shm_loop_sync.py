@@ -20,7 +20,7 @@ def fixtures():
         for name, body, expected in [
             ('publication_only', f'{write} gpu.barrier {read}', 2),
             ('matrix_read', f'''{write} gpu.barrier
-              %v = frisk.read_matrix_from_shm %a[%c0] {{
+              %v = weft.read_matrix_from_shm %a[%c0] {{
                 m = 32 : i64, n = 8 : i64, element_bit_width = 32 : i64
               }} : memref<128xf32, 3> -> vector<4xi32>''', 2),
             ('existing_tail', f'{write} gpu.barrier {read} gpu.barrier', 2),
@@ -48,7 +48,7 @@ def fixtures():
     # Exercise the real integration even when no storage can be pooled.
     source = kernel(f'{alloc} affine.for %i = 0 to 4 {{ '
                     f'{write} gpu.barrier {read} }} return %x : f32')
-    ir, _ = run(source, 'lower-frisk-fragments')
+    ir, _ = run(source, 'lower-weft-fragments')
     assert ir.count('gpu.barrier') == 2, ir
     print('PASS divergent scopes and single-allocation lowering integration')
 

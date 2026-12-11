@@ -35,7 +35,7 @@ def main():
             result = subprocess.run(
                 [tool, f"--input={source}", f"--input_ir={input_ir}",
                  "--dma-export=asm128"], cwd=directory,
-                env={**os.environ, "FRISK_GM_TO_SHM_MODE": "legacy"},
+                env={**os.environ, "WEFT_GM_TO_SHM_MODE": "legacy"},
                 capture_output=True, text=True, timeout=30)
             assert result.returncode == 1, (name, result.stderr)
             assert diagnostic in result.stderr, (name, result.stderr)
@@ -45,16 +45,16 @@ def main():
             layouts = (layout,) * 3 if isinstance(layout, str) else layout
             args = ", ".join(f"%arg{i}: memref<{shape}>" for i, shape in enumerate(layouts))
             check(name, f"module {{ func.func @Attn_p2({args}) attributes "
-                  "{frisk.attention_tiles = array<i64: 32>} { return } }\n",
-                  "frisk.block_ir", accepted if dense else rejected)
+                  "{weft.attention_tiles = array<i64: 32>} { return } }\n",
+                  "weft.block_ir", accepted if dense else rejected)
         check("standalone-graph-kernel", """
 module {
   deepgengraph.kernel @Attn_p2(%q: tensor<2x8xf16>, %k: tensor<2x4xf16>, %v: tensor<2x2xf16>)
-      -> tensor<2x8xf16> attributes {frisk.attention_tiles = array<i64: 32>} {
+      -> tensor<2x8xf16> attributes {weft.attention_tiles = array<i64: 32>} {
     deepgengraph.return %q : tensor<2x8xf16>
   }
 }
-""", "frisk.graph_ir", accepted)
+""", "weft.graph_ir", accepted)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ def main():
     args = parser.parse_args()
     tool = args.mytest.resolve()
     fixtures = Path(__file__).resolve().parent
-    env = {**os.environ, "FRISK_GM_TO_SHM_MODE": "async",
-           "FRISK_GM_TO_SHM_ALIGNMENT": "16"}
+    env = {**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
+           "WEFT_GM_TO_SHM_ALIGNMENT": "16"}
     with tempfile.TemporaryDirectory(prefix="attention-kpack-") as directory:
         work = Path(directory)
 
@@ -43,7 +43,7 @@ def main():
             proc, output = compile_ir(f"bk{bk}", generate_ir(TEMPLATE.read_text(),128,128,bk,softmax="legacy")[0])
             assert proc.returncode == 0, proc.stdout[-5000:]
             assert not re.search(r"error:|Assertion .*failed|LLVM ERROR", proc.stdout), proc.stdout[-5000:]
-            match = re.search(r"frisk.attention_tiled = array<i64: (\d+), (\d+)>", proc.stdout)
+            match = re.search(r"weft.attention_tiled = array<i64: (\d+), (\d+)>", proc.stdout)
             assert match, "Missing effective block tiling attribute"
             qk, vo = map(int, match.groups())
             assert qk == vo == bk*2
@@ -58,8 +58,8 @@ def main():
         source = generate_ir(TEMPLATE.read_text(),128,128,16,softmax="legacy")[0]
         for name, hints in (("invalid-qk", "24, 16"), ("invalid-vo", "16, 256"),
                             ("negative-hint", "-1, 16")):
-            text = source.replace("frisk.attention_tiles = array<i64: 16, 16>",
-                                  f"frisk.attention_tiles = array<i64: {hints}>")
+            text = source.replace("weft.attention_tiles = array<i64: 16, 16>",
+                                  f"weft.attention_tiles = array<i64: {hints}>")
             proc, output = compile_ir(name, text)
             assert proc.returncode == 1 and "tiles" in proc.stdout, proc.stdout[-5000:]
             assert not output.exists(), "Invalid hint reached LLVM export"

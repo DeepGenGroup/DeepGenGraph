@@ -11,7 +11,7 @@ namespace mlir {
 class AnalysisManager;
 class Liveness;
 class Pass;
-namespace frisk {
+namespace weft {
 
 /// Target-independent, per-thread SSA estimates in 32-bit words. dataWords
 /// charges the surviving originating scalar slots (subword slots stay unpacked);
@@ -104,6 +104,6 @@ void dumpRegisterPressure(const RegisterPressureResult &result,
                           unsigned top = 8, bool allPoints = false);
 std::unique_ptr<Pass> createAnalyzeRegisterPressurePass(StringRef stage = "");
 
-} // namespace frisk
+} // namespace weft
 } // namespace mlir
 #endif

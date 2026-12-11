@@ -33,7 +33,7 @@ def check_abi_contracts():
         %v: memref<2x3x?x8xf16, strided<[?, ?, 8, 1]>, 1>,
         %o: memref<2x3x?x8xf16, strided<[?, ?, 8, 1]>, 1>,
         %queries: index, %keys: index)
-        attributes {thread_num = 64 : i32, frisk.seq_len_args = array<i64: 4, 5, 5, 4>} {
+        attributes {thread_num = 64 : i32, weft.seq_len_args = array<i64: 4, 5, 5, 4>} {
         %zero = arith.constant 0 : index
         %one = arith.constant 1 : index
         %head = arith.constant 2 : index
@@ -47,7 +47,7 @@ def check_abi_contracts():
     }'''
     cases = [
         ('valid renamed lengths', source, None),
-        ('missing binding', source.replace(', frisk.seq_len_args = array<i64: 4, 5, 5, 4>', ''),
+        ('missing binding', source.replace(', weft.seq_len_args = array<i64: 4, 5, 5, 4>', ''),
          'dynamic attention ABI requires Q/K/V/O'),
         ('wrong binding', source.replace('4, 5, 5, 4', '4, 4, 4, 4'),
          'dynamic attention ABI requires Q/K/V/O'),
@@ -82,9 +82,9 @@ def check_partial_packet():
         %c1 = arith.constant 1 : index
         %c4 = arith.constant 4 : index
         %other = arith.constant -7.0 : f16
-        %mask = frisk.mem_mask(%c0, %c0, %c1, %c4) : tensor<1x4xi1>
+        %mask = weft.mem_mask(%c0, %c0, %c1, %c4) : tensor<1x4xi1>
         %scratch = memref.alloca() : memref<4xf16>
-        frisk.masked_io(%x, %mask, %c0, %c0 other %other)
+        weft.masked_io(%x, %mask, %c0, %c0 other %other)
             : (memref<1x?xf16, 1>, tensor<1x4xi1>, index, index, f16) -> () {
           %packet = vector.load %x[%c0, %c0] : memref<1x?xf16, 1>, vector<4xf16>
           vector.store %packet, %scratch[%c0] : memref<4xf16>, vector<4xf16>

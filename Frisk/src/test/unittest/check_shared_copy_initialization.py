@@ -94,12 +94,12 @@ def check(text):
 def main():
     test_dir = Path(__file__).resolve().parent
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else test_dir.parent / "build/test/MyTest"
-    source = (test_dir / "test_friskBaseDebug.mlir").read_text()
+    source = (test_dir / "test_weftBaseDebug.mlir").read_text()
     no_fill = "\n".join(line for line in source.splitlines()
                         if "%pvWeights_fill =" not in line).replace("%pvWeights_fill,", "%pvWeights_copied,")
     live = "\n".join(line for line in no_fill.splitlines()
                      if "%qkmerAcc_filled =" not in line).replace("%qkmerAcc_filled", "%19")
-    with tempfile.TemporaryDirectory(prefix="frisk-shared-copy-") as temp:
+    with tempfile.TemporaryDirectory(prefix="weft-shared-copy-") as temp:
         work = Path(temp)
         for name, ir in {"debug_fill": source, "real_qk_weights": no_fill,
                          "real_qk_and_denominator": live}.items():

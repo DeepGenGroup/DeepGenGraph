@@ -1,7 +1,7 @@
 ; Timing-control variant: eight s_nop 7 instructions before and after each MMAC.
 ; Only instruction spacing differs from test_mmac_accumulate.ll.
 ; The padding is deliberately conservative for diagnosis, not a measured ISA latency.
-; DCU diagnostic independent of Frisk layouts, shared memory and K loops.
+; DCU diagnostic independent of Weft layouts, shared memory and K loops.
 ; Use the existing HsacoLauncher and GenHsaco.sh with this explicit input path.
 ; Expected f16 output, all dimensions:
 ;   seqLen=0:   one MMA,        16 * half(0.3)      = 4.80078125

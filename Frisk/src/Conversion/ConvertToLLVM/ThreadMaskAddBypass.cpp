@@ -15,7 +15,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 #define GEN_PASS_DECL_THREADMASKADDBYPASS
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
@@ -220,7 +220,7 @@ struct Candidate {
       for (auto add : adds) types.push_back(add.getType());
       auto replacement = b.create<scf::IfOp>(source->getLoc(), types, condition, true);
       replacement->setAttrs(source->getAttrs());
-      replacement->setAttr("frisk.mask_add_bypass", b.getUnitAttr());
+      replacement->setAttr("weft.mask_add_bypass", b.getUnitAttr());
       replacement.getThenRegion().takeBody(branch.getThenRegion());
       replacement.getElseRegion().takeBody(branch.getElseRegion());
       auto clearYield = clearOnTrue ? replacement.thenYield() : replacement.elseYield();
@@ -255,7 +255,7 @@ struct Candidate {
         materialize(b, mask, mapping);
         Value sum = b.clone(*add, mapping)->getResult(0);
         auto result = b.create<arith::SelectOp>(add.getLoc(), cond, score, sum);
-        result->setAttr("frisk.mask_add_bypass", b.getUnitAttr());
+        result->setAttr("weft.mask_add_bypass", b.getUnitAttr());
         add.replaceAllUsesWith(result.getResult());
       }
     }
@@ -287,7 +287,7 @@ class ThreadMaskAddBypassPass : public impl::ThreadMaskAddBypassBase<ThreadMaskA
     // After unrolling, eliminate only its clear-arm +0 operations. Neither
     // unrelated adds nor the original masked-arm arithmetic acquire FP flags.
     function.walk([&](scf::IfOp branch) {
-      if (!branch->hasAttr("frisk.uniform_mask")) return;
+      if (!branch->hasAttr("weft.uniform_mask")) return;
       SmallVector<arith::AddFOp> clearAdds;
       branch.getThenRegion().walk([&](arith::AddFOp add) { clearAdds.push_back(add); });
       unsigned folded = 0;
@@ -300,13 +300,13 @@ class ThreadMaskAddBypassPass : public impl::ThreadMaskAddBypassBase<ThreadMaskA
         add.replaceAllUsesWith(score); add.erase(); ++folded;
       }
       if (folded) {
-        branch->setAttr("frisk.mask_add_bypass", UnitAttr::get(&getContext()));
+        branch->setAttr("weft.mask_add_bypass", UnitAttr::get(&getContext()));
         ++groups; additions += folded;
       }
     });
     SmallVector<Operation *> sources;
     function.walk([&](Operation *op) {
-      if (isa<scf::IfOp, arith::SelectOp>(op) && !op->hasAttr("frisk.mask_add_bypass"))
+      if (isa<scf::IfOp, arith::SelectOp>(op) && !op->hasAttr("weft.mask_add_bypass"))
         sources.push_back(op);
     });
     for (Operation *source : sources) {
@@ -321,4 +321,4 @@ class ThreadMaskAddBypassPass : public impl::ThreadMaskAddBypassBase<ThreadMaskA
 std::unique_ptr<Pass> createThreadMaskAddBypassPass() {
   return std::make_unique<ThreadMaskAddBypassPass>();
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

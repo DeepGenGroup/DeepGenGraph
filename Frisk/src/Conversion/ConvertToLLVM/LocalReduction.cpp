@@ -27,11 +27,11 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 // Marker：标在新生成的指令上，防止被再次匹配。
 // MaxNodes：可处理的链长上限。
-constexpr llvm::StringLiteral Marker = "frisk.local_reduction";
+constexpr llvm::StringLiteral Marker = "weft.local_reduction";
 constexpr unsigned MaxNodes = 2048;
 
 // 归约操作的身份。opcode 或 intrinsic 二选一，operation 是 LocalReductionOptions 的操作位。
@@ -271,4 +271,4 @@ void optimizeLocalReductions(llvm::Module &module, LocalReductionOptions options
   for (auto &function : module)
     if (!function.isDeclaration()) pipeline.run(function, analyses);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

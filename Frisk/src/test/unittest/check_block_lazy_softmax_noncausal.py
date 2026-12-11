@@ -22,8 +22,8 @@ LLVM = Path('/data2/xsl/install/bin')
 def run(args, source=None, ok=True):
     p = subprocess.run(list(map(str, args)), input=source, text=True,
                        capture_output=True, timeout=300,
-                       env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async',
-                            'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                       env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
+                            'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
     assert (p.returncode == 0) == ok, p.stderr[-12000:]
     return p
 
@@ -46,7 +46,7 @@ class CountVotes(LLVMWorkgroupModel):
 
 def main():
     vote = ('func.func @vote(%p: i1) -> i1 { '
-            '%v = frisk.wave_any %p {wave_size = 64 : i64} return %v : i1 }')
+            '%v = weft.wave_any %p {wave_size = 64 : i64} return %v : i1 }')
     assert 'rocdl.ballot' in transform(vote, '--convert-fragment-to-thread')
     transform(vote.replace('64 : i64', '32 : i64'), ok=False)
     with tempfile.TemporaryDirectory(prefix='block-lazy-noncausal-') as tmp:
@@ -68,23 +68,23 @@ def main():
             with log.open('w') as stream:
                 p = subprocess.run(list(map(str, command)), stdout=stream, stderr=stream,
                                    timeout=300, env={**os.environ,
-                                       'FRISK_GM_TO_SHM_MODE': 'async',
-                                       'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                                       'WEFT_GM_TO_SHM_MODE': 'async',
+                                       'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
             diagnostic = log.read_text()
             assert p.returncode == 0, diagnostic[-12000:]
             exports[name] = output.read_text()
             if name != 'off':
                 assert 'Block lazy softmax base: scaled-state=2' in diagnostic, diagnostic[-16000:]
-                block = module_after(diagnostic, '---------- after frisk-block-lazy-softmax-base ---------')
-                assert 'frisk.softmax_rebase_required' in block and 'scf.if' in block
-                assert 'frisk.wave_any' not in block
-                assert 'frisk.block_uniform = false' in block
+                block = module_after(diagnostic, '---------- after weft-block-lazy-softmax-base ---------')
+                assert 'weft.softmax_rebase_required' in block and 'scf.if' in block
+                assert 'weft.wave_any' not in block
+                assert 'weft.block_uniform = false' in block
                 assert 'Thread lazy softmax base:' not in diagnostic
                 assert 'llvm.amdgcn.ballot.i64' in exports[name]
-                scheduled = module_after(diagnostic, '---- after frisk-fragment-scheduling -----')
-                assert 'frisk.wave_any' in scheduled and 'rocdl.ballot' not in scheduled
+                scheduled = module_after(diagnostic, '---- after weft-fragment-scheduling -----')
+                assert 'weft.wave_any' in scheduled and 'rocdl.ballot' not in scheduled
                 if name == 'scheduled':
-                    assert 'frisk.lane_reduce_frag' in scheduled
+                    assert 'weft.lane_reduce_frag' in scheduled
             run([LLVM / 'opt', '-passes=default<O3>,verify', '-disable-output', output])
             print(f'PASS {name}: BlockIR noncausal export and LLVM/O3 verify', flush=True)
 

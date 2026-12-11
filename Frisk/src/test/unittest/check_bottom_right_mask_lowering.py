@@ -26,11 +26,11 @@ def pipe(command, source):
 
 def execute_predicate(lowered):
     # SSA names can repeat in disjoint scopes later in the function.
-    marker = lowered.index('{frisk.causal_mask_relative}')
+    marker = lowered.index('{weft.causal_mask_relative}')
     lowered = lowered[:lowered.index('\n', marker)]
     definitions = dict(re.findall(r'^\s*(' + NAME + r') = (.*)$', lowered, re.M))
     predicate = next(v for v, expr in definitions.items()
-                     if 'frisk.causal_mask_relative' in expr)
+                     if 'weft.causal_mask_relative' in expr)
     local, boundary = re.findall(NAME, definitions[predicate])
     before = re.findall(NAME, definitions[boundary])[0]
     end, col = re.findall(NAME, definitions[before])
@@ -47,7 +47,7 @@ def execute_predicate(lowered):
         assert re.match(r'arith\.(constant|index_cast|cmpi|addi|subi|select)\b', expression), expression
         for dep in re.findall(NAME, expression):
             visit(dep)
-        operations[value] = expression.replace(' {frisk.causal_mask_relative}', '')
+        operations[value] = expression.replace(' {weft.causal_mask_relative}', '')
 
     visit(predicate)
     source = 'module { func.func @predicate(' + ', '.join(v + ': index' for v in leaves) + ') -> i1 {\n'
@@ -85,19 +85,19 @@ def main():
     for typed in (False, True):
         for mode in ('off', 'i32', 'finite'):
             output, _ = legacy.run(SOURCE, mode, typed)
-            assert ('frisk.causal_mask_relative' in output) == (mode != 'off')
-            assert ('frisk.causal_mask_select' in output) == (mode == 'finite')
+            assert ('weft.causal_mask_relative' in output) == (mode != 'off')
+            assert ('weft.causal_mask_select' in output) == (mode == 'finite')
             if mode == 'i32':
                 execute_predicate(output)
         unaligned = SOURCE.replace('affine.for %loopK = 0', 'affine.for %loopK = 1')
         output, _ = legacy.run(unaligned, 'finite', typed)
-        assert 'frisk.causal_mask_relative' not in output
-        assert 'frisk.causal_mask_select' in output
+        assert 'weft.causal_mask_relative' not in output
+        assert 'weft.causal_mask_select' in output
         padded = SOURCE.replace('%25 = arith.select %24,',
             '%pad = arith.cmpi uge, %arg8, %c64 : index\n'
             '%both = arith.ori %24, %pad : i1\n%25 = arith.select %both,')
         output, _ = legacy.run(padded, 'finite', typed)
-        assert 'frisk.causal_mask_select' in output and 'arith.cmpi uge' in output
+        assert 'weft.causal_mask_select' in output and 'arith.cmpi uge' in output
         print('PASS typed=', typed, 'modes, unaligned fallback and padding', flush=True)
 
     # Execute constant-folded block guards; overflowing intervals must never
@@ -107,26 +107,26 @@ def main():
              ((1 << 63)-32, 0, 0, False), (0, (1 << 63)-16, 0, False),
              (-(1 << 63), 0, -1, False))
     for row, col, offset, clear in cases:
-        source = SOURCE.replace('%maskTIle = frisk.mask',
+        source = SOURCE.replace('%maskTIle = weft.mask',
             f'%row = arith.constant {row} : index\n%col = arith.constant {col} : index\n'
-            f'%shift = arith.constant {offset} : index\n%maskTIle = frisk.mask')
+            f'%shift = arith.constant {offset} : index\n%maskTIle = weft.mask')
         source = source.replace('starts = [%0, %loopK]', 'starts = [%row, %col]')
         source = source.replace('arith.addi %arg7, %offset', 'arith.addi %arg7, %shift')
-        output = pipe([legacy.TOOL, '--frisk-block-mask-add-bypass', '--canonicalize', '--verify-each'], source)
-        assert ('frisk.mask starts' not in output) == clear, (row, col, offset)
+        output = pipe([legacy.TOOL, '--weft-block-mask-add-bypass', '--canonicalize', '--verify-each'], source)
+        assert ('weft.mask starts' not in output) == clear, (row, col, offset)
     varying = SOURCE.replace('arith.addi %arg7, %offset', 'arith.addi %arg7, %thread_id_x')
-    output = pipe([legacy.TOOL, '--frisk-block-mask-add-bypass', '--verify-each'], varying)
-    assert 'frisk.mask_add_bypass' not in output, 'nonuniform offset bypassed'
+    output = pipe([legacy.TOOL, '--weft-block-mask-add-bypass', '--verify-each'], varying)
+    assert 'weft.mask_add_bypass' not in output, 'nonuniform offset bypassed'
     padded = SOURCE.replace('%25 = arith.select %24,',
         '%pad = arith.cmpi uge, %arg8, %c64 : index\n'
         '%both = arith.ori %24, %pad : i1\n%25 = arith.select %both,')
-    padded = padded.replace('%maskTIle = frisk.mask',
+    padded = padded.replace('%maskTIle = weft.mask',
         '%row = arith.constant 128 : index\n%col = arith.constant -1 : index\n'
-        '%shift = arith.constant 0 : index\n%maskTIle = frisk.mask')
+        '%shift = arith.constant 0 : index\n%maskTIle = weft.mask')
     padded = padded.replace('starts = [%0, %loopK]', 'starts = [%row, %col]')
     padded = padded.replace('arith.addi %arg7, %offset', 'arith.addi %arg7, %shift')
-    output = pipe([legacy.TOOL, '--frisk-block-mask-add-bypass', '--canonicalize', '--verify-each'], padded)
-    assert 'frisk.mask starts' in output, 'unsigned padding wrap bypassed'
+    output = pipe([legacy.TOOL, '--weft-block-mask-add-bypass', '--canonicalize', '--verify-each'], padded)
+    assert 'weft.mask starts' in output, 'unsigned padding wrap bypassed'
     print('PASS signed whole-tile guards and nonuniform fallback', flush=True)
 
 

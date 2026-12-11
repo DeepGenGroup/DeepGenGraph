@@ -22,7 +22,7 @@
 #include <optional>
 #include <string>
 
-namespace mlir::frisk::detail {
+namespace mlir::weft::detail {
 using namespace llvm;
 // 同时包含 MLIR 头文件的翻译单元里，这些名字会先找到 mlir:: 下的同名类型。
 using llvm::FixedVectorType;
@@ -46,7 +46,7 @@ inline constexpr StringLiteral MatrixReadM32x16 = "llvm.hcu.ds.read.m32x16.b16.v
 inline constexpr StringLiteral MatrixReadM32x8 = "llvm.hcu.ds.read.m32x8.b32.v4i32.p3";
 inline constexpr StringLiteral HCUGlobalLoad128 = "llvm.hcu.global.load.dwordx4.lds";
 // OptimizeRegisterLifetimes 给恒等空 asm 打的元数据，也是它的函数属性名。
-inline constexpr StringLiteral RegisterLifetimesMarker = "frisk.register_lifetimes";
+inline constexpr StringLiteral RegisterLifetimesMarker = "weft.register_lifetimes";
 
 // ---- 单条指令的识别 --------------------------------------------------------
 // i 是否对声明函数 name 的普通调用。i 可以为空。
@@ -211,5 +211,5 @@ inline std::optional<Wave64Kernel> analyzeWave64Kernel(Function &f, std::string 
   }
   return kernel;
 }
-} // namespace mlir::frisk::detail
+} // namespace mlir::weft::detail
 #endif

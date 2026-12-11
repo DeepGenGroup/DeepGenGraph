@@ -3,14 +3,14 @@
 #ifndef DEEPGENGRAPH_SHARED_BUFFER_ALIASES_H
 #define DEEPGENGRAPH_SHARED_BUFFER_ALIASES_H
 
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/SetVector.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // A connected component includes every alternative of every selector. A
 // physical permutation must be applied atomically to the whole component.
@@ -141,5 +141,5 @@ struct SharedBufferAliases {
   }
 };
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

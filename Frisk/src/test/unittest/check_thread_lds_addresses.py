@@ -9,7 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / 'build/test/ThreadTilingTest'
 LLVM = Path('/data2/xsl/install/bin')
-PASS = '--frisk-canonicalize-lds-addresses'
+PASS = '--weft-canonicalize-lds-addresses'
 
 
 def run(args, source=None, ok=True):
@@ -48,7 +48,7 @@ def fixture(count=64, size=64):
 
 def export(source):
     low = run([TOOL, '--verify-each', '--test-async-to-llvm'], source)
-    assert 'frisk.lds_load' not in low
+    assert 'weft.lds_load' not in low
     ll = run([LLVM / 'mlir-translate', '--mlir-to-llvmir'], low)
     run([LLVM / 'opt', '-passes=verify', '-disable-output'], ll)
     return ll
@@ -57,7 +57,7 @@ def export(source):
 for count in (1, 32, 64, 192, 256, 512, 1024):
     size = 1 << (count - 1).bit_length()
     result = transform(fixture(count, size))
-    assert result.count('frisk.lds_load') == 2, result
+    assert result.count('weft.lds_load') == 2, result
     assert f'byte_offset = {size * 16} : i64' in result, result
     assert result.count('alignment = 8 : i64') == 2 or count == 1, result
     assert transform(result) == result, 'pass must be idempotent after serialization'
@@ -90,7 +90,7 @@ assert transform(result) == result
 export(result)
 unrelated = symbolic.replace('%i: index', '%other: memref<8192xf32, 3>, %i: index')
 unrelated = unrelated.replace('%y = affine.load %s', '%y = affine.load %other')
-assert 'frisk.lds_load' not in transform(unrelated)
+assert 'weft.lds_load' not in transform(unrelated)
 branches = '''module {
   func.func @branches(%s: memref<8192xf32, 3>, %i: index, %cond: i1) -> f32 {
     %r = scf.if %cond -> f32 {
@@ -103,9 +103,9 @@ branches = '''module {
     return %r : f32
   }
 }'''
-assert 'frisk.lds_load' not in transform(branches)
-assert 'frisk.lds_load' not in transform(symbolic.replace(', 3>', ', 1>'))
-assert 'frisk.lds_load' not in transform(symbolic.replace(' : memref<8192xf32, 3>\n',
+assert 'weft.lds_load' not in transform(branches)
+assert 'weft.lds_load' not in transform(symbolic.replace(', 3>', ', 1>'))
+assert 'weft.lds_load' not in transform(symbolic.replace(' : memref<8192xf32, 3>\n',
                                                        ' {volatile} : memref<8192xf32, 3>\n'))
 print('PASS: symbolic/negative differences, sibling dominance, unrelated/global/unsupported reads')
 

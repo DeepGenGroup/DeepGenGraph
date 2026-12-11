@@ -33,7 +33,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Utils/Local.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 // Exact, bounded proof for nonlinear layouts. No data values, loop iterations,
 // wave scheduling or sampled threads enter the proof. Unknown inputs fall back

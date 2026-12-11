@@ -1,12 +1,12 @@
 // Generic LLVM instruction cleanup, independent of export contracts.
-// Accumulator reassociation is handled by FriskOpFusePass before tiling.
+// Accumulator reassociation is handled by WeftOpFusePass before tiling.
 #include "Conversion/ConvertToLLVM/LLVMExportUtils.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 void cleanupLLVMInstructions(llvm::Module &module, bool simplifyCFG) {
   llvm::FunctionAnalysisManager analyses;
   llvm::ModuleAnalysisManager modules;
@@ -30,4 +30,4 @@ void cleanupRegisterMMA(llvm::Module &module, bool simplifyCFG) {
   prepareLLVMExportContracts(module);
   cleanupLLVMInstructions(module, simplifyCFG);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

@@ -5,7 +5,7 @@
 #include <map>
 #include <set>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // gfx936's direct-to-LDS operation adds lane_id * packetBytes to a
 // wave-uniform destination base. Never pass the per-thread destination.
@@ -34,7 +34,7 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
   }
   // Check actual source addresses for each physical destination packet. The
   // physically contiguous source axis need not be the last logical axis.
-  auto mapAttr = op->getAttrOfType<AffineMapAttr>("frisk.source_map");
+  auto mapAttr = op->getAttrOfType<AffineMapAttr>("weft.source_map");
   if (!sourceMap && mapAttr) sourceMap = mapAttr.getValue();
   if (dst.getNumElements() > (1 << 20) ||
       llvm::any_of(srcStrides, [](int64_t s) {
@@ -61,7 +61,7 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
     // A guarded contract supplies only stride alignment, never a fake static
     // pitch. Unknown-stride coordinates must remain constant within EVERY
     // packet; the known-stride contribution must be contiguous and aligned.
-    auto contract = op->getAttrOfType<IntegerAttr>("frisk.dynamic_stride_alignment");
+    auto contract = op->getAttrOfType<IntegerAttr>("weft.dynamic_stride_alignment");
     if (!contract || contract.getInt() <= 0) return 0;
     unsigned best = 0;
     for (const auto &dma : hw->dataCopyInfo.dmaTransfers) {
@@ -72,7 +72,7 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
       int64_t elements = bytes * 8 / bits;
       if (!requestedBytes && bytes > 4 &&
           dst.getNumElements() % (hw->getWarpsize() * elements)) continue;
-      if (!frisk::ShmDataIODesc::selectDMATransferBytes(
+      if (!weft::ShmDataIODesc::selectDMATransferBytes(
               *hw, offsets, dst.getNumElements(), bits / 8, op.getAlignment(), bytes))
         continue;
       bool legal = true;
@@ -88,13 +88,13 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
     }
     return best;
   }
-  unsigned bytes = frisk::ShmDataIODesc::selectDMATransferBytes(
+  unsigned bytes = weft::ShmDataIODesc::selectDMATransferBytes(
       *hw, offsets, dst.getNumElements(), bits / 8, op.getAlignment(), requestedBytes);
   // Automatic wide DMA uses complete waves, including the final round. This
   // also keeps the wide export's wave-uniform LDS-base contract explicit.
   if (!requestedBytes && bytes > 4 &&
       dst.getNumElements() % (hw->getWarpsize() * bytes * 8 / bits))
-    bytes = frisk::ShmDataIODesc::selectDMATransferBytes(
+    bytes = weft::ShmDataIODesc::selectDMATransferBytes(
         *hw, offsets, dst.getNumElements(), bits / 8, op.getAlignment(), 4);
   return bytes;
 }
@@ -399,4 +399,4 @@ std::optional<unsigned> ShmDataIODesc::getBankConflictWays(
   return worst;
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

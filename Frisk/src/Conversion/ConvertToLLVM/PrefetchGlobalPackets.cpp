@@ -6,7 +6,7 @@
 #include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/Module.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 bool isExp2(llvm::Instruction &inst) {
   auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
@@ -51,7 +51,7 @@ void prefetchGlobalPackets(llvm::Module &module, unsigned maxWords) {
   for (auto &function : module) {
     if (function.isDeclaration() || function.hasFnAttribute(llvm::Attribute::StrictFP) ||
         function.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
-        function.hasFnAttribute("frisk.global_prefetch")) continue;
+        function.hasFnAttribute("weft.global_prefetch")) continue;
     const auto &triple = module.getTargetTriple();
     if (!triple.isAMDGPU() && !(triple.str().empty() &&
         function.getCallingConv() == llvm::CallingConv::AMDGPU_KERNEL)) continue;
@@ -93,9 +93,9 @@ void prefetchGlobalPackets(llvm::Module &module, unsigned maxWords) {
         ++packets;
       }
     }
-    function.addFnAttr("frisk.global_prefetch", std::to_string(maxWords));
+    function.addFnAttr("weft.global_prefetch", std::to_string(maxWords));
   }
   llvm::errs() << "PrefetchGlobalPackets: " << packets << " packets, at most "
                << maxWords << " register words per block phase\n";
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

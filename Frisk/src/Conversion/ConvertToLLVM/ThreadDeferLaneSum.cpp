@@ -18,7 +18,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include <set>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 // A scalar or one statically indexed element of a fixed vector.
 struct Slice {
@@ -306,15 +306,15 @@ bool safeFunction(func::FuncOp function) {
       if (name != "gpu.thread_id" && name != "gpu.block_id" &&
           name != "gpu.block_dim" && name != "gpu.grid_dim" &&
           name != "gpu.lane_id" && name != "gpu.shuffle" && name != "gpu.barrier" &&
-          name != "frisk.async_copy_gm_to_shm" && name != "frisk.wait_buffer_ready" &&
+          name != "weft.async_copy_gm_to_shm" && name != "weft.wait_buffer_ready" &&
           // A completed task is the inactive value of a guarded pipeline
           // issue. It neither changes the execution mask nor contributes data
           // to the recurrence; its presence must not disable lane-sum deferral.
-          name != "frisk.async_task_completed" &&
+          name != "weft.async_task_completed" &&
           // Canonicalized LDS reads have the same control-flow behavior as
           // memref loads. Their values are still rejected as uniform factors
           // by Proof::uniform; accepting the operation does not prove its data.
-          name != "frisk.lds_load" && name != "frisk.read_matrix_from_shm") safe = false;
+          name != "weft.lds_load" && name != "weft.read_matrix_from_shm") safe = false;
     }
     if (op->getNumRegions() && op != function &&
         !isa<affine::AffineForOp, scf::ForOp, affine::AffineIfOp, scf::IfOp>(op))
@@ -419,7 +419,7 @@ public:
     approximate = options.approximate; waveSize = options.waveSize;
   }
   ThreadDeferLaneSumPass(const ThreadDeferLaneSumPass &other) : PassWrapper(other) {}
-  StringRef getArgument() const final { return "frisk-thread-defer-lane-sum"; }
+  StringRef getArgument() const final { return "weft-thread-defer-lane-sum"; }
   StringRef getDescription() const final {
     return "Defer fixed XOR lane sums across zero-initialized thread recurrences";
   }
@@ -489,4 +489,4 @@ void deferThreadLaneSums(func::FuncOp function, DeferLaneSumOptions options) {
 std::unique_ptr<Pass> createThreadDeferLaneSumPass(DeferLaneSumOptions options) {
   return std::make_unique<ThreadDeferLaneSumPass>(options);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

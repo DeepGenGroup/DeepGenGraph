@@ -16,7 +16,7 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 
-// Export just this standalone kernel; no Frisk/attention pipeline is needed.
+// Export just this standalone kernel; no Weft/attention pipeline is needed.
 int main(int argc, char **argv) {
   bool legacy = argc > 1 && llvm::StringRef(argv[1]) == "--legacy-lds";
   int first = legacy ? 2 : 1;

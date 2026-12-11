@@ -3,7 +3,7 @@
 
 #include "llvm/ADT/StringRef.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 struct MMAChainScheduleOptions {
   unsigned qkWidth = 0;
   int pvGuardGroup = -1;
@@ -15,5 +15,5 @@ bool parseMMAChainScheduleOption(llvm::StringRef argument,
 /// MyTest Thread IR scheduling: 0 disables, 1 guards serial chains, 2/4 interleave.
 bool parsePVInterleaveOption(llvm::StringRef argument, unsigned &width,
                              bool &consumed);
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

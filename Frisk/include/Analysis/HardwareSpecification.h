@@ -10,11 +10,11 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include "Dialect/Frisk/Utils/Utils.h"
+#include "Dialect/Weft/Utils/Utils.h"
 
 using coordXY_t = std::array<int64_t, 2>;  // coordinate [x,y]
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 inline coordXY_t operator*(const coordXY_t& lhs, const coordXY_t& rhs) {
     return {
@@ -80,7 +80,7 @@ std::vector<mlir::affine::AffineForOp> createNestedAffineFor(
 
 
 }
-using mlir::frisk::operator*;
+using mlir::weft::operator*;
 
 
 
@@ -179,8 +179,8 @@ inline void swap_xy(coordXY_t& arr){
 }
 
 struct LinearLayout2DDesc {
-    mlir::frisk::friskMs memspace;  // 位于shm还是reg
-    mlir::frisk::FriskDType  elementType;  // 数据类型
+    mlir::weft::weftMs memspace;  // 位于shm还是reg
+    mlir::weft::WeftDType  elementType;  // 数据类型
     coordXY_t warp_layout;   // warp中的线程排布形状
     coordXY_t warp_layout_order;  // [0,1]  表示自增顺序先x坐标再y坐标。即列优先
     coordXY_t thread_creg;  // thread持有的连续reg排布
@@ -253,13 +253,13 @@ struct WarpMatrtixCopyShmToRegInfo {
     coordXY_t shape{}; // logical [K,N], independent of the ISA's m/n naming
     int64_t m = 0, n = 0, alt = 0;
     bool transpose = false;
-    mlir::frisk::FriskDType elementType;
+    mlir::weft::WeftDType elementType;
     LinearLayout2DDesc inShmLayout{};
     LinearLayout2DDesc outRegLayout{};
 
-    WarpMatrtixCopyShmToRegInfo(mlir::frisk::FriskDType dtype){
-        inShmLayout.memspace = mlir::frisk::friskMs::Shared;
-        outRegLayout.memspace = mlir::frisk::friskMs::Local;
+    WarpMatrtixCopyShmToRegInfo(mlir::weft::WeftDType dtype){
+        inShmLayout.memspace = mlir::weft::weftMs::Shared;
+        outRegLayout.memspace = mlir::weft::weftMs::Local;
         elementType = dtype;
         inShmLayout.elementType = dtype;
         outRegLayout.elementType = dtype;

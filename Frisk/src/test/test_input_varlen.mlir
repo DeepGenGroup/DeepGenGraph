@@ -1,13 +1,13 @@
 // Runtime per-sequence lengths, fixed padded BHSD storage.
 // This is a registered-dialect INPUT / lowering regression, NOT a working GPU
-// kernel on the current Frisk pipeline. No --allow-unregistered-dialect needed.
+// kernel on the current Weft pipeline. No --allow-unregistered-dialect needed.
 // Verify from repository root:
 //   Frisk/build/src/test/ThreadTilingTest Frisk/src/test/test_input_varlen.mlir -o /dev/null
 // Current lowering blocker: SCFForToAffineFor/GetExprOfValue cannot translate
 // the runtime upper bound produced by index_cast(tensor.extract(block_load)).
 // Scalar metadata extraction and runtime mask captures also need lowering work.
-// Reproduce the blocker (current assertion-enabled FriskExe aborts):
-//   Frisk/build/src/FriskExe --input=Frisk/src/test/test_input_varlen.mlir --output=/tmp/varlen.ll --math=mmac --llvm-opt=0 --threads=128 --block-warps=2,1 --wmma-layout=3.2 --fuse-mask-add=0 --uniform-masks=0
+// Reproduce the blocker (current assertion-enabled WeftExe aborts):
+//   Frisk/build/bin/WeftExe --input=Frisk/src/test/test_input_varlen.mlir --output=/tmp/varlen.ll --math=mmac --llvm-opt=0 --threads=128 --block-warps=2,1 --wmma-layout=3.2 --fuse-mask-add=0 --uniform-masks=0
 //
 // Q/K/V/O: [B=2,H=1,capacity=256,D=64], contiguous BHSD, BM=BN=32.
 // QLens/KVLens: [2,1] i32 (rank two to use the existing block_load interface).

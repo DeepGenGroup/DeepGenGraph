@@ -5,7 +5,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // The LLVM 24 FromElementsToShapeCast pattern compares getStaticPosition()
 // and constructs an extract from those integers alone. For extracts such as
@@ -29,5 +29,5 @@ inline std::unique_ptr<Pass> createVectorSafeCanonicalizerPass() {
   return mlir::createCanonicalizerPass(options);
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

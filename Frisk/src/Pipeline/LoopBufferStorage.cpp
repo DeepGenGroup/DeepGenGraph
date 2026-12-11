@@ -2,7 +2,7 @@
 #include "LoopBufferPlanInternal.h"
 #include "Pipeline/PipelineSchedule.h"
 #include "Analysis/LivelinessAnalyze.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -23,7 +23,7 @@ bool LoopBufferPlan::recoverVersions(Transfer &transfer) {
   auto function = loop->getParentOfType<func::FuncOp>();
   bool invalid = false;
   DominanceInfo dominance(function);
-  function.walk([&](frisk::AllocBufferOp alloc) {
+  function.walk([&](weft::AllocBufferOp alloc) {
     if (alloc->getAttr(familyAttr) != family) return;
     auto slot = alloc->getAttrOfType<IntegerAttr>("pipeline_slot");
     if (!slot || slot.getInt() < 0 || slot.getInt() >= slots ||
@@ -90,7 +90,7 @@ bool LoopBufferPlan::recoverVersions(Transfer &transfer) {
     }
     if (!validLower) return reject("buffer version lower bound no longer matches the loop");
   }
-  transfer.alloc = transfer.slots.front().getDefiningOp<frisk::AllocBufferOp>();
+  transfer.alloc = transfer.slots.front().getDefiningOp<weft::AllocBufferOp>();
   return true;
 }
 
@@ -126,7 +126,7 @@ SmallVector<Value> LoopBufferPlan::selectVersion(OpBuilder &b, Value ordinal) {
 
 void LoopBufferPlan::allocateVersions(OpBuilder &b) {
   int64_t nextFamily = 0;
-  loop->getParentOfType<func::FuncOp>().walk([&](frisk::AllocBufferOp alloc) {
+  loop->getParentOfType<func::FuncOp>().walk([&](weft::AllocBufferOp alloc) {
     if (auto id = alloc->getAttrOfType<IntegerAttr>(familyAttr))
       nextFamily = std::max(nextFamily, id.getInt() + 1);
   });
@@ -164,7 +164,7 @@ void LoopBufferPlan::buildVersionedLoop() {
   // Leave each original copy, copy-result alias and exact task wait in place.
   // The release also closes the final reader lifetime on loop exit.
   b.setInsertionPoint(loop.getBody()->getTerminator());
-  auto release = b.create<frisk::SyncThreadsInBlockOp>(loc);
+  auto release = b.create<weft::SyncThreadsInBlockOp>(loc);
   release->setAttr(storageReleaseAttr, b.getUnitAttr());
   loop->setAttr(pipeline::bufferVersionedAttr, b.getUnitAttr());
   loop->setAttr("pipeline.slots", b.getI64IntegerAttr(slots));

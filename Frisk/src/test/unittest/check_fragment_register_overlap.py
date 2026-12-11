@@ -21,7 +21,7 @@ def run(source, reorder=True, *extra):
 
 
 def fixture(memory=True, plan=True, boundary='', opaque=False, attrs=''):
-    marker = ', frisk.fragment_lds_prefetch = "8:4"' if plan else ''
+    marker = ', weft.fragment_lds_prefetch = "8:4"' if plan else ''
     lines = ['module {', 'func.func private @opaque()',
              'func.func @kernel(%sm: memref<64xf16, 3>, %a: vector<4xf16>, '
              '%b: vector<4xf16>, %c: vector<4xf32>, %cond: i1) -> f32 '
@@ -33,7 +33,7 @@ def fixture(memory=True, plan=True, boundary='', opaque=False, attrs=''):
                       f'%b{i} = vector.load %sm[%i{i}] {{test.id = "load{i}"}} '
                       ': memref<64xf16, 3>, vector<4xf16>']
         # Anchors protect reads, but must not isolate already-ready FP work.
-        anchor = ', frisk.lds_prefetch_anchor' if i < 4 else ''
+        anchor = ', weft.lds_prefetch_anchor' if i < 4 else ''
         instruction = MMA + ('\\0As_waitcnt lgkmcnt(0)' if opaque else '')
         lines.append(f'%m{i} = llvm.inline_asm has_side_effects '
                      f'{{test.id = "mma{i}"{anchor}}} "{instruction}", "=v,v,v,0" '
@@ -47,7 +47,7 @@ def fixture(memory=True, plan=True, boundary='', opaque=False, attrs=''):
             n = i * 4 + lane
             lines += [f'%x{n} = vector.extract %m{i}[{lane}] : f32 from vector<4xf32>',
                       f'%r{n} = arith.maxnumf {prev}, %x{n} '
-                      f'{{frisk.try_multichain, test.id = "max{n}"}} : f32']
+                      f'{{weft.try_multichain, test.id = "max{n}"}} : f32']
             prev = f'%r{n}'
     return '\n'.join(lines + [f'return {prev} : f32', '}', '}'])
 
@@ -105,7 +105,7 @@ def main():
         assert graph(replay) == graph(after)
         assert spine(replay) == spine(after) and positions(replay) == positions(after)
         # The existing multichain pass must retain the recovered overlap.
-        reduced = run(source, True, '--frisk-thread-local-reduction=approximate=true')
+        reduced = run(source, True, '--weft-thread-local-reduction=approximate=true')
         assert min(positions(reduced)) < 4 and len(positions(reduced)) == 32
         print('PASS planned', 'memory/MMA window' if memory else 'register-only tail',
               'first max after MMA', min(positions(after)))

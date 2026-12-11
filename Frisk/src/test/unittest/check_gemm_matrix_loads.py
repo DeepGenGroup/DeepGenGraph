@@ -9,7 +9,7 @@ import ctypes as C
 import tempfile
 from pathlib import Path
 
-from check_frisk_async_copy import lower, command, LLVM
+from check_weft_async_copy import lower, command, LLVM
 
 
 def export(source):
@@ -24,23 +24,23 @@ def fixture(k=32, n=64, element='f16', threads=128, owned=False):
     c = f'memref<32x{n}xf32>'
     output = f'memref<32x{n}xf32, 1>'
     arg = f'memref<{k}x{n}x{element}, 1>' if owned else b
-    setup = f'''%b = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> {b}
-      %task_b = frisk.async_copy_gm_to_shm %input to %b {{alignment = 16 : i64}} : {arg}, {b} -> !frisk.async_task
-      frisk.wait_buffer_ready %task_b : !frisk.async_task''' if owned else ''
+    setup = f'''%b = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> {b}
+      %task_b = weft.async_copy_gm_to_shm %input to %b {{alignment = 16 : i64}} : {arg}, {b} -> !weft.async_task
+      weft.wait_buffer_ready %task_b : !weft.async_task''' if owned else ''
     return f'''func.func @gemm(%a: {a}, %{'input' if owned else 'b'}: {arg}, %out: {output})
         attributes {{thread_num = {threads} : i32}} {{
       {setup}
-      %g_init = frisk.zero : {c}
-      %g = frisk.gemm(%a, %b, %g_init) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}
-      frisk.copy %g to %out [affine_map<() -> (2)>] : {c}, {output}
+      %g_init = weft.zero : {c}
+      %g = weft.gemm(%a, %b, %g_init) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}
+      weft.copy %g to %out [affine_map<() -> (2)>] : {c}, {output}
       return
     }}'''
 
 
 def finalize(source, mode='legacy'):
     return lower(source,
-        '--convert-friskbase-to-thread=dma-pack-mode=' + mode,
-        '--finalize-thread-tiling', '--lower-frisk-fragments',
+        '--convert-weftbase-to-thread=dma-pack-mode=' + mode,
+        '--finalize-thread-tiling', '--lower-weft-fragments',
         '--canonicalize', '--cse', '--pack-shared-memory')
 
 
@@ -55,17 +55,17 @@ def execute_loaded_b(element, threads, packed):
     btype = f'memref<{k}x{n}x{element}, 3>'
     outtype = f'memref<{k}x{n}x{element}, 1>'
     source = fixture(k=k, n=n, element=element, threads=threads, owned=packed)
-    source = re.sub(r'      frisk.copy .*\n', '', source)
+    source = re.sub(r'      weft.copy .*\n', '', source)
     source = source.replace(f'%out: memref<32x{n}xf32, 1>', '%out: ' + outtype)
-    selected = lower(source, '--frisk-promote-gemm-matrix-loads')
-    read = re.search(r'(%\w+) = frisk.read_matrix_from_shm', selected)[1]
+    selected = lower(source, '--weft-promote-gemm-matrix-loads')
+    read = re.search(r'(%\w+) = weft.read_matrix_from_shm', selected)[1]
     # Parser/printer canonicalizes function arguments to arg0/arg1/arg2.
     selected = selected.replace('    return',
-        f'    frisk.copy {read} to %arg2 [affine_map<() -> (2)>] : '
+        f'    weft.copy {read} to %arg2 [affine_map<() -> (2)>] : '
         f'memref<{k}x{n}x{element}>, {outtype}\n    return')
     finished = finalize(selected, 'useKPack' if packed else 'legacy')
     assert 'warp_mma' not in finished, finished
-    rows_attr = re.search(r'frisk.packed_packet_rows = (\d+)', finished)
+    rows_attr = re.search(r'weft.packed_packet_rows = (\d+)', finished)
     packet_rows = int(rows_attr[1]) if rows_attr else 0
     if packed and element == 'f16':
         assert packet_rows == 2, 'matrix packet bank plan lost during allocation lowering'
@@ -149,23 +149,23 @@ def execute_loaded_b(element, threads, packed):
 
 
 def main():
-    disabled = lower(fixture(), '--convert-friskbase-to-thread=matrix-loads=false')
-    assert 'frisk.read_matrix_from_shm' not in disabled
+    disabled = lower(fixture(), '--convert-weftbase-to-thread=matrix-loads=false')
+    assert 'weft.read_matrix_from_shm' not in disabled
     for element, k, variant in [('f16', 32, 'm32x16.b16'),
                                  ('f32', 16, 'm32x8.b32')]:
         for threads in (64, 128, 256):
             source = fixture(k=k, element=element, threads=threads)
-            selected = lower(source, '--frisk-promote-gemm-matrix-loads')
-            assert 'frisk.read_matrix_from_shm' in selected
+            selected = lower(source, '--weft-promote-gemm-matrix-loads')
+            assert 'weft.read_matrix_from_shm' in selected
             assert re.search(r'read_matrix_from_shm .*\[\].*-> memref', selected)
-            assert lower(selected, '--frisk-promote-gemm-matrix-loads') == selected
-            tiled = lower(selected, '--convert-friskbase-to-thread')
+            assert lower(selected, '--weft-promote-gemm-matrix-loads') == selected
+            tiled = lower(selected, '--convert-weftbase-to-thread')
             assert not re.search(r'read_matrix_from_shm .*-> memref', tiled)
-            assert 'frisk.read_matrix_from_shm' in tiled and 'frisk.warp_mma' in tiled
-            assert lower(tiled, '--convert-friskbase-to-thread') == lower(tiled)
+            assert 'weft.read_matrix_from_shm' in tiled and 'weft.warp_mma' in tiled
+            assert lower(tiled, '--convert-weftbase-to-thread') == lower(tiled)
             finished = finalize(selected)
-            assert 'frisk.to_threadTile' not in finished
-            assert 'frisk.from_threadTile' not in finished
+            assert 'weft.to_threadTile' not in finished
+            assert 'weft.from_threadTile' not in finished
             ir = export(finished)
             assert f'@llvm.hcu.ds.read.{variant}.v4i32.p3' in ir
             command([LLVM / 'opt', '-passes=verify', '-disable-output'], ir)
@@ -173,8 +173,8 @@ def main():
 
     for source in (fixture(n=16, threads=64), fixture(k=4, element='f32', threads=64),
                    fixture(n=32).replace('transB = false', 'transB = true')):
-        selected = lower(source, '--frisk-promote-gemm-matrix-loads')
-        assert 'frisk.read_matrix_from_shm' not in selected
+        selected = lower(source, '--weft-promote-gemm-matrix-loads')
+        assert 'weft.read_matrix_from_shm' not in selected
     print('PASS unsupported shape, instruction K and transposed-B fallbacks')
 
     # Selection follows the complete consumer layout, not attention roles.
@@ -189,56 +189,56 @@ def main():
         source = source.replace(') -> (memref<128x128xf32>, memref<128x64xf32>)',
             ', %out0: memref<128x128xf32, 1>, %out1: memref<128x64xf32, 1>)')
         source = source.replace('return %c, %o : memref<128x128xf32>, memref<128x64xf32>',
-            'frisk.copy %c to %out0 [affine_map<() -> (2)>] : memref<128x128xf32>, memref<128x128xf32, 1>\n'
-            '      frisk.copy %o to %out1 [affine_map<() -> (2)>] : memref<128x64xf32>, memref<128x64xf32, 1>\n'
+            'weft.copy %c to %out0 [affine_map<() -> (2)>] : memref<128x128xf32>, memref<128x128xf32, 1>\n'
+            '      weft.copy %o to %out1 [affine_map<() -> (2)>] : memref<128x64xf32>, memref<128x64xf32, 1>\n'
             '      return')
         source = source.replace(f'thread_num = {threads} : i32',
-            f'thread_num = {threads} : i32, frisk.block_warps = array<i64: {threads // 64}, 1>')
+            f'thread_num = {threads} : i32, weft.block_warps = array<i64: {threads // 64}, 1>')
         for mode, expected in (('b-permute', [False, True]), ('shuffle', [True, True])):
-            selected = lower(source, '--frisk-promote-gemm-matrix-loads=wmma-layout=' + mode)
-            reads = set(re.findall(r'(%\w+) = frisk.read_matrix_from_shm', selected))
-            operands = re.findall(r'frisk.gemm\(%\w+, (%\w+), %\w+\)', selected)
+            selected = lower(source, '--weft-promote-gemm-matrix-loads=wmma-layout=' + mode)
+            reads = set(re.findall(r'(%\w+) = weft.read_matrix_from_shm', selected))
+            operands = re.findall(r'weft.gemm\(%\w+, (%\w+), %\w+\)', selected)
             assert [operand in reads for operand in operands] == expected, selected
-            assert lower(selected, '--frisk-promote-gemm-matrix-loads=wmma-layout=' + mode) == selected
-            tiled = lower(selected, '--convert-friskbase-to-thread=wmma-layout=' + mode)
-            assert 'frisk.read_matrix_from_shm' in tiled
+            assert lower(selected, '--weft-promote-gemm-matrix-loads=wmma-layout=' + mode) == selected
+            tiled = lower(selected, '--convert-weftbase-to-thread=wmma-layout=' + mode)
+            assert 'weft.read_matrix_from_shm' in tiled
             if mode == 'b-permute':
-                finished = lower(tiled, '--finalize-thread-tiling', '--lower-frisk-fragments',
+                finished = lower(tiled, '--finalize-thread-tiling', '--lower-weft-fragments',
                                  '--canonicalize', '--cse')
                 assert 'memref.alloc' not in finished, 'GEMM chain unexpectedly stages register tiles through LDS'
     print('PASS layout-based selection: row-permuted B retained, incompatible column packets rejected, compatible producer B retained')
 
-    selected = lower(fixture(), '--frisk-promote-gemm-matrix-loads')
+    selected = lower(fixture(), '--weft-promote-gemm-matrix-loads')
     # The alternate instruction has the same input shape/type but different
     # per-lane N ownership. Revalidation must reject it, never silently load it.
     invalid = selected.replace('element_bit_width = 16', 'alt = 1 : i64, element_bit_width = 16')
     if 'alt = 0 : i64' in invalid:
         invalid = invalid.replace('alt = 0 : i64, ', '')
-    assert 'WMMA B layout' in lower(invalid, '--convert-friskbase-to-thread', ok=False)
+    assert 'WMMA B layout' in lower(invalid, '--convert-weftbase-to-thread', ok=False)
     print('PASS same-shaped ALT output-layout mismatch is rejected')
 
     # A block read follows the rotated shared slot and remains after its wait
     # when the software pipeline is constructed after matrix-read selection.
-    pipeline = (Path(__file__).parent / 'test_frisk_async_pipeline.mlir').read_text()
-    selected = lower(pipeline, '--frisk-promote-gemm-matrix-loads')
+    pipeline = (Path(__file__).parent / 'test_weft_async_pipeline.mlir').read_text()
+    selected = lower(pipeline, '--weft-promote-gemm-matrix-loads')
     assert 'pipeline.stage = array<i64: 0, 0, 1, 1, 1, 1, 1>' in selected
-    scheduled = lower(selected, '--frisk-pipeline-schedule')
+    scheduled = lower(selected, '--weft-pipeline-schedule')
     assert 'pipeline.slots = 2' in scheduled
-    assert 'frisk.read_matrix_from_shm' in scheduled
-    lower(scheduled, '--convert-friskbase-to-thread', '--finalize-thread-tiling')
+    assert 'weft.read_matrix_from_shm' in scheduled
+    lower(scheduled, '--convert-weftbase-to-thread', '--finalize-thread-tiling')
     print('PASS matrix reads preserve software-pipeline stages and rotated slots')
 
     for mode in ('legacy', 'useKPack', 'noKPack'):
-        selected = lower(fixture(owned=True), '--frisk-promote-gemm-matrix-loads')
+        selected = lower(fixture(owned=True), '--weft-promote-gemm-matrix-loads')
         assert selected.index('wait_buffer_ready') < selected.index('read_matrix_from_shm')
-        tiled = lower(selected, '--convert-friskbase-to-thread=dma-pack-mode=' + mode)
+        tiled = lower(selected, '--convert-weftbase-to-thread=dma-pack-mode=' + mode)
         if mode != 'legacy':
-            assert 'frisk.kpack = 2 : i64' in tiled
-            assert 'frisk.dma_bytes = 16 : i64' in tiled
+            assert 'weft.kpack = 2 : i64' in tiled
+            assert 'weft.dma_bytes = 16 : i64' in tiled
         if mode == 'noKPack':
-            assert 'frisk.copy_threads = 64 : i64' in tiled
+            assert 'weft.copy_threads = 64 : i64' in tiled
         finished = finalize(selected, mode)
-        assert 'frisk.source_map' in finished, finished
+        assert 'weft.source_map' in finished, finished
         assert re.search(r'read_matrix_from_shm .* : memref<2048xf16, 3> -> vector<4xi32>', finished)
         ir = export(finished)
         assert '@llvm.hcu.ds.read.m32x16.b16.v4i32.p3' in ir
@@ -254,22 +254,22 @@ def main():
             'memref<32x64xf16, strided<[1, 32]>, 1>')
         source = source.replace('%input: memref<32x64xf16, strided<[1, 32]>, 1>',
                                 '%input: memref<64x32xf16, 1>')
-        source = source.replace('%task_b = frisk.async_copy_gm_to_shm %input',
+        source = source.replace('%task_b = weft.async_copy_gm_to_shm %input',
             '%transposed = memref.transpose %input (d0, d1) -> (d1, d0) : '
             'memref<64x32xf16, 1> to memref<32x64xf16, strided<[1, 32]>, 1>\n'
-            '      %task_b = frisk.async_copy_gm_to_shm %transposed')
-        selected = lower(source, '--frisk-promote-gemm-matrix-loads')
-        assert 'frisk.read_matrix_from_shm' not in selected
+            '      %task_b = weft.async_copy_gm_to_shm %transposed')
+        selected = lower(source, '--weft-promote-gemm-matrix-loads')
+        assert 'weft.read_matrix_from_shm' not in selected
         ir = export(finalize(source, mode))
         assert '@llvm.hcu.ds.read.m32x16.b16.v4i32.p3' not in ir
         assert '@async_lds_staging_' not in ir
         command([LLVM / 'opt', '-passes=verify', '-disable-output'], ir)
         # An authored matrix read still requests row packets, even when that
         # choice needs staging. Automatic selection must not undo this IR.
-        explicit = source.replace('      %g = frisk.gemm(%a, %b, %g_init)', '''
-      %r = frisk.read_matrix_from_shm %b[] {m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64}
+        explicit = source.replace('      %g = weft.gemm(%a, %b, %g_init)', '''
+      %r = weft.read_matrix_from_shm %b[] {m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64}
         : memref<32x64xf16, 3> -> memref<32x64xf16>
-      %g = frisk.gemm(%a, %r, %g_init)''').replace(
+      %g = weft.gemm(%a, %r, %g_init)''').replace(
             ': memref<32x32xf16, 3>, memref<32x64xf16, 3>, memref<32x64xf32> ->',
             ': memref<32x32xf16, 3>, memref<32x64xf16>, memref<32x64xf32> ->')
         ir = export(finalize(explicit, mode))
@@ -279,30 +279,30 @@ def main():
     # rank-reducing view of a transposed rank-four source, as in attention K.
     nested = fixture(owned=True).replace('%input: memref<32x64xf16, 1>',
         '%root: memref<1x2x64x32xf16, 1>').replace(
-        '      %b = frisk.alloc_buffer', '''
+        '      %b = weft.alloc_buffer', '''
       %t = memref.transpose %root (d0,d1,d2,d3) -> (d0,d1,d3,d2)
         : memref<1x2x64x32xf16, 1> to memref<1x2x32x64xf16, strided<[4096,2048,1,32]>, 1>
-      %input = frisk.buffer_view %t[0,1,0,0], ranges = [32,64]
+      %input = weft.buffer_view %t[0,1,0,0], ranges = [32,64]
         : memref<1x2x32x64xf16, strided<[4096,2048,1,32]>, 1> -> memref<32x64xf16, 1>
-      %b = frisk.alloc_buffer''')
-    assert 'frisk.read_matrix_from_shm' not in lower(nested, '--frisk-promote-gemm-matrix-loads')
+      %b = weft.alloc_buffer''')
+    assert 'weft.read_matrix_from_shm' not in lower(nested, '--weft-promote-gemm-matrix-loads')
     direct_strided = fixture(owned=True).replace('memref<32x64xf16, 1>',
         'memref<32x64xf16, strided<[1,32]>, 1>')
-    assert 'frisk.read_matrix_from_shm' not in lower(direct_strided, '--frisk-promote-gemm-matrix-loads')
+    assert 'weft.read_matrix_from_shm' not in lower(direct_strided, '--weft-promote-gemm-matrix-loads')
     # All writers must agree; finding one contiguous producer is insufficient.
     mixed = fixture(owned=True).replace('%out: memref<32x64xf32, 1>',
         '%other: memref<32x64xf16, strided<[1,32]>, 1>, %out: memref<32x64xf32, 1>')
     mixed = mixed.replace('      %g =', '''
-      %task_other = frisk.async_copy_gm_to_shm %other to %b {alignment = 16 : i64}
-        : memref<32x64xf16, strided<[1,32]>, 1>, memref<32x64xf16, 3> -> !frisk.async_task
-      frisk.wait_buffer_ready %task_other : !frisk.async_task
+      %task_other = weft.async_copy_gm_to_shm %other to %b {alignment = 16 : i64}
+        : memref<32x64xf16, strided<[1,32]>, 1>, memref<32x64xf16, 3> -> !weft.async_task
+      weft.wait_buffer_ready %task_other : !weft.async_task
       %g =''')
-    assert 'frisk.read_matrix_from_shm' not in lower(mixed, '--frisk-promote-gemm-matrix-loads')
+    assert 'weft.read_matrix_from_shm' not in lower(mixed, '--weft-promote-gemm-matrix-loads')
     print('PASS physical GM strides, nested transpose/views, all writers, direct vector fallback and explicit staged matrix reads')
-    hybrid = lower(pipeline, '--convert-friskbase-to-thread=async-direct-only=true')
-    assert hybrid.count('frisk.async_copy_gm_to_shm') == 2
-    assert hybrid.count('frisk.wait_buffer_ready') == 2
-    assert 'frisk.read_matrix_from_shm' in hybrid
+    hybrid = lower(pipeline, '--convert-weftbase-to-thread=async-direct-only=true')
+    assert hybrid.count('weft.async_copy_gm_to_shm') == 2
+    assert hybrid.count('weft.wait_buffer_ready') == 2
+    assert 'weft.read_matrix_from_shm' in hybrid
     for element in ('f16', 'f32'):
         for threads in (64, 256):
             for packed in (False, True):

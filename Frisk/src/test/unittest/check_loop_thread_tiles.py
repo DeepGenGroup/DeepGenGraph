@@ -20,7 +20,7 @@ def main():
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         test_dir.parent / "build/test/MyTest"
     )
-    source = (test_dir / "test_friskBaseDebug.mlir").read_text()
+    source = (test_dir / "test_weftBaseDebug.mlir").read_text()
     live = "\n".join(
         line for line in source.splitlines() if "%qkmerAcc_filled = " not in line
     ).replace("%qkmerAcc_filled", "%19")
@@ -39,7 +39,7 @@ def main():
         "affine.yield %qkmerAcc_next, %oAcc_next : "
         "vector<64x1xf32>, vector<64x128xf32>",
     )
-    swapped = replace_once(swapped, "frisk.div %9#0, %9#1", "frisk.div %9#1, %9#0")
+    swapped = replace_once(swapped, "weft.div %9#0, %9#1", "weft.div %9#1, %9#0")
     cases = {
         "constant_fill": source,
         "live_accumulator": live,
@@ -50,7 +50,7 @@ def main():
         ),
         "swapped_carriers": swapped,
     }
-    with tempfile.TemporaryDirectory(prefix="frisk-thread-tiles-") as temp:
+    with tempfile.TemporaryDirectory(prefix="weft-thread-tiles-") as temp:
         for name, ir in cases.items():
             work = Path(temp) / name
             work.mkdir()

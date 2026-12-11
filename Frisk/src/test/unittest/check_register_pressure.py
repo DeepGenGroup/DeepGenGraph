@@ -17,9 +17,9 @@ def run(source, *flags):
 
 def analyze(source):
     baseline, _ = run(source)
-    actual, log = run(source, '--frisk-analyze-register-pressure=all-points=true top=3')
+    actual, log = run(source, '--weft-analyze-register-pressure=all-points=true top=3')
     assert actual == baseline, 'analysis changed IR'
-    _, replay = run(source, '--frisk-analyze-register-pressure=all-points=true top=3')
+    _, replay = run(source, '--weft-analyze-register-pressure=all-points=true top=3')
     assert log == replay, 'unstable report'
     s = summary(log)
     assert s['peak-ideal-packed-data'] <= s['peak-packed-data'] <= s['peak-data'], log
@@ -76,10 +76,10 @@ assert summary(log)['peak-ideal-packed-data'] == 1, log
 
 # Proven representation aliases share one payload even with simultaneous users.
 log = analyze('''
-!f = !frisk.fragment<vector<4xf32>, {}>
+!f = !weft.fragment<vector<4xf32>, {}>
 func.func @views(%x: vector<4xf32>) -> (vector<4xf32>, !f, vector<2x2xf32>) {
-  %f = frisk.pack_frag %x : vector<4xf32> -> !f
-  %v = frisk.unpack_frag %f : !f -> vector<4xf32>
+  %f = weft.pack_frag %x : vector<4xf32> -> !f
+  %v = weft.unpack_frag %f : !f -> vector<4xf32>
   %s = vector.shape_cast %v : vector<4xf32> to vector<2x2xf32>
   return %x, %f, %s : vector<4xf32>, !f, vector<2x2xf32>
 }''')
@@ -117,14 +117,14 @@ assert 'after=5 (data=5' in points(log, 'vector.insert')[0], log
 # Fragment indices are fragment-grid coordinates: [1,1] selects elements
 # [1,2:4], not [1,1:3]. Restoring that slice must reproduce exactly x's content.
 log = analyze('''
-!f = !frisk.fragment<vector<1x2xf32>, {}>
+!f = !weft.fragment<vector<1x2xf32>, {}>
 func.func @fragment_roundtrip(%x: vector<2x4xf32>) -> (vector<2x4xf32>, vector<2x4xf32>) {
   %c1 = arith.constant 1 : index
-  %f = frisk.extract_frag %x[%c1, %c1] : vector<2x4xf32> -> <vector<1x2xf32>, {}>
-  %v = frisk.unpack_frag %f : !f -> vector<1x2xf32>
+  %f = weft.extract_frag %x[%c1, %c1] : vector<2x4xf32> -> <vector<1x2xf32>, {}>
+  %v = weft.unpack_frag %f : !f -> vector<1x2xf32>
   %a = vector.extract %v[0, 0] : f32 from vector<1x2xf32>
   %r0 = vector.insert %a, %x[1, 2] : f32 into vector<2x4xf32>
-  %r = frisk.insert_frag %f, %r0[%c1, %c1] : <vector<1x2xf32>, {}> into vector<2x4xf32>
+  %r = weft.insert_frag %f, %r0[%c1, %c1] : <vector<1x2xf32>, {}> into vector<2x4xf32>
   return %x, %r : vector<2x4xf32>, vector<2x4xf32>
 }''')
 assert summary(log)['peak-data'] == 8 and summary(log)['conservative-inserts'] == 0, log
@@ -132,10 +132,10 @@ assert summary(log)['peak-data'] == 8 and summary(log)['conservative-inserts'] =
 # Check the actual selected coordinate after the original vector dies. Treating
 # fragment index 1 as element offset 1 would select an old x element here.
 log = analyze('''
-!f = !frisk.fragment<vector<1x2xf32>, {}>
+!f = !weft.fragment<vector<1x2xf32>, {}>
 func.func @fragment_coordinate(%x: vector<2x4xf32>, %f: !f) -> (f32, !f) {
   %c1 = arith.constant 1 : index
-  %r = frisk.insert_frag %f, %x[%c1, %c1] : <vector<1x2xf32>, {}> into vector<2x4xf32>
+  %r = weft.insert_frag %f, %x[%c1, %c1] : <vector<1x2xf32>, {}> into vector<2x4xf32>
   %a = vector.extract %r[1, 3] : f32 from vector<2x4xf32>
   return %a, %f : f32, !f
 }''')
@@ -145,10 +145,10 @@ assert 'before=2 (data=2' in points(log, 'func.return')[0], log
 # contains two old elements and two patch elements; the full patch adds only
 # its other two elements, for six distinct words altogether.
 log = analyze('''
-!f = !frisk.fragment<vector<2x2xf32>, {}>
+!f = !weft.fragment<vector<2x2xf32>, {}>
 func.func @fragment_rows(%x: vector<4x4xf32>, %f: !f) -> (vector<4xf32>, !f) {
   %c1 = arith.constant 1 : index
-  %r = frisk.insert_frag %f, %x[%c1, %c1] : <vector<2x2xf32>, {}> into vector<4x4xf32>
+  %r = weft.insert_frag %f, %x[%c1, %c1] : <vector<2x2xf32>, {}> into vector<4x4xf32>
   %row = vector.extract %r[3] : vector<4xf32> from vector<4x4xf32>
   return %row, %f : vector<4xf32>, !f
 }''')
@@ -200,11 +200,11 @@ for keep_source in [False, True]:
 # They must not invent another full destination. A subsequent extraction from
 # that unresolved mapping is a subset too, including after packing/unpacking.
 log = analyze('''
-!f = !frisk.fragment<vector<1x2xf32>, {}>
+!f = !weft.fragment<vector<1x2xf32>, {}>
 func.func @dynamic_fragment(%x: vector<2x4xf32>, %f: !f, %i: index, %j: index)
     -> (vector<2x4xf32>, vector<2x4xf32>, !f) {
-  %r = frisk.insert_frag %f, %x[%i, %j] : <vector<1x2xf32>, {}> into vector<2x4xf32>
-  %g = frisk.extract_frag %r[%i, %j] : vector<2x4xf32> -> <vector<1x2xf32>, {}>
+  %r = weft.insert_frag %f, %x[%i, %j] : <vector<1x2xf32>, {}> into vector<2x4xf32>
+  %g = weft.extract_frag %r[%i, %j] : vector<2x4xf32> -> <vector<1x2xf32>, {}>
   return %x, %r, %g : vector<2x4xf32>, vector<2x4xf32>, !f
 }''')
 assert 'before=10 (data=10' in points(log, 'func.return')[0], log
@@ -264,8 +264,8 @@ log = analyze('''func.func @constant() -> vector<64xf32> {
   return %c : vector<64xf32>
 }''')
 assert summary(log)['peak-live'] == 0, log
-log = analyze('''func.func @token(%x: !frisk.async_task) -> !frisk.async_task {
-  return %x : !frisk.async_task
+log = analyze('''func.func @token(%x: !weft.async_task) -> !weft.async_task {
+  return %x : !weft.async_task
 }''')
 assert summary(log)['max-unknown-live'] == 0 and summary(log)['peak-live'] == 0, log
 
@@ -390,7 +390,7 @@ source = '''func.func @duplicates(%a: vector<4xf32>, %b: vector<4xf32>)
   %y = arith.addf %a, %b : vector<4xf32>
   return %x, %y : vector<4xf32>, vector<4xf32>
 }'''
-_, log = run(source, '--pass-pipeline=builtin.module(func.func(frisk-analyze-register-pressure{stage=before},cse,frisk-analyze-register-pressure{stage=after}))')
+_, log = run(source, '--pass-pipeline=builtin.module(func.func(weft-analyze-register-pressure{stage=before},cse,weft-analyze-register-pressure{stage=after}))')
 reports = [r for r in log.split('EndRegisterPressure') if 'RegisterPressure:' in r]
 assert len(reports) == 2, log
 assert summary(reports[0])['peak-live'] == 12, log

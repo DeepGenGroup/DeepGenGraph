@@ -10,7 +10,7 @@ from pathlib import Path
 from check_auto_pipeline import TOOL, PASS, execute_cpu, fixture, main_ir, run
 from check_auto_pipeline_shm_reuse import physical_allocations, source as reuse_fixture
 
-VERSION = "--frisk-multiversion-buffer"
+VERSION = "--weft-multiversion-buffer"
 
 
 def check_serial(out, slots):
@@ -20,21 +20,21 @@ def check_serial(out, slots):
     assert "pipeline.num_stages" not in probe
     assert f"pipeline.slots = {slots} : i64" in probe
     assert "pipeline.prefetch_distance = 0 : i64" in probe
-    assert probe.count("frisk.alloc_buffer") == 2 * slots
-    assert probe.count("frisk.async_copy_gm_to_shm") == 2
-    assert probe.count("frisk.wait_buffer_ready") == 2
-    assert probe.count("frisk.sync_threads_in_block") == 1
+    assert probe.count("weft.alloc_buffer") == 2 * slots
+    assert probe.count("weft.async_copy_gm_to_shm") == 2
+    assert probe.count("weft.wait_buffer_ready") == 2
+    assert probe.count("weft.sync_threads_in_block") == 1
     loop = next(line for line in probe.splitlines() if "affine.for" in line)
     assert "step 3" in loop and "-> (f32, f32)" in loop
-    assert "!frisk.async_task" not in loop, "versioning added task carriers"
+    assert "!weft.async_task" not in loop, "versioning added task carriers"
     before = probe.split(loop, 1)[0]
-    assert "frisk.async_copy" not in before and "scf.if" not in before
-    assert "frisk.async_task_completed" not in probe, "versioning created a FIFO"
-    events = re.findall(r"frisk\.(?:async_copy_gm_to_shm|wait_buffer_ready)", probe)
-    assert events == ["frisk.async_copy_gm_to_shm", "frisk.wait_buffer_ready"] * 2
+    assert "weft.async_copy" not in before and "scf.if" not in before
+    assert "weft.async_task_completed" not in probe, "versioning created a FIFO"
+    events = re.findall(r"weft\.(?:async_copy_gm_to_shm|wait_buffer_ready)", probe)
+    assert events == ["weft.async_copy_gm_to_shm", "weft.wait_buffer_ready"] * 2
     # Every original wait still refers to its original issue, in place.
-    for task in re.findall(r"(%\w+) = frisk.async_copy_gm_to_shm", probe):
-        assert f"frisk.wait_buffer_ready {task} : !frisk.async_task" in probe
+    for task in re.findall(r"(%\w+) = weft.async_copy_gm_to_shm", probe):
+        assert f"weft.wait_buffer_ready {task} : !weft.async_task" in probe
     assert run([TOOL, VERSION, "--verify-each"], out)[0] == out
     assert run([TOOL, PASS + "=prefetch-distance=0", "--verify-each"], out)[0] == out
 
@@ -46,29 +46,29 @@ def main():
         # Execute the delayed-task model to check ring rotation and recurrences,
         # not just the presence of an attribute in printed IR.
         for hint, stages in (("2 : i64", 2), ("3 : i64", 3), (None, 2)):
-            attribute = "frisk.pipeline_opt" + (" = " + hint if hint else "")
-            source = fixture().replace("frisk.pipeline_hint = 2 : i64", attribute)
+            attribute = "weft.pipeline_opt" + (" = " + hint if hint else "")
+            source = fixture().replace("weft.pipeline_hint = 2 : i64", attribute)
             source += fixture(None, "reference") + main_ir()
             out, err = run([TOOL, VERSION, PASS, "--verify-each"], source)
             assert "skipped" not in err, err
             assert f"pipeline.num_stages = {stages} : i64" in out
             assert f"pipeline.slots = {stages} : i64" in out
-            assert "frisk.pipeline_opt" not in out
+            assert "weft.pipeline_opt" not in out
             execute_cpu(out, work, f"pipeline-opt-{stages}-{hint is None}")
-        disabled = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.pipeline_opt = 1 : i64")
+        disabled = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_opt = 1 : i64")
         out, _ = run([TOOL, VERSION, PASS], disabled)
         assert "pipeline.buffer_versioned" not in out and "pipeline.scheduled" not in out
         for hint in ('0 : i64', '-1 : i64', 'true', '"two"'):
-            source = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.pipeline_opt = " + hint)
-            assert "frisk.pipeline_opt" in run([TOOL, VERSION], source, ok=False)[1]
-        conflict = fixture().replace("frisk.pipeline_hint = 2 : i64",
-                                     "frisk.pipeline_hint = 2 : i64, frisk.pipeline_opt = 2 : i64")
+            source = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_opt = " + hint)
+            assert "weft.pipeline_opt" in run([TOOL, VERSION], source, ok=False)[1]
+        conflict = fixture().replace("weft.pipeline_hint = 2 : i64",
+                                     "weft.pipeline_hint = 2 : i64, weft.pipeline_opt = 2 : i64")
         assert "only one" in run([TOOL, VERSION], conflict, ok=False)[1]
         print("PASS pipeline_opt: 2/3 stages, unit marker, delayed DMA, disabled and invalid hints")
 
         for slots in (1, 2, 3, 4):
-            source = fixture().replace("frisk.pipeline_hint = 2 : i64",
-                                       f"frisk.buffer_slots = {slots} : i64")
+            source = fixture().replace("weft.pipeline_hint = 2 : i64",
+                                       f"weft.buffer_slots = {slots} : i64")
             source += fixture(None, "reference") + main_ir()
             out, err = run([TOOL, VERSION, "--verify-each"], source)
             assert "skipped" not in err, err
@@ -86,7 +86,7 @@ def main():
             assert f"pipeline.slots = {slots} : i64" in out
             assert f"pipeline.num_stages = {distance + 1} : i64" in out
             assert f"pipeline.prefetch_distance = {distance} : i64" in out
-            assert out.count("frisk.alloc_buffer") == 2 * slots + 2
+            assert out.count("weft.alloc_buffer") == 2 * slots + 2
             assert run([TOOL, option], out)[0] == out
             execute_cpu(out, work, f"slots{slots}-distance{distance}")
         print("PASS slots independent of stages: delayed task FIFO, guards, exit drains and repeated ring reuse")
@@ -112,7 +112,7 @@ def main():
         _, err = run([TOOL, VERSION, PASS], source)
         assert "prefetch address depends on a loop-carried" in err
         sync, _ = run([TOOL, VERSION], fixture(asynchronous=False))
-        assert sync.count("frisk.copy ") == 2 and "frisk.async_copy" not in sync
+        assert sync.count("weft.copy ") == 2 and "weft.async_copy" not in sync
         assert "pipeline.buffer_versioned" in sync
         print("PASS shared entry points, recurrence addresses without retiming, synchronous copy aliases")
 
@@ -126,17 +126,17 @@ def main():
         execute_cpu(combined.replace("gpu.barrier", ""), work, "versioned-storage-reuse")
         print("PASS version-only physical storage reuse: prefix reader, selected aliases and delayed DMA")
 
-        annotated = fixture().replace("frisk.pipeline_hint = 2 : i64",
-                                      "frisk.pipeline_hint = 2 : i64, frisk.buffer_slots = 4 : i64")
+        annotated = fixture().replace("weft.pipeline_hint = 2 : i64",
+                                      "weft.pipeline_hint = 2 : i64, weft.buffer_slots = 4 : i64")
         out, _ = run([TOOL, VERSION, PASS], annotated)
         assert "pipeline.slots = 4 : i64" in out and "pipeline.num_stages = 2 : i64" in out
         out, _ = run([TOOL, VERSION + "=slots=3", PASS], annotated)
         assert "pipeline.slots = 3 : i64" in out
 
         bad = {
-            "missing-wait": fixture().replace("    frisk.wait_buffer_ready %task_a : !frisk.async_task\n", ""),
+            "missing-wait": fixture().replace("    weft.wait_buffer_ready %task_a : !weft.async_task\n", ""),
             "escape": fixture().replace("    %x = memref.load", "    %alias = memref.cast %a : memref<1xf32, 3> to memref<?xf32, 3>\n    %x = memref.load"),
-            "early-reader": fixture().replace("    frisk.wait_buffer_ready %task_a : !frisk.async_task", "    %early = memref.load %a[%c0] : memref<1xf32, 3>\n    frisk.wait_buffer_ready %task_a : !frisk.async_task"),
+            "early-reader": fixture().replace("    weft.wait_buffer_ready %task_a : !weft.async_task", "    %early = memref.load %a[%c0] : memref<1xf32, 3>\n    weft.wait_buffer_ready %task_a : !weft.async_task"),
             "nonuniform": fixture().replace("  %r:2 = affine.for %i = %lb", "  %tid = gpu.thread_id x\n  %r:2 = affine.for %i = %tid"),
         }
         for source in bad.values():
@@ -149,7 +149,7 @@ def main():
             out, err = run([TOOL, f"{VERSION}=slots={slots}", f"{PASS}=prefetch-distance={distance}"], source)
             assert "skipped" in err and out == run([TOOL, f"{VERSION}=slots={slots}"], source)[0]
         for value in ('0 : i64', '-1 : i64', '"two"', '2.0 : f32'):
-            source = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.buffer_slots = " + value)
+            source = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.buffer_slots = " + value)
             run([TOOL, VERSION], source, ok=False)
         for option in (VERSION + "=slots=-1", PASS + "=prefetch-distance=-2"):
             run([TOOL, option], fixture(), ok=False)

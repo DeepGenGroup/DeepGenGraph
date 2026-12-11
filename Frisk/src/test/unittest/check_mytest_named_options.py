@@ -14,7 +14,7 @@ import tempfile
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
-    env = dict(os.environ, FRISK_GM_TO_SHM_MODE='async')
+    env = dict(os.environ, WEFT_GM_TO_SHM_MODE='async')
     with tempfile.TemporaryDirectory(prefix='mytest-cli-') as directory:
         missing = str(Path(directory) / 'missing.mlir')
 

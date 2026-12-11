@@ -3,7 +3,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Pass/Pass.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 // RTZ changes rounding relative to fptrunc: require explicit opt-in.
 bool parseSoftmaxCvtPackOption(llvm::StringRef arg, bool &enabled, bool &consumed);
 
@@ -12,5 +12,5 @@ bool parseSoftmaxCvtPackOption(llvm::StringRef arg, bool &enabled, bool &consume
 // The pass preserves the historical restriction to native-exp2 softmax paths.
 std::unique_ptr<Pass> createThreadSoftmaxCvtPackPass(bool enabled = false,
                                                  bool nativeExp2 = false);
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

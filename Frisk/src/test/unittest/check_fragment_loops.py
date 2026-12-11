@@ -100,7 +100,7 @@ func.func @main() -> i32 {
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='frisk-fragments-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='weft-fragments-') as tmp:
         work = Path(tmp)
         cases = {
             'pointwise': (vector_case('pointwise'), 1),
@@ -127,7 +127,7 @@ def main():
         source = work / 'fusion.mlir'
         source.write_text('module {\n' + ''.join(ir for ir, _ in cases.values()) + MAIN + '\n}')
         fused = work / 'fused.mlir'
-        run([TOOL, source, '--frisk-frag-ir-reorder', '--verify-each', '-o', fused])
+        run([TOOL, source, '--weft-frag-ir-reorder', '--verify-each', '-o', fused])
         text = fused.read_text()
         functions = re.split(r'  func.func @', text)[1:]
         for function in functions:
@@ -137,10 +137,10 @@ def main():
             expected = cases[name][1]
             assert function.count('affine.for') == expected, (name, function)
             if expected == 1:
-                assert 'frisk.fused' in function, name
+                assert 'weft.fused' in function, name
             print('PASS fusion', name)
         twice = work / 'twice.mlir'
-        run([TOOL, fused, '--frisk-frag-ir-reorder', '-o', twice])
+        run([TOOL, fused, '--weft-frag-ir-reorder', '-o', twice])
         assert fused.read_text() == twice.read_text(), 'fusion must reach a fixed point'
         for name, path in [('baseline', source), ('fused', fused)]:
             lowered, ll = work / f'{name}.llvm.mlir', work / f'{name}.ll'
@@ -157,31 +157,31 @@ def main():
         casts.write_text("""
 func.func @casts(%v: vector<2x4xf32>, %i: i32) -> (vector<2x4xf16>, f32)
     attributes {thread_num = 64 : i32} {
-  %a = frisk.cast %v : vector<2x4xf32> -> vector<2x4xf16>
-  %b = frisk.cast %i : i32 -> f32
+  %a = weft.cast %v : vector<2x4xf32> -> vector<2x4xf16>
+  %b = weft.cast %i : i32 -> f32
   return %a, %b : vector<2x4xf16>, f32
 }
 """)
         cast_ir = work / 'casts-out.mlir'
-        run([TOOL, casts, '--convert-friskbase-to-thread', '-o', cast_ir])
-        for token in ['frisk.fragment_loop', 'arith.truncf', 'arith.sitofp']:
+        run([TOOL, casts, '--convert-weftbase-to-thread', '-o', cast_ir])
+        for token in ['weft.fragment_loop', 'arith.truncf', 'arith.sitofp']:
             assert token in cast_ir.read_text(), token
-        assert 'frisk.cast' not in cast_ir.read_text()
+        assert 'weft.cast' not in cast_ir.read_text()
         print('PASS scalar/vector cast tiling')
         # Actual attention lowering: check fragments, not whole-vector operators.
         tiled = work / 'attention.mlir'
-        run([TOOL, TEST / 'test_friskBaseDebug.mlir', '--convert-friskbase-to-thread', '-o', tiled])
+        run([TOOL, TEST / 'test_weftBaseDebug.mlir', '--convert-weftbase-to-thread', '-o', tiled])
         ir = tiled.read_text()
-        for token in ['frisk.fragment_loop', 'frisk.fragment_shape', 'mask_fragment',
+        for token in ['weft.fragment_loop', 'weft.fragment_shape', 'mask_fragment',
                       'reduce_axis_fragment', 'arith.addf', 'math.exp2']:
             assert token in ir, token
         for line in ir.splitlines():
             if re.search(r'(?:arith\.(?:addf|subf|mulf|divf)|math.exp2) ', line):
                 assert not re.search(r'vector<2x(?:8|32)xf32>', line), line
         finalized = work / 'finalized.mlir'
-        run([TOOL, tiled, '--finalize-thread-tiling', '--frisk-frag-ir-reorder', '-o', finalized])
-        assert not re.search(r'frisk\.(?:to_threadTile|from_threadTile|buffer_view)', finalized.read_text())
-        assert 'frisk.fused' in finalized.read_text(), 'attention must expose fusible fragments'
+        run([TOOL, tiled, '--finalize-thread-tiling', '--weft-frag-ir-reorder', '-o', finalized])
+        assert not re.search(r'weft\.(?:to_threadTile|from_threadTile|buffer_view)', finalized.read_text())
+        assert 'weft.fused' in finalized.read_text(), 'attention must expose fusible fragments'
         print('PASS attention fragment tiling and finalization')
 
 

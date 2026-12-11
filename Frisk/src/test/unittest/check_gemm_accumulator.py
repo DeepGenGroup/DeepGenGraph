@@ -25,10 +25,10 @@ def run(source, *passes, error=None):
 
 def fixture(loop=False):
     a, b, c = 'memref<32x64xf16, 3>', 'memref<64x32xf16, 3>', 'memref<32x32xf32>'
-    body = f'''%g = frisk.gemm(%a, %b, %seed) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}'''
+    body = f'''%g = weft.gemm(%a, %b, %seed) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}'''
     if loop:
-        body = f'''%zero = frisk.zero : {c}
-        %initial = frisk.add %acc, %zero : {c}, {c} -> {c}
+        body = f'''%zero = weft.zero : {c}
+        %initial = weft.add %acc, %zero : {c}, {c} -> {c}
         %g = affine.for %i = 0 to 3 iter_args(%seed = %initial) -> {c} {{
           {body}
           affine.yield %g : {c}
@@ -38,7 +38,7 @@ def fixture(loop=False):
     return f'''func.func @gemm(%a: {a}, %b: {b}, %acc: {c}, %out: memref<32x32xf32, 1>)
       attributes {{thread_num = 64 : i32}} {{
       {body}
-      frisk.copy %g to %out [affine_map<() -> (2)>] : {c}, memref<32x32xf32, 1>
+      weft.copy %g to %out [affine_map<() -> (2)>] : {c}, memref<32x32xf32, 1>
       return
     }}'''
 
@@ -46,7 +46,7 @@ def fixture(loop=False):
 def main():
     source = fixture()
     normalized = run(source)
-    assert re.search(r'frisk.gemm\(%arg0, %arg1, %arg2\)', normalized)
+    assert re.search(r'weft.gemm\(%arg0, %arg1, %arg2\)', normalized)
     assert run(normalized) == normalized
     # Type/shape diagnostics must be verifier failures, never null casts/asserts.
     bad = source.replace('%acc: memref<32x32xf32>', '%acc: memref<32x32xf16>').replace(
@@ -63,25 +63,25 @@ def main():
     for loop in (False, True):
         for layout in ('shared', 'shuffle', 'b-permute', 'inner-inst-b-permute'):
             for typed in (False, True):
-                flag = '--convert-friskbase-to-fragment' if typed else '--convert-friskbase-to-thread'
+                flag = '--convert-weftbase-to-fragment' if typed else '--convert-weftbase-to-thread'
                 ir = run(fixture(loop), flag + '=matrix-loads=false wmma-layout=' + layout)
                 # K's init must be a slice of acc, not a freshly synthesized zero.
                 k_seeds = re.findall(r'affine.for [^\n]*iter_args\(%\w+ = (%\w+)\)', ir)
                 assert k_seeds, ir
                 if typed:
-                    extracts = set(re.findall(r'(%\w+) = frisk.extract_frag ', ir))
+                    extracts = set(re.findall(r'(%\w+) = weft.extract_frag ', ir))
                     assert any(seed in extracts for seed in k_seeds), ir
-                    assert 'frisk.gemm_frag' in ir
+                    assert 'weft.gemm_frag' in ir
                 else:
-                    extracts = set(re.findall(r'(%\w+) = vector.insert ', ir.split('frisk.warp_mma_rr')[0]))
+                    extracts = set(re.findall(r'(%\w+) = vector.insert ', ir.split('weft.warp_mma_rr')[0]))
                     assert any(seed in extracts for seed in k_seeds), ir
-                    assert 'frisk.warp_mma_rr' in ir
+                    assert 'weft.warp_mma_rr' in ir
                 if not loop:
-                    assert 'frisk.elementwise_frag "add"' not in ir and 'arith.addf' not in ir
+                    assert 'weft.elementwise_frag "add"' not in ir and 'arith.addf' not in ir
                 passes = ['--convert-fragment-to-thread'] if typed else []
-                final = run(ir, *passes, '--finalize-thread-tiling', '--lower-frisk-fragments', '--canonicalize', '--cse')
-                assert 'frisk.warp_mma_rr' in final
-                assert 'frisk.gemm(' not in final and 'frisk.to_threadTile' not in final
+                final = run(ir, *passes, '--finalize-thread-tiling', '--lower-weft-fragments', '--canonicalize', '--cse')
+                assert 'weft.warp_mma_rr' in final
+                assert 'weft.gemm(' not in final and 'weft.to_threadTile' not in final
                 if not loop:
                     assert 'arith.addf' not in final
     print('PASS nonzero and loop-carried seeds: typed/vector lowering, four layouts, no accumulator fusion passes')

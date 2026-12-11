@@ -2,7 +2,7 @@
   "schema": "deepgengraph.cpsat.baseline-provenance",
   "version": 1,
   "case": "causal",
-  "phase": "frisk-base-before-pipeline-schedule",
+  "phase": "weft-base-before-pipeline-schedule",
   "loop_id": "Attn_p2:0",
   "historical_measurement": {
     "artifact": "generated_ir/causal_v_double_buffer_reverse/group4.ll",
@@ -13,7 +13,7 @@
   },
   "input_source": "generated_ir/causal_cvt_pack_mytest/causal.input.mlir",
   "historical_input_sha256": "ebc04f67887a20a6e45cdf84304d41b3f0480b2dcd514b171daa22a4a299231a",
-  "input_sha256": "f7d0522b1bc2c49ce1344b215af55052190b229dd0184fb3ec9f1464a3fcdbb0",
+  "input_sha256": "358a9016455bb75b88faaddf85e6315984e462182db765877c4db996ac95fbff",
   "input_generation": {
     "generator": "generate_attention_ir.py",
     "shape": [
@@ -74,8 +74,8 @@
     "v-double-buffer": "1"
   },
   "environment": {
-    "FRISK_GM_TO_SHM_MODE": "async",
-    "FRISK_GM_TO_SHM_ALIGNMENT": "16"
+    "WEFT_GM_TO_SHM_MODE": "async",
+    "WEFT_GM_TO_SHM_ALIGNMENT": "16"
   },
   "mytest_sha256": "a01901f5717d796af468f0a48ccab697f4f6de2c56c4f7b34954fe7d62074fbb",
   "mytest_arguments_after_output": [
@@ -116,11 +116,11 @@
     "--pv-interleave=4",
     "--v-double-buffer=1"
   ],
-  "fingerprint": "0de87ae507c8bdb0a3c42b6d4c87965b07ad60347c67b0311d5a01d665af6bde",
-  "base_sha256": "cb606f3d45df7d12fab299f53989805dd18e6c4871f287a57acb60f3e9965e3b",
+  "fingerprint": "e83f7f99f3131a8ec18cd2801535a989744d4e590f05f3effdb50f7d17cdbc7c",
+  "base_sha256": "6b18026e6692934857603273672934dd30ff3a2a02de59dc58c8433acb03df0d",
   "identity_replay_exact": true,
   "final_llvm_identity_replay_exact": true,
-  "note": "schedule.json records the current compiler's original Base order with this config. Historical winners include later fragment/LLVM transformations and are not reproduced solely by this Base schedule. No new GPU timing is claimed.",
+  "note": "schedule.json records the current compiler's original Base order with this config. Historical winners include later fragment/LLVM transformations and are not reproduced solely by this Base schedule. No new GPU timing is claimed. IR names and fingerprints were migrated to Weft; compiler and measurement hashes retain their historical values.",
   "historical_late_schedule": {
     "v_read_mmac_ordinals": [
       128,

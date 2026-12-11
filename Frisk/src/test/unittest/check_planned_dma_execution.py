@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Execute the planned source/destination maps with the CPU DMA address shim."""
 import re
-import check_frisk_async_copy as dma
+import check_weft_async_copy as dma
 
 
 def main():
@@ -11,17 +11,17 @@ def main():
             dst = f'memref<{rows}x{cols}xi16, 3>'
             source = f'''module {{
               func.func @copy_kernel(%src: {src}) attributes {{thread_num = {threads} : i32}} {{
-                %dst = memref.alloc() alignment = 16 {{frisk.shared_pack_axis = 1 : i64,
-                    frisk.shared_pack = 8 : i64, frisk.shared_swizzles = array<i64: 8, 6, 9, 3>}} : {dst}
-                %task = frisk.async_copy_gm_to_shm %src to %dst {{alignment = 16 : i64,
-                    frisk.dma_bytes = 8 : i64}} : {src}, {dst} -> !frisk.async_task
-                frisk.wait_buffer_ready %task : !frisk.async_task
+                %dst = memref.alloc() alignment = 16 {{weft.shared_pack_axis = 1 : i64,
+                    weft.shared_pack = 8 : i64, weft.shared_swizzles = array<i64: 8, 6, 9, 3>}} : {dst}
+                %task = weft.async_copy_gm_to_shm %src to %dst {{alignment = 16 : i64,
+                    weft.dma_bytes = 8 : i64}} : {src}, {dst} -> !weft.async_task
+                weft.wait_buffer_ready %task : !weft.async_task
                 return
               }}
             }}'''
             planned = dma.lower(source,
-                '--convert-friskbase-to-thread=dma-export-widths=4,8,16', '--pack-shared-memory')
-            assert 'frisk.dma_destination_map' in planned and 'frisk.dma_source_map' in planned
+                '--convert-weftbase-to-thread=dma-export-widths=4,8,16', '--pack-shared-memory')
+            assert 'weft.dma_destination_map' in planned and 'weft.dma_source_map' in planned
             # Expose the owned allocation to the existing CPU harness after
             # planning/materialization, without changing any generated maps.
             allocation = re.search(r'^\s*(%\w+) = memref.alloc\(\)[^\n]* : (memref<[^\n]+>)$', planned, re.M)

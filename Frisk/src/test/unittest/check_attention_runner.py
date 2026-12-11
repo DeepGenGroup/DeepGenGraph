@@ -33,11 +33,11 @@ class AttentionRunnerTests(unittest.TestCase):
     def test_shared_input_pipeline_switches_change_lowering_hints(self):
         source=default_paths()[0].read_text()
         disabled=prepare_input(source,{'pipeline-stages':'none','loop-mark':'0'},'qk')
-        self.assertNotIn('frisk.qk_pipeline_hint',disabled)
-        self.assertIn('frisk.qk_simplify_loop = false',disabled)
+        self.assertNotIn('weft.qk_pipeline_hint',disabled)
+        self.assertIn('weft.qk_simplify_loop = false',disabled)
         enabled=prepare_input(source,{'pipeline-stages':'3','loop-mark':'1'},'qk')
-        self.assertIn('frisk.qk_pipeline_hint = 3 : i64',enabled)
-        self.assertIn('frisk.qk_simplify_loop = true',enabled)
+        self.assertIn('weft.qk_pipeline_hint = 3 : i64',enabled)
+        self.assertIn('weft.qk_simplify_loop = true',enabled)
         self.assertEqual(source.split('deepgengraph_triton.device_kernel',1)[1],
                          enabled.split('deepgengraph_triton.device_kernel',1)[1])
 
@@ -158,8 +158,8 @@ class AttentionRunnerTests(unittest.TestCase):
                                      '--set', 'pipeline-stages=none', '--set', 'loop-mark=0')
             self.assertEqual(result.returncode, 0, result.stderr)
             prepared = output.read_text()
-            self.assertNotIn('frisk.qk_pipeline_hint', prepared)
-            self.assertIn('frisk.qk_simplify_loop = false', prepared)
+            self.assertNotIn('weft.qk_pipeline_hint', prepared)
+            self.assertIn('weft.qk_simplify_loop = false', prepared)
             result = self.run_script('TuneAttention.py', '--dry-run', '--case', 'baseline',
                                      '--set', 'pipeline-stages=3', '--set', 'loop-mark=1')
             self.assertEqual(result.returncode, 0, result.stderr)

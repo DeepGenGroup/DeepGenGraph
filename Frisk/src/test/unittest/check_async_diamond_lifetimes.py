@@ -7,7 +7,7 @@ from pathlib import Path
 from check_register_lifetimes import run, body, normalize_metadata_ids
 
 LLVM = Path('/data2/xsl/install/bin')
-COPY = 'call void @__frisk_async_load_lds(ptr addrspace(1) %src, ptr addrspace(3) %dst, i32 8, i32 0, i32 0)'
+COPY = 'call void @__weft_async_load_lds(ptr addrspace(1) %src, ptr addrspace(3) %dst, i32 8, i32 0, i32 0)'
 
 
 def source(effect=COPY, marker=True, reverse=False, forwarding=False,
@@ -46,13 +46,13 @@ exit:
         entry = entry.replace('br label %head', 'br i1 %bypass, label %head, label %join')
         join = join.replace('join:\n', 'join:\n  %seed = phi <4 x i32> [zeroinitializer, %entry], [%first, %head], [%first, %issue]\n  %iv = phi i32 [0, %entry], [%i, %head], [%i, %issue]\n')
         join = join.replace('%sum = add <4 x i32> %first', '%sum = add <4 x i32> %seed').replace('%next = add i32 %i', '%next = add i32 %iv')
-    attrs = ' "frisk.cross_bn_k0"="shared-plan-v1"' if marker else ''
+    attrs = ' "weft.cross_bn_k0"="shared-plan-v1"' if marker else ''
     return '''target triple = "amdgcn-amd-amdhsa"
 declare i32 @llvm.amdgcn.workitem.id.x()
 declare void @llvm.amdgcn.s.barrier()
 declare void @llvm.amdgcn.asyncmark()
 declare void @llvm.amdgcn.wait.asyncmark(i16)
-declare void @__frisk_async_load_lds(ptr addrspace(1), ptr addrspace(3), i32, i32, i32) convergent
+declare void @__weft_async_load_lds(ptr addrspace(1), ptr addrspace(3), i32, i32, i32) convergent
 declare void @llvm.amdgcn.global.load.async.lds(ptr addrspace(1), ptr addrspace(3), i32, i32, i32)
 declare void @unknown()
 declare <4 x i32> @llvm.hcu.ds.read.m32x16.b16.v4i32.p3(ptr addrspace(3), i32) convergent
@@ -64,7 +64,7 @@ def main():
     cases = 0
     for reverse in (False, True):
         for forwarding in (False, True):
-            for copy in (COPY, COPY.replace('@__frisk_async_load_lds', '@llvm.amdgcn.global.load.async.lds').replace('i32 8,', 'i32 16,')):
+            for copy in (COPY, COPY.replace('@__weft_async_load_lds', '@llvm.amdgcn.global.load.async.lds').replace('i32 8,', 'i32 16,')):
                 original = source(copy, reverse=reverse, forwarding=forwarding)
                 result = run([tool, '--optimize-register-lifetimes', '-'], original)
                 run([LLVM/'opt', '-passes=verify', '-disable-output', '-'], result)

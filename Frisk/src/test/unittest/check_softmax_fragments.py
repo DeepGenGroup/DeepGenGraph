@@ -24,9 +24,9 @@ def fixture():
                       f'  %i{f}_{lane} = insertelement <4 x float> '+
                       ('poison' if lane == 0 else f'%i{f}_{lane-1}')+
                       f', float %e{f}_{lane}, i32 {lane}']
-        lines += [f'  %r{f} = call <4 x float> asm sideeffect "", "=v,0"(<4 x float> %i{f}_3) #0, !frisk.register_lifetimes !0',
+        lines += [f'  %r{f} = call <4 x float> asm sideeffect "", "=v,0"(<4 x float> %i{f}_3) #0, !weft.register_lifetimes !0',
                   f'  %h{f} = fptrunc <4 x float> %r{f} to <4 x half>',
-                  f'  %p{f} = call <4 x half> asm sideeffect "", "=v,0"(<4 x half> %h{f}) #0, !frisk.register_lifetimes !0']
+                  f'  %p{f} = call <4 x half> asm sideeffect "", "=v,0"(<4 x half> %h{f}) #0, !weft.register_lifetimes !0']
         if f%2:
             for lane in range(4):
                 lines.append(f'  %sum{f}_{lane} = fadd float %e{f-1}_{lane}, %e{f}_{lane}')
@@ -43,7 +43,7 @@ def fixture():
 
 def insts(text):
     return [re.sub(r', ![\w.]+ !\d+', '', re.sub(r' #\d+', '', l.strip()))
-            for l in text.splitlines() if l.startswith('  ') and '!frisk.softmax_fragments' not in l]
+            for l in text.splitlines() if l.startswith('  ') and '!weft.softmax_fragments' not in l]
 
 
 def main():

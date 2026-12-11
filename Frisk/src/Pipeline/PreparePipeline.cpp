@@ -5,7 +5,7 @@
 #include "Pipeline/SharedPipelinePlan.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
@@ -29,12 +29,12 @@ namespace {
 static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
   SmallVector<affine::AffineForOp> loops;
   kernel.walk<WalkOrder::PostOrder>([&](affine::AffineForOp loop) {
-    auto full = loop->getAttrOfType<BoolAttr>("frisk.loopUnrollFull");
+    auto full = loop->getAttrOfType<BoolAttr>("weft.loopUnrollFull");
     if (!full || !full.getValue()) return;
     bool inner = false;
     for (Operation *p = loop; p && p != kernel; p = p->getParentOp()) {
       if (pipeline::hasLoopPipelineHint(p) || p->hasAttr(pipeline::loopBufferSlotsAttr) ||
-          frisk::hasAnyScheduleAttr(p) ||
+          weft::hasAnyScheduleAttr(p) ||
           p->hasAttr(pipeline::crossIterationPlanAttr)) return;
       if (p != loop && isa<affine::AffineForOp, scf::ForOp>(p)) inner = true;
     }
@@ -49,13 +49,13 @@ static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
     loop.getBody()->walk([&](Operation *) { ++size; });
     uint64_t cost = size * (*count - 1);
     if (cost > remaining) continue;
-    // Frisk Base's legacy vector copy mutates subsequent uses of an iter_arg.
+    // Weft Base's legacy vector copy mutates subsequent uses of an iter_arg.
     // MLIR's generic unroller only understands SSA yields. Restore that SSA
     // recurrence first, or all clones would write/read the initial carrier.
-    SmallVector<frisk::CopyOp> updates;
+    SmallVector<weft::CopyOp> updates;
     DenseSet<Value> destinations;
     bool valid = true;
-    loop.walk([&](frisk::CopyOp copy) {
+    loop.walk([&](weft::CopyOp copy) {
       auto dst = dyn_cast<VectorType>(copy.getDst().getType());
       if (!dst || copy.hasValueResult()) return;
       auto arg = dyn_cast<BlockArgument>(copy.getDst());
@@ -77,7 +77,7 @@ static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
     if (!valid) continue;
     for (auto copy : updates) {
       OpBuilder b(copy);
-      Value next = b.create<frisk::CastOp>(copy.getLoc(), copy.getDst().getType(), copy.getSrc());
+      Value next = b.create<weft::CastOp>(copy.getLoc(), copy.getDst().getType(), copy.getSrc());
       for (OpOperand &use : llvm::make_early_inc_range(copy.getDst().getUses()))
         if (use.getOwner() != copy && copy->isBeforeInBlock(use.getOwner())) use.set(next);
       copy.erase();
@@ -90,20 +90,20 @@ static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
   // Unrolling makes the temporary vector carriers redundant. Keep the direct
   // computed-tile edges visible to layout inference: otherwise an artificial
   // memref/vector boundary can materialize the QK accumulator in shared memory.
-  SmallVector<frisk::CastOp> casts;
-  kernel.walk([&](frisk::CastOp cast) { casts.push_back(cast); });
+  SmallVector<weft::CastOp> casts;
+  kernel.walk([&](weft::CastOp cast) { casts.push_back(cast); });
   for (auto outer : casts) {
-    auto inner = outer->getOperand(0).getDefiningOp<frisk::CastOp>();
+    auto inner = outer->getOperand(0).getDefiningOp<weft::CastOp>();
     if (!inner || !isa<VectorType>(inner->getResult(0).getType())) continue;
     Value original = inner->getOperand(0);
     if (original.getType() != outer->getResult(0).getType() ||
-        !isa_and_nonnull<frisk::GemmOp, frisk::ZeroOp>(original.getDefiningOp())) continue;
+        !isa_and_nonnull<weft::GemmOp, weft::ZeroOp>(original.getDefiningOp())) continue;
     outer->getResult(0).replaceAllUsesWith(original);
     outer.erase();
     // Do not erase inner until after the traversal: it may be in casts too.
   }
-  SmallVector<frisk::CastOp> dead;
-  kernel.walk([&](frisk::CastOp cast) {
+  SmallVector<weft::CastOp> dead;
+  kernel.walk([&](weft::CastOp cast) {
     if (cast->use_empty()) dead.push_back(cast);
   });
   for (auto cast : llvm::reverse(dead)) cast.erase();

@@ -9,6 +9,6 @@
     "vo-tile": 32
   },
   "environment": {
-    "FRISK_GM_TO_SHM_MODE": "legacy"
+    "WEFT_GM_TO_SHM_MODE": "legacy"
   }
 }

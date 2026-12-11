@@ -4,7 +4,7 @@
 #include "Analysis/LowerInfo.h"
 #include "llvm/Support/MathExtras.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 // A square transpose exchanges register bits with the column lane bits.
 // Keep this predicate shared by inference and conversion planning. No kernel
 // names, matrix sizes, or instruction spelling participate in the decision.
@@ -74,5 +74,5 @@ inline bool makeWmmaInnerInstBPermutedC(LowerInfo &info) {
   info.logicalTransform = AffineMap::get(2, 0, {row, logicalCol}, ctx);
   return true;
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

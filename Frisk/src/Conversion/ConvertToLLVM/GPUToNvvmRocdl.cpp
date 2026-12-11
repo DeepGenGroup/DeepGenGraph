@@ -3,7 +3,7 @@
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -14,7 +14,7 @@
 #include "Conversion/ConvertToLLVM/Passes.h"
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 namespace {
 
 // ===================================================================
@@ -345,7 +345,7 @@ struct GPUShuffleOpToROCDLLowering : public OpConversionPattern<gpu::ShuffleOp> 
 struct LowerGPUShuffleToROCDLPass
     : PassWrapper<LowerGPUShuffleToROCDLPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerGPUShuffleToROCDLPass)
-  StringRef getArgument() const final { return "frisk-lower-gpu-shuffle"; }
+  StringRef getArgument() const final { return "weft-lower-gpu-shuffle"; }
   StringRef getDescription() const final {
     return "Lower only GPU shuffles to ROCDL, preserving structured control flow";
   }
@@ -547,10 +547,10 @@ struct GPUBarrierToNVVMLowering : public OpRewritePattern<gpu::BarrierOp> {
 // Emit their exact overloaded declarations and calls instead of asking the
 // host LLVM intrinsic registry to recognize a target it does not support.
 struct ReadMatrixFromShmLowering
-    : ConvertOpToLLVMPattern<frisk::ReadMatrixFromShmOp> {
+    : ConvertOpToLLVMPattern<weft::ReadMatrixFromShmOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
-  LogicalResult matchAndRewrite(frisk::ReadMatrixFromShmOp op,
+  LogicalResult matchAndRewrite(weft::ReadMatrixFromShmOp op,
       OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     auto resultType = dyn_cast_or_null<VectorType>(
@@ -605,9 +605,9 @@ struct ReadMatrixFromShmLowering
 
 // All selection/rounding proofs belong to ThreadIR. This lowering preserves
 // lane order and both lifetime boundaries, without rediscovering softmax.
-struct ConvertPackLowering : ConvertOpToLLVMPattern<frisk::ConvertPackOp> {
+struct ConvertPackLowering : ConvertOpToLLVMPattern<weft::ConvertPackOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-  LogicalResult matchAndRewrite(frisk::ConvertPackOp op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(weft::ConvertPackOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &r) const override {
     auto loc = op.getLoc();
     auto anchor = [&](Value value) -> Value {
@@ -616,7 +616,7 @@ struct ConvertPackLowering : ConvertOpToLLVMPattern<frisk::ConvertPackOp> {
           /*has_side_effects=*/true, /*is_align_stack=*/false,
           LLVM::tailcallkind::TailCallKind::None, /*convergent=*/true,
           /*asm_dialect=*/nullptr, /*operand_attrs=*/nullptr);
-      assembly->setAttr("frisk.register_anchor", r.getUnitAttr());
+      assembly->setAttr("weft.register_anchor", r.getUnitAttr());
       return assembly.getResult(0);
     };
     Value input = anchor(adaptor.getInput());
@@ -705,7 +705,7 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
 
     Codetarget.addIllegalDialect<gpu::GPUDialect>();
     // No CUDA fallback: this collective's lane semantics are HCU-specific.
-    Codetarget.addIllegalOp<frisk::ReadMatrixFromShmOp, frisk::ConvertPackOp>();
+    Codetarget.addIllegalOp<weft::ReadMatrixFromShmOp, weft::ConvertPackOp>();
     Codetarget.addLegalDialect<LLVM::LLVMDialect, ROCDL::ROCDLDialect, NVVM::NVVMDialect>();
 
     if (target == Target::ROCm) {
@@ -788,7 +788,7 @@ struct LLVMFuncOpAddGPUAttrPass : public PassWrapper<LLVMFuncOpAddGPUAttrPass, O
 }  // end namespace
 
 
-namespace mlir::frisk {
+namespace mlir::weft {
   std::unique_ptr<Pass> createLowerGPUShuffleToROCDLPass() {
     return std::make_unique<LowerGPUShuffleToROCDLPass>();
   }

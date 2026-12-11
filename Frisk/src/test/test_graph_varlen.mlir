@@ -38,7 +38,7 @@
 //    全局 memref/view 为动态形状，但计算 tensor 和 shared buffer 保持固定形状。
 //    每个 subview 的大小都先截到合法范围；mask 不能修复越界的 subview。
 //
-// 5. MASKED-IO 是接口提案，当前 FriskGraphOps.td 尚未实现：
+// 5. MASKED-IO 是接口提案，当前 WeftGraphOps.td 尚未实现：
 //    mem_mask(row_origin,col_origin,row_limit,col_limit) -> tensor<MxNxi1>
 //      mask[i,j] = (0 <= row_origin+i < row_limit &&
 //                   0 <= col_origin+j < col_limit)，本身不访问内存。
@@ -57,7 +57,7 @@
 //      先通过表把逻辑 key position 映射到物理 page，再做 page 内访存。
 //      跨越不连续物理 page 的 tile 需要分段/gather，不能用一个普通 subview 表示。
 //
-// FriskGraph 以未注册方言解析；此文件是接口与算法示意，不是可执行 kernel。
+// WeftGraph 以未注册方言解析；此文件是接口与算法示意，不是可执行 kernel。
 // 仅验证标准操作、类型和语法（不会验证自定义操作的实现）：
 //   mlir-opt --allow-unregistered-dialect test_graph_varlen.mlir -o /dev/null
 
@@ -105,13 +105,13 @@ module {
       %key_end = arith.addi %past_len, %q_end : index
       // key_end <= kv_len；最后一个有效 query 的位置为 key_end-1。
       // 访存 mask 使用局部 Q 坐标；causal mask 使用完整序列的绝对坐标。
-      %q_mem_mask = "friskgraph.mem_mask"(%q_start, %c0, %q_len, %c128)
+      %q_mem_mask = "weftgraph.mem_mask"(%q_start, %c0, %q_len, %c128)
           : (index, index, index, index) -> tensor<128x128xi1>
       %q_view = memref.subview %Q[%bz, %by, %q_start, 0]
           [1, 1, %q_valid, 128] [1, 1, 1, 1]
           : memref<?x32x?x128xf16, 1>
             to memref<?x128xf16, strided<[128, 1], offset: ?>, 1>
-      %q_tile = "friskgraph.load"(%q_view, %q_mem_mask, %zero_f16)
+      %q_tile = "weftgraph.load"(%q_view, %q_mem_mask, %zero_f16)
           : (memref<?x128xf16, strided<[128, 1], offset: ?>, 1>,
              tensor<128x128xi1>, f16)
             -> tensor<128x128xf16>
@@ -119,10 +119,10 @@ module {
 
       // Two independent 32 KiB shared buffers, allocated once per block.
       // Allocation does not initialize memory; every iteration stores before load.
-      %k_shm = "friskgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
-      %v_shm = "friskgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
+      %k_shm = "weftgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
+      %v_shm = "weftgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
 
-      // FriskGraph online_softmax uses rank-one row state [BM].
+      // WeftGraph online_softmax uses rank-one row state [BM].
       %init_max = tensor.splat %neg_inf : tensor<128xf32>
       %init_sum = tensor.splat %zero : tensor<128xf32>
       %init_acc = tensor.splat %zero : tensor<128x128xf32>
@@ -135,7 +135,7 @@ module {
           -> (tensor<128x128xf32>, tensor<128xf32>, tensor<128xf32>) {
         %kv_remaining = arith.subi %key_end, %n : index
         %kv_valid = arith.minui %kv_remaining, %c128 : index
-        %kv_mem_mask = "friskgraph.mem_mask"(%n, %c0, %key_end, %c128)
+        %kv_mem_mask = "weftgraph.mem_mask"(%n, %c0, %key_end, %c128)
             : (index, index, index, index) -> tensor<128x128xi1>
         %k_view = memref.subview %K_cache[%bz, %by, %n, 0]
             [1, 1, %kv_valid, 128] [1, 1, 1, 1]
@@ -148,21 +148,21 @@ module {
 
         // Global -> tensor value -> shared storage. A lowering may fuse each
         // load/store pair into a copy while preserving the graph's ordering.
-        %k_global = "friskgraph.load"(%k_view, %kv_mem_mask, %zero_f16)
+        %k_global = "weftgraph.load"(%k_view, %kv_mem_mask, %zero_f16)
             : (memref<?x128xf16, strided<[128, 1], offset: ?>, 1>,
                tensor<128x128xi1>, f16)
               -> tensor<128x128xf16>
-        %v_global = "friskgraph.load"(%v_view, %kv_mem_mask, %zero_f16)
+        %v_global = "weftgraph.load"(%v_view, %kv_mem_mask, %zero_f16)
             : (memref<?x128xf16, strided<[128, 1], offset: ?>, 1>,
                tensor<128x128xi1>, f16)
               -> tensor<128x128xf16>
-        "friskgraph.store"(%k_global, %k_shm)
+        "weftgraph.store"(%k_global, %k_shm)
             : (tensor<128x128xf16>, memref<128x128xf16, 3>) -> ()
-        "friskgraph.store"(%v_global, %v_shm)
+        "weftgraph.store"(%v_global, %v_shm)
             : (tensor<128x128xf16>, memref<128x128xf16, 3>) -> ()
-        %k_tile = "friskgraph.load"(%k_shm)
+        %k_tile = "weftgraph.load"(%k_shm)
             : (memref<128x128xf16, 3>) -> tensor<128x128xf16>
-        %v_tile = "friskgraph.load"(%v_shm)
+        %v_tile = "weftgraph.load"(%v_shm)
             : (memref<128x128xf16, 3>) -> tensor<128x128xf16>
 
         %k_t_empty = tensor.empty() : tensor<128x128xf16>
@@ -170,7 +170,7 @@ module {
             outs(%k_t_empty : tensor<128x128xf16>) permutation = [1, 0]
 
         // S = (Q * scale) @ K^T, with f32 accumulation.
-        %scores = "friskgraph.matmul"(%q_scaled, %k_tile_t)
+        %scores = "weftgraph.matmul"(%q_scaled, %k_tile_t)
             : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
 
         // Padding key 必须从 softmax 中排除，只有访存补零是不够的。
@@ -192,7 +192,7 @@ module {
         // m' = max(m, rowmax(S)); alpha = exp2(m-m'); P = exp2(S-m').
         // l' = alpha*l + rowsum(P). P is unnormalized.
         %next_max, %next_sum, %weights, %rescale =
-            "friskgraph.online_softmax"(%masked_scores, %row_max, %row_sum)
+            "weftgraph.online_softmax"(%masked_scores, %row_max, %row_sum)
             {exp_base = "2"}
             : (tensor<128x128xf32>, tensor<128xf32>, tensor<128xf32>)
               -> (tensor<128xf32>, tensor<128xf32>, tensor<128x128xf32>, tensor<128xf32>)
@@ -203,7 +203,7 @@ module {
             outs(%rescale_empty : tensor<128x128xf32>) dimensions = [1]
         %scaled_acc = arith.mulf %acc, %rescale_2d : tensor<128x128xf32>
         %p = arith.truncf %weights : tensor<128x128xf32> to tensor<128x128xf16>
-        %pv = "friskgraph.matmul"(%p, %v_tile)
+        %pv = "weftgraph.matmul"(%p, %v_tile)
             : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
         %next_acc = arith.addf %scaled_acc, %pv : tensor<128x128xf32>
         scf.yield %next_acc, %next_max, %next_sum
@@ -221,7 +221,7 @@ module {
           [1, 1, %q_valid, 128] [1, 1, 1, 1]
           : memref<?x32x?x128xf16, 1>
             to memref<?x128xf16, strided<[128, 1], offset: ?>, 1>
-      "friskgraph.store"(%o_tile, %o_view, %q_mem_mask)
+      "weftgraph.store"(%o_tile, %o_view, %q_mem_mask)
           : (tensor<128x128xf16>,
              memref<?x128xf16, strided<[128, 1], offset: ?>, 1>,
              tensor<128x128xi1>) -> ()

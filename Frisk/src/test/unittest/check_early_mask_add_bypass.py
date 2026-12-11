@@ -7,10 +7,10 @@ import tempfile
 from pathlib import Path
 
 TOOL = Path(sys.argv[1]).resolve()
-RAW_SOURCE = (Path(__file__).resolve().parents[1] / 'test_friskBase.mlir').read_text()
+RAW_SOURCE = (Path(__file__).resolve().parents[1] / 'test_weftBase.mlir').read_text()
 SOURCE = re.sub(r'%25 = scf.if %24 -> \(f32\) \{.*?\} else \{.*?\n        \}',
                 '%25 = arith.select %24, %cst_0, %cst : f32', RAW_SOURCE, flags=re.S)
-CONSUMER = '%16 = frisk.add %qk, %maskTIle'
+CONSUMER = '%16 = weft.add %qk, %maskTIle'
 
 
 def region(text, start):
@@ -32,22 +32,22 @@ def uniform_branches(text):
             continue
         masked, end = region(text, end + len(' else '))
         attrs = text[end:].split('\n', 1)[0]
-        if 'frisk.uniform_mask' in attrs:
+        if 'weft.uniform_mask' in attrs:
             yield clear, masked, attrs
 
 
 def main():
-    multi = SOURCE.replace('%maskTIle = frisk.mask',
-        '%score2 = frisk.mul %qk, %cst_1 : memref<64x32xf32>, f32 -> memref<64x32xf32>\n'
-        '      %maskTIle = frisk.mask')
-    multi = multi.replace(CONSUMER, '%extra = frisk.add %score2, %maskTIle : '
+    multi = SOURCE.replace('%maskTIle = weft.mask',
+        '%score2 = weft.mul %qk, %cst_1 : memref<64x32xf32>, f32 -> memref<64x32xf32>\n'
+        '      %maskTIle = weft.mask')
+    multi = multi.replace(CONSUMER, '%extra = weft.add %score2, %maskTIle : '
         'memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      ' + CONSUMER)
-    multi = multi.replace('%qkme = frisk.exp2 %16',
-        '%sum = frisk.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> '
-        '-> memref<64x32xf32>\n      %qkme = frisk.exp2 %sum')
+    multi = multi.replace('%qkme = weft.exp2 %16',
+        '%sum = weft.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> '
+        '-> memref<64x32xf32>\n      %qkme = weft.exp2 %sum')
     cases = [
         ('rhs', SOURCE, 'approx', True, True, 'bypassed'),
-        ('lhs', SOURCE.replace(CONSUMER, '%16 = frisk.add %maskTIle, %qk'),
+        ('lhs', SOURCE.replace(CONSUMER, '%16 = weft.add %maskTIle, %qk'),
          'approx', True, True, 'bypassed'),
         ('off', SOURCE, 'off', True, True, None),
         ('no-uniform', SOURCE, 'approx', False, True, 'select-bypass'),
@@ -67,7 +67,7 @@ def main():
         ('64-threads', SOURCE.replace('thread_num = 128', 'thread_num = 64'),
          'approx', True, True, 'bypassed'),
         ('256-threads', SOURCE.replace('thread_num = 128 : i32',
-            'thread_num = 256 : i32, frisk.block_warps = array<i64: 4, 1>'),
+            'thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>'),
          'approx', True, True, 'bypassed'),
     ]
     for attr in ('strictfp', 'llvm.strictfp', 'optnone', 'llvm.optnone',
@@ -91,16 +91,16 @@ def main():
             for name, source, mode, uniform, fuse, reason in cases:
                 options = (f'uniform-masks={str(uniform).lower()} '
                            f'fuse-mask-add={str(fuse).lower()}')
-                passes = ['--convert-friskbase-to-' + ('fragment' if typed else 'thread') + '=' + options]
+                passes = ['--convert-weftbase-to-' + ('fragment' if typed else 'thread') + '=' + options]
                 text, log = run(source, passes)
-                assert 'frisk.mask_add_bypass' not in text
+                assert 'weft.mask_add_bypass' not in text
                 if typed:
                     text, log = run(text, ['--convert-fragment-to-thread'])
-                text, log = run(text, ['--finalize-thread-tiling', '--lower-frisk-fragments', '--ir-deep-optimize',
+                text, log = run(text, ['--finalize-thread-tiling', '--lower-weft-fragments', '--ir-deep-optimize',
                     '--canonicalize', '--cse',
-                    '--frisk-bypass-mask-adds=mode=' + mode, '--canonicalize', '--cse'])
+                    '--weft-bypass-mask-adds=mode=' + mode, '--canonicalize', '--cse'])
                 bypassed = reason in ('bypassed', 'select-bypass', 'unfused-bypass')
-                assert ('frisk.mask_add_bypass' in text) == bypassed, (typed, name, log)
+                assert ('weft.mask_add_bypass' in text) == bypassed, (typed, name, log)
                 if reason == 'unfused-bypass':
                     counts = re.search(r': (\d+) groups, (\d+) additions bypassed', log)
                     assert counts and int(counts[1]) == 1 and int(counts[2]) >= 2, (name, log)
@@ -108,7 +108,7 @@ def main():
                     branches = list(uniform_branches(text))
                     assert len(branches) == 1, (typed, name)
                     clear, masked, attrs = branches[0]
-                    assert 'frisk.mask_add_bypass' in attrs
+                    assert 'weft.mask_add_bypass' in attrs
                     assert 'arith.addf' not in clear, clear
                     assert 'arith.addf' in masked
                     assert 'fastmath' not in masked
@@ -120,12 +120,12 @@ def main():
                     assert len(branches) == 1 and 'arith.addf' in branches[0][0], (typed, name)
                 if name == 'rhs':
                     parsed, _ = run(text, [])
-                    again, _ = run(text, ['--frisk-bypass-mask-adds=mode=' + mode])
+                    again, _ = run(text, ['--weft-bypass-mask-adds=mode=' + mode])
                     assert parsed == again, 'not idempotent'
                 print('PASS', 'typed' if typed else 'direct', name, flush=True)
             for invalid in ('legal', 'invalid'):
                 _, error = run('module { func.func @f() { return } }',
-                    ['--frisk-bypass-mask-adds=mode=' + invalid], ok=False)
+                    ['--weft-bypass-mask-adds=mode=' + invalid], ok=False)
                 assert 'mask-add-bypass must be off or approx' in error
 
 

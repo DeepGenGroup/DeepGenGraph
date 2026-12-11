@@ -18,7 +18,7 @@
 #include <optional>
 #include <tuple>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 static constexpr unsigned kLLVMIndexBitwidth = 64;
 
@@ -293,7 +293,7 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInit
     pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createLowerAffinePass());                     // affine -> scf/vector
   // pm.addPass(mlir::createParallelLoopToGpuPass());               // scf.parallelOp -> gpu...
-  pm.addPass(mlir::frisk::createVectorSafeCanonicalizerPass());
+  pm.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createSymbolDCEPass());
   if (mlir::failed(pm.run(mod)))
@@ -352,7 +352,7 @@ static Value materializeSignatureExpr(Attribute attr, func::FuncOp function,
 
 static LogicalResult materializeSignatureABI(ModuleOp module) {
   for (auto function : module.getOps<func::FuncOp>()) {
-    Attribute attr = function->getAttr("frisk.kernel_signature");
+    Attribute attr = function->getAttr("weft.kernel_signature");
     if (!attr) continue;
     auto signature = dyn_cast<ArrayAttr>(attr);
     auto reject = [&](StringRef message) { return function.emitError(message); };
@@ -430,8 +430,8 @@ static LogicalResult materializeSignatureABI(ModuleOp module) {
       pointer.replaceAllUsesExcept(descriptor.getResult(), descriptor);
     }
     function.setType(FunctionType::get(module.getContext(), inputs, {}));
-    function->removeAttr("frisk.kernel_signature");
-    function->removeAttr("frisk.seq_len_args");
+    function->removeAttr("weft.kernel_signature");
+    function->removeAttr("weft.seq_len_args");
   }
   return success();
 }
@@ -443,7 +443,7 @@ static LogicalResult materializeSignatureABI(ModuleOp module) {
 // BHDS transpose. Local tiles remain static throughout the pipeline.
 static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
   for (auto function : module.getOps<func::FuncOp>()) {
-    auto lengths = function->getAttrOfType<DenseI64ArrayAttr>("frisk.seq_len_args");
+    auto lengths = function->getAttrOfType<DenseI64ArrayAttr>("weft.seq_len_args");
     bool dynamic = llvm::any_of(function.getArgumentTypes(), [](Type type) {
       auto memref = dyn_cast<MemRefType>(type);
       return memref && !memref.hasStaticShape();
@@ -455,7 +455,7 @@ static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
         function.getNumResults() || !function->hasAttr("thread_num") ||
         !function.getArgument(4).getType().isIndex() ||
         !function.getArgument(5).getType().isIndex())
-      return reject("dynamic attention ABI requires Q/K/V/O, qLen/kvLen index arguments and frisk.seq_len_args = array<i64: 4, 5, 5, 4>");
+      return reject("dynamic attention ABI requires Q/K/V/O, qLen/kvLen index arguments and weft.seq_len_args = array<i64: 4, 5, 5, 4>");
     if (!SymbolTable::symbolKnownUseEmpty(function, module))
       return reject("dynamic attention ABI requires an externally launched kernel without symbol uses");
 
@@ -513,7 +513,7 @@ static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
       pointer.replaceAllUsesExcept(descriptor.getResult(), descriptor);
     }
     function.setType(FunctionType::get(module.getContext(), inputs, {}));
-    function->removeAttr("frisk.seq_len_args");
+    function->removeAttr("weft.seq_len_args");
   }
   return success();
 }
@@ -532,13 +532,13 @@ bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
 
   // 1. 结构与高阶方言转换 (SCF, Affine, Vector -> SCF)
   pm.addNestedPass<mlir::func::FuncOp>(mlir::createLoopInvariantCodeMotionPass());
-  pm.addPass(mlir::frisk::createAmendAllocaOpAddrSpacePass(target));
+  pm.addPass(mlir::weft::createAmendAllocaOpAddrSpacePass(target));
   // Tile descriptors can now contain subviews with dynamic origins. The
   // final memref-to-LLVM pass expects those metadata operations expanded.
   pm.addPass(mlir::memref::createExpandStridedMetadataPass());
   pm.addPass(mlir::createConvertVectorToSCFPass());
   pm.addPass(mlir::createLowerAffinePass());
-  pm.addPass(mlir::frisk::createVectorSafeCanonicalizerPass());
+  pm.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   // CP-SAT permits local duplicate cleanup but owns the remaining barriers.
   pm.addNestedPass<mlir::func::FuncOp>(createSynchronizationCleanupPass(
@@ -561,9 +561,9 @@ bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
   pm.addPass(mlir::createConvertFuncToLLVMPass(funcOptions));
 
   // 3. GPU / ROCDL / NVVM 降级
-  pm.addPass(createLowerFriskSchedBarrierPass(target));
-  pm.addPass(mlir::frisk::createLLVMFuncOpAddGPUAttrPass(target));
-  pm.addPass(mlir::frisk::createGPUToROCDLOrNVVMPass(target, kLLVMIndexBitwidth,
+  pm.addPass(createLowerWeftSchedBarrierPass(target));
+  pm.addPass(mlir::weft::createLLVMFuncOpAddGPUAttrPass(target));
+  pm.addPass(mlir::weft::createGPUToROCDLOrNVVMPass(target, kLLVMIndexBitwidth,
                                                  nativeExp2));
 
   // 4. Vector lowering can create arith constants and UB poison values, so it
@@ -585,7 +585,7 @@ bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
 
   // 6. 清理多余的类型转换 Cast 及优化
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
-  pm.addPass(mlir::frisk::createVectorSafeCanonicalizerPass());
+  pm.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createSymbolDCEPass());
 
@@ -595,4 +595,4 @@ bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
 
   return true;
 }
-}  // namespace mlir::frisk
+}  // namespace mlir::weft

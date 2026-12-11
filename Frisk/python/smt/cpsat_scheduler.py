@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Solve a Frisk Base scheduling problem exported by MyTest.
+"""Solve a Weft Base scheduling problem exported by MyTest.
 
 Examples:
   python python/smt/cpsat_scheduler.py problem.json -o schedule.json

@@ -5,7 +5,7 @@
 #include "Analysis/ThreadBounds.h"
 #include "Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.h"
 #include "Conversion/ConvertToLLVM/Passes.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -24,7 +24,7 @@ namespace {
 class Addresses {
   using Table = SmallVector<APInt>;
   func::FuncOp function;
-  std::optional<frisk::ThreadIdRange> threads;
+  std::optional<weft::ThreadIdRange> threads;
   SmallVector<Value> symbols;
   DenseMap<Value, AffineExpr> expressions;
   DenseMap<Value, uint64_t> baseAlignments;
@@ -74,7 +74,7 @@ class Addresses {
     if (matchPattern(value, m_ConstantInt(&constant))) {
       result.assign(count, constant);
     } else if (auto id = value.getDefiningOp<gpu::ThreadIdOp>()) {
-      auto range = frisk::getThreadIdRange(id, id.getDimension());
+      auto range = weft::getThreadIdRange(id, id.getDimension());
       if (!range) return nullptr;
       for (unsigned t = 0; t < count; ++t) {
         if (id.getDimension() == gpu::Dimension::x)
@@ -129,7 +129,7 @@ class Addresses {
 
 public:
   explicit Addresses(func::FuncOp f)
-      : function(f), threads(frisk::getThreadIdRange(f, gpu::Dimension::x)) {}
+      : function(f), threads(weft::getThreadIdRange(f, gpu::Dimension::x)) {}
 
   AffineExpr expression(Value value, unsigned depth = 0) {
     if (auto it = expressions.find(value); it != expressions.end()) return it->second;
@@ -258,10 +258,10 @@ Value getThreadLDSLoadBuffer(Operation *op) {
 struct CanonicalizeThreadLDSAddressesPass
     : PassWrapper<CanonicalizeThreadLDSAddressesPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CanonicalizeThreadLDSAddressesPass)
-  StringRef getArgument() const final { return "frisk-canonicalize-lds-addresses"; }
+  StringRef getArgument() const final { return "weft-canonicalize-lds-addresses"; }
   StringRef getDescription() const final { return "Canonicalize physical shared load addresses in ThreadIR"; }
   void getDependentDialects(DialectRegistry &registry) const final {
-    registry.insert<frisk::FriskDialect, affine::AffineDialect>();
+    registry.insert<weft::WeftDialect, affine::AffineDialect>();
   }
   void runOnOperation() final {
     Addresses addresses(getOperation());
@@ -352,7 +352,7 @@ struct CanonicalizeThreadLDSAddressesPass
       auto &access = accesses[rewrite.load];
       auto &anchor = accesses[rewrite.anchor];
       OpBuilder b(access.op);
-      auto load = b.create<frisk::LDSLoadOp>(access.op->getLoc(), access.op->getResult(0).getType(),
+      auto load = b.create<weft::LDSLoadOp>(access.op->getLoc(), access.op->getResult(0).getType(),
           anchor.buffer, anchorIndices[rewrite.anchor], b.getI64IntegerAttr(rewrite.offset),
           b.getI64IntegerAttr(rewrite.alignment), b.getBoolAttr(access.nontemporal));
       access.op->getResult(0).replaceAllUsesWith(load.getResult());
@@ -365,12 +365,12 @@ struct CanonicalizeThreadLDSAddressesPass
 };
 } // namespace
 
-bool mlir::frisk::hasThreadLDSAddressCandidates(Operation *root) {
+bool mlir::weft::hasThreadLDSAddressCandidates(Operation *root) {
   return root->walk([](Operation *op) {
     return getThreadLDSLoadBuffer(op) ? WalkResult::interrupt() : WalkResult::advance();
   }).wasInterrupted();
 }
 
-std::unique_ptr<Pass> mlir::frisk::createCanonicalizeThreadLDSAddressesPass() {
+std::unique_ptr<Pass> mlir::weft::createCanonicalizeThreadLDSAddressesPass() {
   return std::make_unique<CanonicalizeThreadLDSAddressesPass>();
 }

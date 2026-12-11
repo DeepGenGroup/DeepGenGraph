@@ -6,9 +6,9 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
-constexpr StringLiteral CrossMarker = "frisk.cross_bn_k0";
+constexpr StringLiteral CrossMarker = "weft.cross_bn_k0";
 
 Block *loopBody(Operation *op) {
   if (auto loop = dyn_cast<affine::AffineForOp>(op)) return loop.getBody();
@@ -27,7 +27,7 @@ bool registerOnly(Operation *op) {
 struct ThreadElideBackedgeBarrierPass
     : PassWrapper<ThreadElideBackedgeBarrierPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ThreadElideBackedgeBarrierPass)
-  StringRef getArgument() const final { return "frisk-thread-elide-backedge-barrier"; }
+  StringRef getArgument() const final { return "weft-thread-elide-backedge-barrier"; }
   StringRef getDescription() const final {
     return "Remove reader barriers covered by cross-iteration readiness and exit drain";
   }
@@ -85,4 +85,4 @@ struct ThreadElideBackedgeBarrierPass
 std::unique_ptr<Pass> createThreadElideBackedgeBarrierPass() {
   return std::make_unique<ThreadElideBackedgeBarrierPass>();
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

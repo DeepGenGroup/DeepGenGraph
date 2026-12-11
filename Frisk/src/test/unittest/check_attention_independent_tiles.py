@@ -44,7 +44,7 @@ def main():
     tool = args.mytest.resolve()
     here = Path(__file__).resolve().parent
     source = generate_ir(TEMPLATE.read_text(), 128, 128, 16, softmax='legacy')[0]
-    env = {**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async', 'FRISK_GM_TO_SHM_ALIGNMENT': '16'}
+    env = {**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async', 'WEFT_GM_TO_SHM_ALIGNMENT': '16'}
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
     directory = nullcontext(args.output_dir.resolve()) if args.output_dir else tempfile.TemporaryDirectory(prefix='independent-tiles-')
@@ -71,11 +71,11 @@ def main():
             tensor = result.stdout.split('after scfForConversion ---------', 1)[1].split('----------', 1)[0]
             assert tensor.count('deepgengraph.precise_dot_op') == 2
             assert tensor.count('deepgengraph.exp2') == 1
-            block = result.stdout.split('after frisk-tile-attention ---------', 1)[1].split('----------', 1)[0]
-            assert block.count('frisk.exp2') == 1, 'softmax duplicated in block tiling'
+            block = result.stdout.split('after weft-tile-attention ---------', 1)[1].split('----------', 1)[0]
+            assert block.count('weft.exp2') == 1, 'softmax duplicated in block tiling'
             ir = out.read_text()
             subprocess.run(['/data2/xsl/install/bin/opt', '-passes=verify', '-disable-output', str(out)], check=True)
-            assert 'frisk.split_d_' not in ir
+            assert 'weft.split_d_' not in ir
             # Check the post-normalization algorithm, independently of wave lowering.
             check_numerics(result.stdout, 128 if name != 'bm64_bn64' else 64,
                            seed=5, blocks=[(0, 0, 0), (0, 1, 1)])
@@ -89,10 +89,10 @@ def main():
                     'qk32_vo64': compile_case('qk32_vo64', tiles=(32, 64)),
                     'auto_qk_vo32': compile_case('auto_qk_vo32', tiles=(0, 32))}
         # Hints for the two axes are independent too.
-        unequal = source.replace('frisk.attention_tiles = array<i64: 16, 16>',
-                                 'frisk.attention_tiles = array<i64: 16, 32>')
+        unequal = source.replace('weft.attention_tiles = array<i64: 16, 16>',
+                                 'weft.attention_tiles = array<i64: 16, 32>')
         compile_case('unequal_input_hints', unequal)
-        assert 'frisk.attention_tiled = array<i64: 32, 64>' in (root / 'unequal_input_hints.log').read_text()
+        assert 'weft.attention_tiled = array<i64: 32, 64>' in (root / 'unequal_input_hints.log').read_text()
         other_shape = generate_ir(TEMPLATE.read_text(), 64, 64, 32, softmax='legacy')[0]
         compile_case('bm64_bn64', other_shape, tiles=(64, 32))
 

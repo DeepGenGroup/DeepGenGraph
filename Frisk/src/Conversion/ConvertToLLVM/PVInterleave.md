@@ -1,12 +1,12 @@
 # Generic MMA accumulator interleaving in Thread IR
 
-The canonical pass is `frisk-thread-interleave-mma-chains`. It recognizes
+The canonical pass is `weft-thread-interleave-mma-chains`. It recognizes
 independent accumulator SSA chains in ordinary GEMM as well as attention;
 chain discovery does not require a matrix-load producer.
 
 ```sh
 build/test/ThreadTilingTest input.mlir \
-  '--frisk-thread-interleave-mma-chains=width=2 guard-group=2 operand-source=any load-motion=none'
+  '--weft-thread-interleave-mma-chains=width=2 guard-group=2 operand-source=any load-motion=none'
 ```
 
 `operand-source=any|register|lds|matrix` selects available register values or
@@ -20,10 +20,10 @@ The old PV/QK CLI names are pipeline aliases that map to
 `operand-source=matrix load-motion=none` and
 `operand-source=lds load-motion=bounded`, respectively. MyTest retains its
 existing tuning flags and maps them to the same canonical options. All newly
-scheduled MMAs use `frisk.mma_interleave`; old markers are recognized on input.
+scheduled MMAs use `weft.mma_interleave`; old markers are recognized on input.
 Both generic passes share a final local schedule-plan validation before motion.
 
-`MyTest --pv-interleave=N` runs `frisk-thread-interleave-pv` after thread
+`MyTest --pv-interleave=N` runs `weft-thread-interleave-pv` after thread
 unrolling, address canonicalization and lane-sum rewriting, before async/GPU
 lowering. `ThreadInterleaveMMAChains.cpp` owns matching, legality and scheduling.
 The former LLVM `InterleavePVPass` and `interleavePVAccumulators` are removed;
@@ -69,7 +69,7 @@ explicit unguarded control, not a promise that the backend preserves the order.
 QK is placed after optional paired LDS dedup/prefetch and before softmax fragment
 scheduling. Canonical LDS addresses are enabled whenever QK scheduling is enabled.
 
-QK accepts aligned `frisk.lds_load` vector<4xf16> packets through the same
+QK accepts aligned `weft.lds_load` vector<4xf16> packets through the same
 transparent vector views as PV. It may preload late B packets before the first
 candidate MMA, preserving load order and each accumulator's arithmetic DAG.
 Every distinct packet (including already available packets shared across chains)
@@ -88,7 +88,7 @@ different configuration to the original input, not previously scheduled output.
 ## Representation and legality
 
 The pass accepts the exact register-only `v_mmac_f32_16x16x16_f16` template
-and its validated padded form, either as `frisk.warp_mma_rr` or as the
+and its validated padded form, either as `weft.warp_mma_rr` or as the
 `llvm.inline_asm` produced by current thread legalization. The latter has
 `has_side_effects` until LLVM export; recognizing the entire instruction,
 constraints and operand types establishes the same register-only contract as
@@ -96,7 +96,7 @@ constraints and operand types establishes the same register-only contract as
 
 For PV, B operands must be transparent vector views (`bitcast`, `shape_cast`,
 `extract`, `from_elements`) of one explicit
-`frisk.read_matrix_from_shm` m32x16/b16 packet. No arithmetic, selects or
+`weft.read_matrix_from_shm` m32x16/b16 packet. No arithmetic, selects or
 mixed-packet assembly is accepted. Dynamic extraction indices can remain in
 Thread IR: the pass preserves their exact SSA values and never assumes they
 are a particular low/high half. This avoids depending on LLVM InstCombine
@@ -111,18 +111,18 @@ legality checks, groups with identical ordered packets are tried separately
 to preserve existing scheduling opportunities.
 
 The pass constructs a complete topological plan before mutation. GPU barriers,
-Frisk sync operations, async copies and readiness waits remain in order at
+Weft sync operations, async copies and readiness waits remain in order at
 their original MMAC ordinals. Unknown effects, additional reads/writes, nested
 control flow, intermediate chain fanout and unresolved cross-chain dependencies
 reject the candidate. Only speculatable memory-free register operations may be
 pulled in as dependencies. Every accumulator's original K order is preserved.
 
-`frisk.mma_interleave` marks scheduled MMACs, making replay idempotent. Apply
+`weft.mma_interleave` marks scheduled MMACs, making replay idempotent. Apply
 alternative widths to the original input, not already transformed output.
 
 ## Scheduling guards and lowering
 
-Each scheduling pass chooses its `frisk.sched_barrier` allow mask from the
+Each scheduling pass chooses its `weft.sched_barrier` allow mask from the
 instruction classes whose order it protects:
 
 | Producer | Protected classes | Allow mask |
@@ -139,25 +139,25 @@ classes only (`ALL = 0xf6e`), excluding aggregate ALU, VMEM and DS bits which
 would otherwise permit protected children. Softmax protects the entire
 exp2/conversion/PV group, rather than just its final MATRIX instruction.
 
-The compiler-private `frisk.schedule` read/write effect retains barriers
+The compiler-private `weft.schedule` read/write effect retains barriers
 through MLIR CSE/DCE without claiming a program memory access. Explicit
 barriers remain hard boundaries regardless of mask. Generated LDS/MMA guards
-carry `frisk.memory_mma_guard`; softmax may refine these only when the mask
+carry `weft.memory_mma_guard`; softmax may refine these only when the mask
 protects memory and MATRIX and every fixed operation remains in order.
 This software permission is separate from the backend allow mask.
 
-`frisk-lower-sched-barrier`, also included in production `secondLowering`, emits
+`weft-lower-sched-barrier`, also included in production `secondLowering`, emits
 `llvm.amdgcn.sched.barrier(mask)` calls with explicit
 `memory(inaccessiblemem: readwrite)` effects and preserves origin markers.
 It reuses a compatible declaration, rejects conflicting symbols and unsupported
 targets, and creates the declaration only when there are barriers to lower.
-Existing `frisk.scheduled_mma` anchors retain their LLVM ordering contract.
+Existing `weft.scheduled_mma` anchors retain their LLVM ordering contract.
 LLVM-only export optimizations continue to emit the target intrinsic directly.
 
 ```mlir
-frisk.sched_barrier                      // mask 0: no instruction class crosses
-frisk.sched_barrier {mask = 6 : i32}      // allow VALU and SALU to cross
-frisk.sched_barrier {mask = 1026 : i32}   // 0x402: allow TRANS and VALU
+weft.sched_barrier                      // mask 0: no instruction class crosses
+weft.sched_barrier {mask = 6 : i32}      // allow VALU and SALU to cross
+weft.sched_barrier {mask = 1026 : i32}   // 0x402: allow TRANS and VALU
 ```
 
 The mask is an **allow** mask, not a blocked-class mask. Supported bits are
@@ -188,10 +188,10 @@ Standalone Thread IR replay:
 
 ```sh
 3rd/build/test/ThreadTilingTest --verify-each \
-  --frisk-thread-interleave-pv='width=4' before.thread.mlir > after.thread.mlir
+  --weft-thread-interleave-pv='width=4' before.thread.mlir > after.thread.mlir
 
 3rd/build/test/ThreadTilingTest --verify-each \
-  --frisk-thread-interleave-qk='width=2 guard-group=2 prefetch-words=32' \
+  --weft-thread-interleave-qk='width=2 guard-group=2 prefetch-words=32' \
   before.thread.mlir > after.thread.mlir
 ```
 

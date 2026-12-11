@@ -49,8 +49,8 @@ def lds_overlap_rules(problem, enabled=True):
     # Include those real consumers in the prefetch boundary as well as MMAC;
     # views alone are not useful independent instructions to hide latency.
     views = {'vector.bitcast', 'vector.extract', 'vector.shape_cast',
-             'vector.from_elements', 'frisk.pack_frag', 'frisk.unpack_frag',
-             'frisk.extract_frag'}
+             'vector.from_elements', 'weft.pack_frag', 'weft.unpack_frag',
+             'weft.extract_frag'}
     def consumers(read):
         pending, seen, first, mmacs = list(successors[read]), set(), set(), set()
         while pending:
@@ -86,7 +86,7 @@ def lds_overlap_rules(problem, enabled=True):
         # Two small fragment reads form a scheduling batch. Keeping both
         # ahead of their consumers also leaves LLVM's ds_read2 combining
         # opportunity open; this is not a claim about address coalescibility.
-        width = 2 if name == 'frisk.load_frag' and all(ops[i]['read_bytes'] <= 8 for i in reads) else 1
+        width = 2 if name == 'weft.load_frag' and all(ops[i]['read_bytes'] <= 8 for i in reads) else 1
         batches = [reads[i:i + width] for i in range(0, len(reads), width)]
         if len(batches) < 2:
             continue

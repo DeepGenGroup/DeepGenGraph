@@ -7,22 +7,22 @@ import tempfile
 from pathlib import Path
 
 tool = Path(sys.argv[1]).resolve()
-source = Path(__file__).with_name('test_friskBase.mlir').read_text()
+source = Path(__file__).with_name('test_weftBase.mlir').read_text()
 source = re.sub(r'%25 = scf.if %24 -> \(f32\) \{.*?\} else \{.*?\n        \}',
                 '%25 = arith.select %24, %cst_0, %cst : f32', source, flags=re.S)
-consumer = '%16 = frisk.add %qk, %maskTIle'
-multi = source.replace(consumer, '%extra = frisk.add %qk, %maskTIle : '
+consumer = '%16 = weft.add %qk, %maskTIle'
+multi = source.replace(consumer, '%extra = weft.add %qk, %maskTIle : '
     'memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      ' + consumer)
-multi = multi.replace('%qkme = frisk.exp2 %16',
-    '%sum = frisk.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> '
-    '-> memref<64x32xf32>\n      %qkme = frisk.exp2 %sum')
+multi = multi.replace('%qkme = weft.exp2 %16',
+    '%sum = weft.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> '
+    '-> memref<64x32xf32>\n      %qkme = weft.exp2 %sum')
 cases = [
     ('rhs', source, True, True, True),
-    ('lhs', source.replace(consumer, '%16 = frisk.add %maskTIle, %qk'), True, True, True),
+    ('lhs', source.replace(consumer, '%16 = weft.add %maskTIle, %qk'), True, True, True),
     ('no-fast-path', source, True, False, True),
     ('64-threads', source.replace('thread_num = 128', 'thread_num = 64'), True, True, True),
     ('256-threads', source.replace('thread_num = 128 : i32',
-        'thread_num = 256 : i32, frisk.block_warps = array<i64: 4, 1>'), True, True, True),
+        'thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>'), True, True, True),
     ('disabled', source, False, True, False),
     ('multi-use', multi, True, True, False),
     ('barrier', source.replace(consumer, 'gpu.barrier\n      ' + consumer), True, True, False),
@@ -37,17 +37,17 @@ with tempfile.TemporaryDirectory() as directory:
     for name, text, fused, uniform, expected in cases:
         path.write_text(text)
         options = f'fuse-mask-add={str(fused).lower()} uniform-masks={str(uniform).lower()}'
-        command = [str(tool), str(path), '--convert-friskbase-to-thread=' + options,
+        command = [str(tool), str(path), '--convert-weftbase-to-thread=' + options,
                    '--verify-each', '-o', str(out)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, (name, result.stderr[-6000:])
         transformed = out.read_text()
-        assert ('frisk.fused_mask_add' in transformed) == expected, name
+        assert ('weft.fused_mask_add' in transformed) == expected, name
         if expected:
             # Each arithmetic instruction resides inside the mask fragment;
             # the branch produces summed values, never a standalone mask tile.
-            for region in transformed.split('frisk.fragment'):
-                if 'frisk.fused_mask_add' not in region:
+            for region in transformed.split('weft.fragment'):
+                if 'weft.fused_mask_add' not in region:
                     continue
                 assert 'arith.addf' in region and 'vector.extract' in region, name
             # The matched operation keeps both operands (including +0).

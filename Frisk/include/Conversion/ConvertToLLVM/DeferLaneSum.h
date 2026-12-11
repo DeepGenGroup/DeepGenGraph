@@ -3,7 +3,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/PassManager.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 struct DeferLaneSumOptions {
   bool approximate = false;
   // 0: require an explicit wavefrontsize target feature. Otherwise the caller
@@ -24,5 +24,5 @@ public:
   llvm::PreservedAnalyses run(llvm::Function &, llvm::FunctionAnalysisManager &);
 };
 void deferLaneSums(llvm::Module &, DeferLaneSumOptions options = {});
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

@@ -28,8 +28,8 @@ def main():
                 for q_axis, h_axis in (('x', 'y'), ('y', 'x')):
                     source = f'''module {{
                       func.func @mapping(%ql: index, %kl: index) -> index
-                        attributes {{frisk.seq_len_args = array<i64: 0, 1, 1, 0>,
-                                    frisk.query_tile = 128 : i64}} {{
+                        attributes {{weft.seq_len_args = array<i64: 0, 1, 1, 0>,
+                                    weft.query_tile = 128 : i64}} {{
                         %q = gpu.block_id {q_axis}
                         %h = gpu.block_id {h_axis} {{range = 32 : index}}
                         %c = arith.constant 32 : index
@@ -38,14 +38,14 @@ def main():
                         return %encoded : index
                       }}
                     }}'''
-                    option = (f'--frisk-reorder-workgroups=group-size={group} '
+                    option = (f'--weft-reorder-workgroups=group-size={group} '
                               f'reverse={str(reverse).lower()} query-axis={q_axis} head-axis={h_axis}')
                     lowered = run([args.tool, option, '--verify-each'], source)
                     assert run([args.tool, option, '--verify-each'], lowered) == lowered
                     # These are attention-export metadata, not needed by the
                     # standalone scalar helper's two-index ABI.
-                    lowered = re.sub(r'frisk.seq_len_args = array<i64: [^>]+>,?\s*', '', lowered)
-                    lowered = re.sub(r'frisk.query_tile = 128 : i64,?\s*', '', lowered)
+                    lowered = re.sub(r'weft.seq_len_args = array<i64: [^>]+>,?\s*', '', lowered)
+                    lowered = re.sub(r'weft.query_tile = 128 : i64,?\s*', '', lowered)
                     llvm_dialect = run([args.tool, '--test-async-to-llvm'], lowered)
                     llvm = run([args.llvm_bin / 'mlir-translate', '--mlir-to-llvmir'], llvm_dialect)
                     if group <= 4:

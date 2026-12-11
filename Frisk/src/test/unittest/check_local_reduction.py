@@ -134,7 +134,7 @@ def main():
             expected = {"off": set(), "legal": legal, "approx": approx}[mode]
             for name in cases:
                 actual = body(output, name)
-                assert ("!frisk.local_reduction" in actual) == (name in expected), (mode, name, actual)
+                assert ("!weft.local_reduction" in actual) == (name in expected), (mode, name, actual)
                 if name not in expected and mode != "off":
                     assert actual == body(outputs["off"], name), (mode, name, "fallback changed")
             path = tmp / (mode + ".ll")
@@ -155,11 +155,11 @@ def main():
             path = tmp / f"chains{chains}.ll"
             path.write_text(out)
             subprocess.run([str(a.llvm / "opt"), "-passes=verify", str(path), "-disable-output"], check=True)
-            assert "!frisk.local_reduction" in body(out, "long")
+            assert "!weft.local_reduction" in body(out, "long")
         for operation in ("add", "max", "add,max", "mul", "and", "or", "xor", "min"):
             out = run("approx", src, ["--local-reduce-ops=" + operation])
-            assert ("!frisk.local_reduction" in body(out, "plain_add")) == ("add" in operation.split(","))
-            assert ("!frisk.local_reduction" in body(out, "maxnum_plain")) == ("max" in operation.split(","))
+            assert ("!weft.local_reduction" in body(out, "plain_add")) == ("add" in operation.split(","))
+            assert ("!weft.local_reduction" in body(out, "maxnum_plain")) == ("max" in operation.split(","))
         for option in ("--local-reduce=bad", "--local-reduce-chains=0", "--local-reduce-chains=17",
                        "--local-reduce-chains=9", "--local-reduce-min-inputs=3",
                        "--local-reduce-min-inputs=2049", "--local-reduce-ops=", "--local-reduce-ops=max,",
@@ -176,7 +176,7 @@ def main():
         for prefix, text in (("before", outputs["off"]), ("after", outputs["approx"])):
             for name in executable:
                 fn = body(text, name).replace("@" + name + "(", "@" + prefix + "_" + name + "(")
-                fn = re.sub(r", !frisk.local_reduction !\d+", "", fn)
+                fn = re.sub(r", !weft.local_reduction !\d+", "", fn)
                 functions.append(fn)
         path = tmp / "execute.ll"
         path.write_text("\n".join(sorted(declarations)) + "\n" + "\n".join(functions))

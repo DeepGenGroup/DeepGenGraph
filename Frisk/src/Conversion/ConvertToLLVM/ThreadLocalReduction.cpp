@@ -12,10 +12,10 @@
 #include "llvm/ADT/StringSwitch.h"
 #include <algorithm>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
-constexpr StringLiteral Candidate = "frisk.try_multichain";
-constexpr StringLiteral Rewritten = "frisk.local_reduction";
+constexpr StringLiteral Candidate = "weft.try_multichain";
+constexpr StringLiteral Rewritten = "weft.local_reduction";
 constexpr unsigned MaxNodes = 2048;
 
 bool isProtected(func::FuncOp function) {
@@ -169,7 +169,7 @@ unsigned rewrite(Operation *root, const LocalReductionOptions &options,
     Value nan = builder.create<arith::ConstantOp>(root->getLoc(),
         FloatAttr::get(type, llvm::APFloat::getQNaN(type.getFloatSemantics())));
     result = builder.create<arith::SelectOp>(root->getLoc(), ordered, result, nan);
-    result.getDefiningOp()->setAttr("frisk.nan_guard", builder.getUnitAttr());
+    result.getDefiningOp()->setAttr("weft.nan_guard", builder.getUnitAttr());
   }
   root->getResult(0).replaceAllUsesWith(result);
   for (Operation *op : chain) {
@@ -245,7 +245,7 @@ public:
   ThreadLocalReductionPass(const ThreadLocalReductionPass &other) : PassWrapper(other) {
     settings.operationMask = other.settings.operationMask;
   }
-  StringRef getArgument() const final { return "frisk-thread-local-reduction"; }
+  StringRef getArgument() const final { return "weft-thread-local-reduction"; }
   StringRef getDescription() const final {
     return "Split tagged scalar thread reductions into fixed-count chains";
   }
@@ -291,7 +291,7 @@ public:
   ThreadReductionsPass(const ThreadReductionsPass &other) : PassWrapper(other) {
     settings.operationMask = other.settings.operationMask;
   }
-  StringRef getArgument() const final { return "frisk-thread-reductions"; }
+  StringRef getArgument() const final { return "weft-thread-reductions"; }
   StringRef getDescription() const final {
     return "Split local reduction chains and defer loop-carried lane sums";
   }
@@ -330,4 +330,4 @@ std::unique_ptr<Pass> createThreadReductionsPass(
     std::optional<DeferLaneSumOptions> lane) {
   return std::make_unique<ThreadReductionsPass>(local, lane);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

@@ -9,12 +9,12 @@
 #include <numeric>
 #include <tuple>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 constexpr StringLiteral layoutAttrs[] = {
-    "frisk.shared_pack_axis", "frisk.shared_pack", "frisk.shared_pair_stride",
-    "frisk.shared_store_stride", "frisk.shared_store_pair", "frisk.shared_packet_rows",
-    "frisk.shared_swizzle_src", "frisk.shared_swizzle_dst", "frisk.shared_swizzles"};
+    "weft.shared_pack_axis", "weft.shared_pack", "weft.shared_pair_stride",
+    "weft.shared_store_stride", "weft.shared_store_pair", "weft.shared_packet_rows",
+    "weft.shared_swizzle_src", "weft.shared_swizzle_dst", "weft.shared_swizzles"};
 
 std::optional<coordXY_t> globalStrides(Value source) {
   auto type = dyn_cast<MemRefType>(source.getType());
@@ -106,7 +106,7 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
   if (info)
     if (auto logical = info->getLogicalAccess(threads)) result.computationCoordinates = logical->coordinates;
   if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(result.op)) {
-    if (use.getOperandNumber() != 1 || copy->hasAttr("frisk.source_map") ||
+    if (use.getOperandNumber() != 1 || copy->hasAttr("weft.source_map") ||
         cast<MemRefType>(copy.getSrc().getType()).getShape() != type.getShape())
       return fail("copy must write the complete logical allocation before physical packing");
     result.kind = SharedAccessKind::AsyncCopy;
@@ -114,18 +114,18 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
     result.sourceStrides = globalStrides(copy.getSrc());
     result.sourceAlignment = copy.getAlignment();
     result.copyThreads = threads;
-    if (auto attr = copy->getAttrOfType<IntegerAttr>("frisk.copy_threads")) {
+    if (auto attr = copy->getAttrOfType<IntegerAttr>("weft.copy_threads")) {
       if (attr.getInt() <= 0 || attr.getInt() > threads || attr.getInt() % hw.getWarpsize())
         return fail("copy_threads must select complete waves");
       result.copyThreads = attr.getInt();
     }
-    if (auto attr = copy->getAttrOfType<IntegerAttr>("frisk.dma_bytes")) {
+    if (auto attr = copy->getAttrOfType<IntegerAttr>("weft.dma_bytes")) {
       if (attr.getInt() <= 0 || !hw.dataCopyInfo.getDMATransfer(attr.getInt()))
         return fail("requested DMA width is not a target capability");
       result.requestedDMABytes = attr.getInt();
     }
     if (!result.sourceStrides) return fail("unknown source-view strides");
-    if (copy->hasAttr("frisk.force_sync")) {
+    if (copy->hasAttr("weft.force_sync")) {
       if (result.requestedDMABytes) return fail("force_sync conflicts with explicit DMA width");
       result.kind = SharedAccessKind::SyncCopy;
     }
@@ -394,23 +394,23 @@ std::optional<ShmDataIODesc> readSharedLayout(Operation *storage, MemRefType typ
   if (!type || type.getRank() != 2 || !type.hasStaticShape() || type.getElementTypeBitWidth() % 8)
     return std::nullopt;
   for (auto key : layoutAttrs)
-    if (key != "frisk.shared_swizzles" && storage->hasAttr(key) &&
+    if (key != "weft.shared_swizzles" && storage->hasAttr(key) &&
         !storage->getAttrOfType<IntegerAttr>(key)) return std::nullopt;
   auto get = [&](StringRef key, int64_t fallback = 0) {
     auto attr = storage->getAttrOfType<IntegerAttr>(key);
     return attr ? attr.getInt() : fallback;
   };
   auto io = ShmDataIODesc::getPacked({type.getDimSize(0), type.getDimSize(1)},
-      type.getElementTypeBitWidth() / 8, get("frisk.shared_pack_axis"), get("frisk.shared_pack", 1),
-      get("frisk.shared_pair_stride"), get("frisk.shared_store_stride"), get("frisk.shared_store_pair"),
-      get("frisk.shared_packet_rows"));
+      type.getElementTypeBitWidth() / 8, get("weft.shared_pack_axis"), get("weft.shared_pack", 1),
+      get("weft.shared_pair_stride"), get("weft.shared_store_stride"), get("weft.shared_store_pair"),
+      get("weft.shared_packet_rows"));
   if (!io) return std::nullopt;
-  if (storage->hasAttr("frisk.shared_swizzle_src") || storage->hasAttr("frisk.shared_swizzle_dst")) {
-    auto src = get("frisk.shared_swizzle_src", -1), dst = get("frisk.shared_swizzle_dst", -1);
+  if (storage->hasAttr("weft.shared_swizzle_src") || storage->hasAttr("weft.shared_swizzle_dst")) {
+    auto src = get("weft.shared_swizzle_src", -1), dst = get("weft.shared_swizzle_dst", -1);
     if (src < 4 || src > 30 || dst < 4 || dst > 30 || !io->setXorSwizzle(src, dst))
       return std::nullopt;
   }
-  if (auto attr = storage->getAttr("frisk.shared_swizzles")) {
+  if (auto attr = storage->getAttr("weft.shared_swizzles")) {
     auto bits = dyn_cast<DenseI64ArrayAttr>(attr);
     if (!bits || bits.size() % 2) return std::nullopt;
     for (unsigned i = 0; i < bits.size(); i += 2)
@@ -423,22 +423,22 @@ std::optional<ShmDataIODesc> readSharedLayout(Operation *storage, MemRefType typ
 void writeSharedLayout(Operation *storage, const ShmDataIODesc &io) {
   OpBuilder b(storage->getContext());
   for (auto key : layoutAttrs) storage->removeAttr(key);
-  storage->setAttr("frisk.shared_pack_axis", b.getI64IntegerAttr(io.packAxis));
-  storage->setAttr("frisk.shared_pack", b.getI64IntegerAttr(io.packElements));
+  storage->setAttr("weft.shared_pack_axis", b.getI64IntegerAttr(io.packAxis));
+  storage->setAttr("weft.shared_pack", b.getI64IntegerAttr(io.packElements));
   auto set = [&](StringRef key, int64_t value) {
     if (value) storage->setAttr(key, b.getI64IntegerAttr(value));
   };
-  set("frisk.shared_pair_stride", io.pairStride);
-  set("frisk.shared_store_stride", io.storeStride);
-  set("frisk.shared_store_pair", io.storePair);
-  set("frisk.shared_packet_rows", io.packetRows);
+  set("weft.shared_pair_stride", io.pairStride);
+  set("weft.shared_store_stride", io.storeStride);
+  set("weft.shared_store_pair", io.storePair);
+  set("weft.shared_packet_rows", io.packetRows);
   if (io.swizzleSourceBit >= 0) {
-    storage->setAttr("frisk.shared_swizzle_src", b.getI64IntegerAttr(io.swizzleSourceBit));
-    storage->setAttr("frisk.shared_swizzle_dst", b.getI64IntegerAttr(io.swizzleTargetBit));
+    storage->setAttr("weft.shared_swizzle_src", b.getI64IntegerAttr(io.swizzleSourceBit));
+    storage->setAttr("weft.shared_swizzle_dst", b.getI64IntegerAttr(io.swizzleTargetBit));
   }
   SmallVector<int64_t> bits;
   for (auto [src, dst] : io.xorSwizzles) bits.append({src, dst});
-  if (!bits.empty()) storage->setAttr("frisk.shared_swizzles", b.getDenseI64ArrayAttr(bits));
+  if (!bits.empty()) storage->setAttr("weft.shared_swizzles", b.getDenseI64ArrayAttr(bits));
 }
 
 SmallVector<SharedBufferGroup, 0> collectSharedBufferAccesses(
@@ -449,7 +449,7 @@ SmallVector<SharedBufferGroup, 0> collectSharedBufferAccesses(
   kernel.walk([&](Operation *op) { operationOrder.try_emplace(op, operationOrder.size()); });
   auto threads = kernel->getAttrOfType<IntegerAttr>("thread_num");
   kernel.walk([&](Operation *op) {
-    if (!isa<AllocBufferOp, memref::AllocOp>(op) || visited.contains(op) || op->hasAttr("frisk.shared_plan")) return;
+    if (!isa<AllocBufferOp, memref::AllocOp>(op) || visited.contains(op) || op->hasAttr("weft.shared_plan")) return;
     auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
     if (!type || type.getMemorySpaceAsInt() != 3) return;
     SharedBufferGroup group;
@@ -519,9 +519,9 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
       a.requestedDMABytes = request->second;
     }
     for (auto *alloc : g.allocations)
-      gp.required |= options.requestedSwizzles.count(alloc) || alloc->hasAttr("frisk.shared_swizzles") ||
-                     alloc->hasAttr("frisk.shared_swizzle_src");
-    for (auto &access : g.accesses) gp.required |= access.op->hasAttr("frisk.dma_bytes");
+      gp.required |= options.requestedSwizzles.count(alloc) || alloc->hasAttr("weft.shared_swizzles") ||
+                     alloc->hasAttr("weft.shared_swizzle_src");
+    for (auto &access : g.accesses) gp.required |= access.op->hasAttr("weft.dma_bytes");
     if (options.requireMaximumDMA)
       for (auto &access : g.accesses) gp.required |= isa<AsyncCopyGmToShmOp>(access.op);
     if (!g.complete || g.shape[0] <= 0 || g.shape[1] <= 0 ||
@@ -538,7 +538,7 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
     std::optional<SmallVector<std::pair<int, int>, 2>> swizzleRequest;
     for (auto *alloc : g.allocations) {
       auto request = options.requestedSwizzles.find(alloc);
-      gp.required |= alloc->hasAttr("frisk.shared_swizzles") || alloc->hasAttr("frisk.shared_swizzle_src") ||
+      gp.required |= alloc->hasAttr("weft.shared_swizzles") || alloc->hasAttr("weft.shared_swizzle_src") ||
                      request != options.requestedSwizzles.end();
       if (request != options.requestedSwizzles.end() && original) {
         if (swizzleRequest && *swizzleRequest != request->second) original.reset();
@@ -570,7 +570,7 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
     bool fixed = llvm::any_of(ArrayRef(layoutAttrs).take_front(6),
         [&](StringRef key) { return storage->hasAttr(key); });
     bool explicitSwizzle = original->hasSwizzle() || swizzleRequest.has_value() ||
-                           storage->hasAttr("frisk.shared_swizzles");
+                           storage->hasAttr("weft.shared_swizzles");
     if (!options.searchLayouts && !fixed && !gp.required) {
       g.reason = "automatic physical layout search disabled";
       plan.groups.push_back(std::move(gp)); continue;
@@ -710,7 +710,7 @@ LogicalResult SharedMemoryPlan::publish(LowerInfoMap &layouts) const {
   for (const auto &gp : groups) {
     bool required = gp.required;
     for (auto *alloc : gp.group.allocations)
-      required |= alloc->hasAttr("frisk.shared_swizzles") || alloc->hasAttr("frisk.shared_swizzle_src");
+      required |= alloc->hasAttr("weft.shared_swizzles") || alloc->hasAttr("weft.shared_swizzle_src");
     for (auto &a : gp.group.accesses) required |= a.requestedDMABytes != 0;
     if (required && !gp.selected)
       return gp.group.allocations.front()->emitError("shared-memory planning failed: ") << gp.group.reason;
@@ -755,18 +755,18 @@ LogicalResult SharedMemoryPlan::publish(LowerInfoMap &layouts) const {
     OpBuilder b(gp.group.allocations.front()->getContext());
     for (auto *alloc : gp.group.allocations) {
       writeSharedLayout(alloc, chosen.layout);
-      alloc->setAttr("frisk.shared_plan", b.getUnitAttr());
+      alloc->setAttr("weft.shared_plan", b.getUnitAttr());
     }
     for (auto &copy : chosen.copies) {
       auto *op = gp.group.accesses[copy.access].op;
       if (copy.bytesPerLane) {
-        op->setAttr("frisk.dma_bytes", b.getI64IntegerAttr(copy.bytesPerLane));
-        op->setAttr("frisk.copy_threads", b.getI64IntegerAttr(copy.copyThreads));
-        op->setAttr("frisk.dma_destination_map", AffineMapAttr::get(copy.destination));
-        op->setAttr("frisk.dma_source_map", AffineMapAttr::get(copy.sourceCoordinates));
-        op->setAttr("frisk.dma_total_elements", b.getI64IntegerAttr(copy.totalElements));
+        op->setAttr("weft.dma_bytes", b.getI64IntegerAttr(copy.bytesPerLane));
+        op->setAttr("weft.copy_threads", b.getI64IntegerAttr(copy.copyThreads));
+        op->setAttr("weft.dma_destination_map", AffineMapAttr::get(copy.destination));
+        op->setAttr("weft.dma_source_map", AffineMapAttr::get(copy.sourceCoordinates));
+        op->setAttr("weft.dma_total_elements", b.getI64IntegerAttr(copy.totalElements));
       } else if (isa<AsyncCopyGmToShmOp>(op)) {
-        op->setAttr("frisk.force_sync", b.getUnitAttr());
+        op->setAttr("weft.force_sync", b.getUnitAttr());
       }
       // source_map is installed when the destination is physically flattened;
       // applying it to the still-logical destination would violate its verifier.
@@ -827,4 +827,4 @@ void SharedMemoryPlan::dump(llvm::raw_ostream &os) const {
     }
   }
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

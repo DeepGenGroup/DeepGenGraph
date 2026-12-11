@@ -16,10 +16,10 @@
 #include <functional>
 #include <optional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace thread_schedule;
-constexpr StringLiteral Marker = "frisk.lazy_softmax_base";
+constexpr StringLiteral Marker = "weft.lazy_softmax_base";
 
 int64_t elements(Type type) {
   if (auto v = dyn_cast<VectorType>(type))
@@ -415,7 +415,7 @@ public:
   ThreadLazySoftmaxBasePass() = default;
   ThreadLazySoftmaxBasePass(const ThreadLazySoftmaxBasePass &other) : PassWrapper(other) {}
   ThreadLazySoftmaxBasePass(float t, unsigned wave) { threshold = t; waveSize = wave; }
-  StringRef getArgument() const final { return "frisk-thread-lazy-softmax-base"; }
+  StringRef getArgument() const final { return "weft-thread-lazy-softmax-base"; }
   StringRef getDescription() const final { return "Delay online-softmax rebasing in structured ThreadIR"; }
   void getDependentDialects(DialectRegistry &r) const final {
     r.insert<arith::ArithDialect, math::MathDialect, vector::VectorDialect,
@@ -475,4 +475,4 @@ bool parseLazySoftmaxBaseOption(StringRef arg, bool &enabled, float &threshold, 
 std::unique_ptr<Pass> createThreadLazySoftmaxBasePass(float threshold, unsigned waveSize) {
   return std::make_unique<ThreadLazySoftmaxBasePass>(threshold, waveSize);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

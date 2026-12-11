@@ -1,7 +1,7 @@
 // ===========================================================================
 // Pass: FuseFragmentAccumulator（fuse-fragment-accumulator）   优化汇总.py 第 7 项，fragment 阶段
 //
-// 显式 frisk.gemm(A, B, acc) 已直接携带 MMA 初值，不依赖本 pass。
+// 显式 weft.gemm(A, B, acc) 已直接携带 MMA 初值，不依赖本 pass。
 // 本 pass 仍优化独立的 gemm(A, B, zero) + old，保持原浮点运算顺序。
 //
 // 作用：
@@ -17,16 +17,16 @@
 //   fuseAccumulator       旧路径，处理 vector.insert_strided_slice 链 + arith.addf。
 //
 // 注意：不把 S 作为 MMAC 的初值（C 输入）。K reduce 仍从 0 开始，保持精度和操作数顺序。
-// 非 strict 模式由上游 FriskOpFusePass 将旧值放入 GEMM 的显式 acc，再 lowering 到 MMAC。
+// 非 strict 模式由上游 WeftOpFusePass 将旧值放入 GEMM 的显式 acc，再 lowering 到 MMAC。
 //
 // 产物属性：
-//   frisk.fragment_accumulate  标在融合后的 add 上。
-//   frisk.accumulator_fused    标在 producer 循环上。
+//   weft.fragment_accumulate  标在融合后的 add 上。
+//   weft.accumulator_fused    标在 producer 循环上。
 // ===========================================================================
 #include "Conversion/AffineLoopEval.h"
 #include "Conversion/ConvertToLLVM/Passes.h"
-#include "Conversion/FriskToBase/Passes.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Conversion/WeftToBase/Passes.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -40,7 +40,7 @@
 #include <optional>
 #include <set>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 #define GEN_PASS_DEF_FUSEFRAGMENTACCUMULATOR
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
@@ -66,7 +66,7 @@ static bool mmaResult(Value value) {
 // old = 从旧 S 取的片，insertion = producer 里写 delta 的 InsertFrag，
 // tile = 整块类型，payload = 单个 fragment 的寄存器形状。
 static bool fuseTypedAccumulator(Loop consumer) {
-  if (consumer.getNumResults() != 1 || consumer->hasAttr("frisk.pipelined")) return false;
+  if (consumer.getNumResults() != 1 || consumer->hasAttr("weft.pipelined")) return false;
   auto output = consumer.getBody()->getTerminator()->getOperand(0).getDefiningOp<InsertFragOp>();
   if (!output || output->getBlock() != consumer.getBody() ||
       output.getDestination() != consumer.getRegionIterArgs()[0]) return false;
@@ -80,14 +80,14 @@ static bool fuseTypedAccumulator(Loop consumer) {
     auto producer = delta.getSource().getDefiningOp<Loop>();
     if (!producer || producer.getNumResults() != 1 || !producer.getResult(0).hasOneUse() ||
         producer->getBlock() != consumer->getBlock() || !producer->isBeforeInBlock(consumer) ||
-        producer->hasAttr("frisk.pipelined") || !producer.hasConstantBounds() ||
+        producer->hasAttr("weft.pipelined") || !producer.hasConstantBounds() ||
         !consumer.hasConstantBounds() || producer.getLowerBoundMap() != consumer.getLowerBoundMap() ||
         producer.getUpperBoundMap() != consumer.getUpperBoundMap() || producer.getStep() != consumer.getStep()) continue;
     auto insertion = producer.getBody()->getTerminator()->getOperand(0).getDefiningOp<InsertFragOp>();
     if (!insertion || insertion->getBlock() != producer.getBody() ||
         insertion.getDestination() != producer.getRegionIterArgs()[0] ||
         !insertion.getResult().hasOneUse() ||
-        (!mmaResult(insertion.getValue()) && !insertion->hasAttr("frisk.mma_fragment"))) continue;
+        (!mmaResult(insertion.getValue()) && !insertion->hasAttr("weft.mma_fragment"))) continue;
     auto fragment = cast<FragmentType>(delta.getResult().getType());
     auto payload = fragment.getRegisterType();
     auto tile = cast<VectorType>(producer.getResult(0).getType());
@@ -159,13 +159,13 @@ static bool fuseTypedAccumulator(Loop consumer) {
     for (Operation &op : consumer.getBody()->without_terminator()) {
       if (&op == delta) continue;
       auto *clone = b.clone(op, mapping);
-      if (&op == add) clone->setAttr("frisk.fragment_accumulate", b.getUnitAttr());
+      if (&op == add) clone->setAttr("weft.fragment_accumulate", b.getUnitAttr());
     }
     producer.getBody()->getTerminator()->setOperand(0, mapping.lookup(output.getResult()));
     consumer.replaceAllUsesWith(producer.getResults());
     consumer.erase();
     insertion.erase();
-    producer->setAttr("frisk.accumulator_fused", b.getUnitAttr());
+    producer->setAttr("weft.accumulator_fused", b.getUnitAttr());
     return true;
   }
   return false;
@@ -192,7 +192,7 @@ static bool fuseAccumulator(arith::AddFOp add, unsigned tileOperand,
   llvm::SmallBitVector covered(tileTy.getNumElements());
   while (auto insert = tile.getDefiningOp<vector::InsertStridedSliceOp>()) {
     auto fragmentTy = insert.getValueToStore().getType();
-    if (!insert->hasAttr("frisk.mma_fragment") || !tile.hasOneUse() ||
+    if (!insert->hasAttr("weft.mma_fragment") || !tile.hasOneUse() ||
         insert->getBlock() != add->getBlock() ||
         fragmentTy.getRank() != 2 || fragmentTy.isScalable() ||
         !dominance.dominates(accumulator, insert.getOperation()))
@@ -240,7 +240,7 @@ static bool fuseAccumulator(arith::AddFOp add, unsigned tileOperand,
         add.getLoc(), tileOperand == 0 ? delta : old.getResult(),
         tileOperand == 0 ? old.getResult() : delta);
     sum.setFastmathAttr(add.getFastmathAttr());
-    sum->setAttr("frisk.fragment_accumulate", rewriter.getUnitAttr());
+    sum->setAttr("weft.fragment_accumulate", rewriter.getUnitAttr());
     rewriter.modifyOpInPlace(insert, [&] {
       insert.getValueToStoreMutable().assign(sum.getResult());
       insert.getDestMutable().assign(updated);
@@ -273,4 +273,4 @@ class FuseFragmentAccumulatorPass
 std::unique_ptr<Pass> createFuseFragmentAccumulatorPass() {
   return std::make_unique<FuseFragmentAccumulatorPass>();
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

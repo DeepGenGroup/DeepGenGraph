@@ -30,11 +30,11 @@ def order_fixture(q, h, group, reverse, qaxis):
       return %r : index
     }}'''
     option = f'group-size={group} reverse={str(reverse).lower()} query-axis={qaxis} head-axis={"y" if qaxis == "x" else "x"}'
-    result = run([TOOL, f'--frisk-reorder-workgroups={option}', '--verify-each'], source)
-    twice = run([TOOL, f'--frisk-reorder-workgroups={option}'], result)
+    result = run([TOOL, f'--weft-reorder-workgroups={option}', '--verify-each'], source)
+    twice = run([TOOL, f'--weft-reorder-workgroups={option}'], result)
     assert twice == result
     if group:
-        run([TOOL, f'--frisk-reorder-workgroups={option} group-size={group+1}'], result, ok=False)
+        run([TOOL, f'--weft-reorder-workgroups={option} group-size={group+1}'], result, ok=False)
     for name, axis in re.findall(r'(%\w+) = gpu.block_id ([xy])[^\n]*', result):
         result = re.sub(r'^.*' + re.escape(name) + r' = gpu.block_id[^\n]*\n', '', result, flags=re.M)
         result = re.sub(re.escape(name) + r'\b', ('%arg0' if axis == 'x' else '%arg1'), result)
@@ -71,8 +71,8 @@ def main():
         directory = Path(directory)
         for rows, cols, axis in [(32,64,0), (48,32,1), (16,128,0)]:
             source = packing.fixture(rows, cols, 4, axis).replace(
-                'frisk.shared_pack = 4 : i64',
-                'frisk.shared_swizzle_src = 8 : i64, frisk.shared_swizzle_dst = 6 : i64, frisk.shared_pack = 4 : i64')
+                'weft.shared_pack = 4 : i64',
+                'weft.shared_swizzle_src = 8 : i64, weft.shared_swizzle_dst = 6 : i64, weft.shared_pack = 4 : i64')
             result = run([TOOL, '--pack-shared-memory', '--verify-each'], source)
             assert 'vector.load' in result, result[:1800]
             packing.cpu(result, directory, f'swizzle-{rows}-{cols}-{axis}')
@@ -81,8 +81,8 @@ def main():
         print('PASS CPU shared writes/reads, both axes, unequal shapes, vector coalescing, idempotence and invalid swizzle')
         for axis in (0,1):
             source = alias_tests.fixture(16,32,axis).replace(
-                'frisk.shared_pack = 2 : i64',
-                'frisk.shared_swizzle_src = 8 : i64, frisk.shared_swizzle_dst = 6 : i64, frisk.shared_pack = 2 : i64')
+                'weft.shared_pack = 2 : i64',
+                'weft.shared_swizzle_src = 8 : i64, weft.shared_swizzle_dst = 6 : i64, weft.shared_pack = 2 : i64')
             result = run([TOOL, '--pack-shared-memory', '--verify-each'], source)
             packing.cpu(result, directory, f'swizzle-alias-{axis}')
             conflict = source.replace('shared_swizzle_dst = 6', 'shared_swizzle_dst = 5', 1)
@@ -91,7 +91,7 @@ def main():
         minimal = packing.gemm(32,32,16,128)
         for option in ('swizzle-k=7:3 swizzle-k-arg=0', 'swizzle-k=on',
                        'swizzle-k=on swizzle-k-arg=0'):
-            run([TOOL, '--convert-friskbase-to-thread=' + option], minimal, ok=False)
+            run([TOOL, '--convert-weftbase-to-thread=' + option], minimal, ok=False)
         print('PASS invalid subpacket swizzle, missing role binding, and unmatched producer rejected')
 
         for q, h, g in [(13,3,8), (5,2,8), (16,3,8), (1,7,1), (9,1,4), (7,3,0)]:

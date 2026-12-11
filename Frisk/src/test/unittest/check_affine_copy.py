@@ -92,7 +92,7 @@ def cpu_main(src_shape, dst_shape, tile, origin, dst_origin, threads, elem, src_
 def main():
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else TEST_DIR.parent / "build/test/ThreadTilingTest"
     llvm = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/data2/xsl/install/bin")
-    pipeline = "builtin.module(func.func(convert-friskbase-to-thread,finalize-thread-tiling,lower-frisk-fragments))"
+    pipeline = "builtin.module(func.func(convert-weftbase-to-thread,finalize-thread-tiling,lower-weft-fragments))"
     # No GEMM or LowerInfo anchor: every copy must lower from thread_num alone.
     cases = [
         ("rank4_K_stride", (1, 2, 16, 64), (8, 16), (8, 16), (0, 1, 3, 16), (0, 0), 8, "f32", False, "f32"),
@@ -116,13 +116,13 @@ def main():
             view_type = memref(tile, src_elem, 1)
             if nested:
                 views = f"""
-  %outer = frisk.buffer_view %src[1, symbol(%offset), 3], ranges = [8, 12]
+  %outer = weft.buffer_view %src[1, symbol(%offset), 3], ranges = [8, 12]
     : {src_type} -> memref<8x12xf32, 1>
-  %view = frisk.buffer_view %outer[1, 1], ranges = [4, 8]
+  %view = weft.buffer_view %outer[1, 1], ranges = [4, 8]
     : memref<8x12xf32, 1> -> {view_type}
-  %dstview = frisk.buffer_view %dst[%offset, %offset], ranges = [4, 8]
+  %dstview = weft.buffer_view %dst[%offset, %offset], ranges = [4, 8]
     : {dst_type} -> memref<4x8xf32, 3>
-  %alias = frisk.copy %view to %dstview [affine_map<() -> (0, 0)>]
+  %alias = weft.copy %view to %dstview [affine_map<() -> (0, 0)>]
     : {view_type}, memref<4x8xf32, 3> -> memref<4x8xf32, 3>
   %probe = memref.load %alias[%c0, %c0] : memref<4x8xf32, 3>
   memref.store %probe, %alias[%c0, %c0] : memref<4x8xf32, 3>
@@ -133,7 +133,7 @@ def main():
                 axis = max(0, len(origin) - 2)
                 expressions[axis] = f"s0 + {origin[axis] - 2}"
                 amap = "affine_map<()[s0] -> (" + ", ".join(expressions) + ")>"
-                views = f"frisk.copy %src to %dst at (%offset) [{amap}] : {src_type}, {dst_type}"
+                views = f"weft.copy %src to %dst at (%offset) [{amap}] : {src_type}, {dst_type}"
             source = f"""module {{
 func.func @copy(%src: {src_type}, %dst: {dst_type}, %offset: index, %tid: index)
     attributes {{thread_num = {threads} : i32}} {{
@@ -147,9 +147,9 @@ func.func @copy(%src: {src_type}, %dst: {dst_type}, %offset: index, %tid: index)
             output = work / "lowered.mlir"
             run([binary, path, "--pass-pipeline=" + pipeline, "-o", output])
             ir = output.read_text()
-            assert not re.search(r"frisk\.(?:buffer_view|copy|to_threadTile|from_threadTile)\b|memref.subview|unrealized_conversion_cast", ir), ir
-            assert "vector.store" in ir and ir.count("frisk.sync_threads_in_block") == 1, ir
-            assert re.search(r"^    frisk.sync_threads_in_block", ir, re.M), "barrier must be outside the per-thread guard"
+            assert not re.search(r"weft\.(?:buffer_view|copy|to_threadTile|from_threadTile)\b|memref.subview|unrealized_conversion_cast", ir), ir
+            assert "vector.store" in ir and ir.count("weft.sync_threads_in_block") == 1, ir
+            assert re.search(r"^    weft.sync_threads_in_block", ir, re.M), "barrier must be outside the per-thread guard"
             assert "gpu.thread_id" in ir and "tile_layout" not in ir, ir
             widths = [int(w) for w in re.findall(
                 r"vector.load[^\n]*vector<(\d+)x" + src_elem + r">", ir)]
@@ -164,7 +164,7 @@ func.func @copy(%src: {src_type}, %dst: {dst_type}, %offset: index, %tid: index)
             # must remain untouched; this also detects replicated writes.
             cpu = re.sub(r"(%[\w]+) = gpu.thread_id\s+x",
                          r"\1 = affine.apply affine_map<(d0) -> (d0)>(%arg3)", ir)
-            cpu = re.sub(r"\s*frisk.sync_threads_in_block[^\n]*", "", cpu)
+            cpu = re.sub(r"\s*weft.sync_threads_in_block[^\n]*", "", cpu)
             cpu = re.sub(r", [13](?=>)", "", cpu)
             cpu = cpu.rstrip().rsplit("}", 1)[0] + cpu_main(src_shape, dst_shape, tile, origin, dst_origin, threads, elem, src_elem) + "\n}"
             lowered = run([llvm / "mlir-opt", "--lower-affine", "--convert-scf-to-cf",
@@ -184,9 +184,9 @@ func.func @copy(%src: {src_type}, %dst: {dst_type}, %offset: index, %tid: index)
             ty = f"memref<4x32xf32, strided<[64, {stride}], offset: ?>, 1>"
             source = f'''func.func @strided(%src: {ty}, %dst: memref<2x16xf32, 3>)
                 attributes {{thread_num = 2 : i32}} {{
-              %v = frisk.buffer_view %src[1, 1], ranges = [2, 16]
+              %v = weft.buffer_view %src[1, 1], ranges = [2, 16]
                   : {ty} -> memref<2x16xf32, 1>
-              frisk.copy %v to %dst [affine_map<() -> (2)>]
+              weft.copy %v to %dst [affine_map<() -> (2)>]
                   : memref<2x16xf32, 1>, memref<2x16xf32, 3>
               return
             }}'''
@@ -194,7 +194,7 @@ func.func @copy(%src: {src_type}, %dst: {dst_type}, %offset: index, %tid: index)
             run([binary, path, "--pass-pipeline=" + pipeline, "-o", output])
             ir = output.read_text()
             assert "vector.load" not in ir and "affine.load" in ir, ir
-            assert "vector.store" in ir and "frisk.buffer_view" not in ir, ir
+            assert "vector.store" in ir and "weft.buffer_view" not in ir, ir
             print(f"PASS physical source stride={stride}: scalar fallback through view")
 
         # Both memref and affine consumers must compose their own indices with
@@ -207,9 +207,9 @@ func.func @main() -> i32 attributes {thread_num = 64 : i32} {
   %c2 = arith.constant 2 : index
   %one = arith.constant 1 : i32
   %zero = arith.constant 0 : i32
-  %outer = frisk.buffer_view %src[1, 2, 3], ranges = [4, 8]
+  %outer = weft.buffer_view %src[1, 2, 3], ranges = [4, 8]
     : memref<2x8x16xi32> -> memref<4x8xi32>
-  %view = frisk.buffer_view %outer[1, 1], ranges = [2, 4]
+  %view = weft.buffer_view %outer[1, 1], ranges = [2, 4]
     : memref<4x8xi32> -> memref<2x4xi32>
   affine.store %one, %view[%c0 + 1, %c1 * 2] : memref<2x4xi32>
   %a = affine.load %src[1, 4, 6] : memref<2x8x16xi32>
@@ -226,7 +226,7 @@ func.func @main() -> i32 attributes {thread_num = 64 : i32} {
         path.write_text(source)
         run([binary, path, "--pass-pipeline=" + pipeline, "-o", output])
         ir = output.read_text()
-        assert "frisk.buffer_view" not in ir and "memref.subview" not in ir, ir
+        assert "weft.buffer_view" not in ir and "memref.subview" not in ir, ir
         lowered = run([llvm / "mlir-opt", "--lower-affine", "--finalize-memref-to-llvm",
                        "--convert-arith-to-llvm", "--convert-func-to-llvm",
                        "--reconcile-unrealized-casts"], ir)

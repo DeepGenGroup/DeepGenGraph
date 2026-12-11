@@ -19,7 +19,7 @@ def main():
             source = f'''module {{
               func.func @Attn_p2(%q: memref<64xf16, 1>, %k: memref<{extent}xf16, 1>,
                   %v: memref<64xf16, 1>, %o: memref<64xf16, 1>)
-                  attributes {{thread_num = 64 : i32, frisk.checked_global_io}} {{
+                  attributes {{thread_num = 64 : i32, weft.checked_global_io}} {{
                 %tid = gpu.thread_id x
                 %four = arith.constant 4 : index
                 %shift = arith.constant {shift} : index
@@ -35,7 +35,7 @@ def main():
                 '--canonicalize', '--cse', '--test-async-to-llvm'], input=source,
                 text=True, capture_output=True, cwd=tmp, timeout=60)
             assert proc.returncode == 0, proc.stderr
-            assert 'frisk.mem_mask' not in proc.stdout
+            assert 'weft.mem_mask' not in proc.stdout
             translated = subprocess.run([str(TRANSLATE), '--mlir-to-llvmir'], input=proc.stdout,
                 text=True, capture_output=True, timeout=30)
             assert translated.returncode == 0, translated.stderr

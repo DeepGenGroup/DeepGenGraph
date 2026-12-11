@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / 'build/test/ThreadTilingTest'
-PASS = '--frisk-thread-lazy-softmax-base'
+PASS = '--weft-thread-lazy-softmax-base'
 LLVM = Path('/data2/xsl/install/bin')
 
 
@@ -18,7 +18,7 @@ def run(source, *passes, ok=True):
 
 
 def source(scf=False, typed=False):
-    mma = ('frisk.warp_mma_rr %a, %b, %z4 {inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", '
+    mma = ('weft.warp_mma_rr %a, %b, %z4 {inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", '
            'inst_constraints = "=v,v,v,0"} : vector<4xf16>, vector<4xf16>, vector<4xf32> -> vector<4xf32>'
            if typed else 'llvm.inline_asm has_side_effects convergent "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", '
            '"=v,v,v,0" %a, %b, %z4 : (vector<4xf16>, vector<4xf16>, vector<4xf32>) -> vector<4xf32>')
@@ -72,7 +72,7 @@ def main():
         for typed in (False, True):
             original = source(scf, typed)
             result = run(original, PASS)
-            assert 'frisk.lazy_softmax_base = "thread-v1"' in result
+            assert 'weft.lazy_softmax_base = "thread-v1"' in result
             assert 'rocdl.ballot' in result and 'scf.if' in result
             assert run(result, PASS) == result, 'pass is not idempotent'
             slow = result.split('scf.if', 1)[1].split('} else {')[0]

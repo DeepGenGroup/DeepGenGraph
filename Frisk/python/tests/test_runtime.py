@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from frisk import compiler, runtime
+from weft import compiler, runtime
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / 'Frisk/python/examples/mha_attention_causal_dynshape.py'
@@ -23,7 +23,7 @@ class BuildTests(unittest.TestCase):
 
     def test_import_has_no_torch_dependency(self):
         subprocess.run([sys.executable, '-c',
-                        'import frisk; import frisk.runtime; import sys; assert "torch" not in sys.modules'],
+                        'import weft; import weft.runtime; import sys; assert "torch" not in sys.modules'],
                        check=True, capture_output=True)
 
     def test_stages_commands_environment_and_isolation(self):
@@ -41,20 +41,20 @@ class BuildTests(unittest.TestCase):
                 compiled = compiler.compile_kernel(self.example['Attn_p2'], stage='hsaco',
                     output_dir=directory, compiler=tool, codegen=codegen, opt_level=2,
                     pipeline={},
-                    env={'GPU_ARCH': 'gfx936', 'FRISK_GM_TO_SHM_MODE': 'async'})
+                    env={'GPU_ARCH': 'gfx936', 'WEFT_GM_TO_SHM_MODE': 'async'})
                 second = compiler.compile_kernel(self.example['Attn_p2'], stage='block_ir',
                     output_dir=directory, compiler=tool)
             self.assertNotEqual(compiled.directory, second.directory)
             self.assertEqual(compiled.launch_config(qLen=129, kvLen=11)['gridDims'], [2, 32, 1])
-            self.assertIn('--input_ir=frisk.graph_ir', commands[0][0])
+            self.assertIn('--input_ir=weft.graph_ir', commands[0][0])
             self.assertIn('--emit=block-ir', commands[0][0])
-            self.assertIn('--input_ir=frisk.block_ir', commands[1][0])
+            self.assertIn('--input_ir=weft.block_ir', commands[1][0])
             self.assertIn('--llvm-opt=0', commands[1][0])
             self.assertEqual(commands[2][0][0], 'bash')
             self.assertEqual(commands[2][0][-2], '2')
             self.assertEqual(commands[2][1], compiled.directory)
             self.assertEqual(commands[2][2]['GPU_ARCH'], 'gfx936')
-            self.assertEqual(commands[2][2]['FRISK_GM_TO_SHM_MODE'], 'legacy')
+            self.assertEqual(commands[2][2]['WEFT_GM_TO_SHM_MODE'], 'legacy')
             self.assertTrue(compiled.hsaco.is_file())
             self.assertIsNone(second.hsaco)
 
@@ -75,7 +75,7 @@ class BuildTests(unittest.TestCase):
                                            output_dir=directory)
             built.llvm_ir = built.directory / 'kernel.ll'
             built.llvm_ir.write_text('artifact')
-            with patch('frisk.compile_kernel', return_value=built) as compile_, \
+            with patch('weft.compile_kernel', return_value=built) as compile_, \
                  patch.object(runtime, 'require_hip', side_effect=AssertionError('compile requires no GPU')):
                 result = self.example['run'](['--stage', 'compile', '--q-len', '17', '--kv-len', '11'])
             self.assertEqual(result, built.llvm_ir)
@@ -101,7 +101,7 @@ class BuildTests(unittest.TestCase):
                 built.llvm_ir.write_text('artifact')
                 self.assertEqual(built.metadata.outputs, ('O',))
                 for q_len, kv_len in ((1, 129), (129, 1), (4100, 4097)):
-                    with patch('frisk.compile_kernel', return_value=built) as compile_:
+                    with patch('weft.compile_kernel', return_value=built) as compile_:
                         result = example['run'](['--stage', 'compile', '--q-len', str(q_len),
                                                  '--kv-len', str(kv_len)])
                     self.assertEqual(result, built.llvm_ir)
@@ -215,7 +215,7 @@ class RuntimeTests(unittest.TestCase):
             launcher.bind(q, k, v, out, 17, 11)
 
     def test_callable_kernel_builds_and_runs_without_metadata_file(self):
-        from frisk import load_kernel
+        from weft import load_kernel
         kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
         metadata = compiler.parse_and_get_ast(kernel).metadata
         metadata.write(self.hsaco.parent / 'metadata.json')
@@ -240,7 +240,7 @@ class RuntimeTests(unittest.TestCase):
         self.events.clear()
         (self.hsaco.parent / 'metadata.json').unlink()
         # Run parses the DSL declaration, but never lowers/compiles the body.
-        with patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')), \
+        with patch('weft.compile_kernel', side_effect=AssertionError('must not compile')), \
              patch.object(compiler, 'ast_to_graphir', side_effect=AssertionError('must not lower')), \
              patch.object(compiler, '_invoke', side_effect=AssertionError('must not invoke tools')):
             offline = kernel[dict(stage='run', hsacopath=self.hsaco)]
@@ -271,7 +271,7 @@ class RuntimeTests(unittest.TestCase):
         kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
         path = self.hsaco.parent / 'metadata.json'
         path.write_text('invalid stale JSON')
-        with patch('frisk.metadata.KernelMetadata.read', side_effect=AssertionError('must not read sidecar')):
+        with patch('weft.metadata.KernelMetadata.read', side_effect=AssertionError('must not read sidecar')):
             result = kernel[dict(stage='run', hsacopath=self.hsaco)](*self.inputs, 17, 11)
         self.assertIs(result, self.inputs[3])
         self.assertEqual(path.read_text(), 'invalid stale JSON')
@@ -290,7 +290,7 @@ class RuntimeTests(unittest.TestCase):
             launch()
             return baseline(), [2.0, 3.0], [1.0, 1.5]
         self.events.clear()
-        with patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')), \
+        with patch('weft.compile_kernel', side_effect=AssertionError('must not compile')), \
              patch.object(runtime, 'benchmark_attention', side_effect=benchmark):
             self.assertEqual(invoke.benchmark(lambda: 'reference', warmup=0, repeat=2),
                              ('reference', [2.0, 3.0], [1.0, 1.5]))
@@ -302,7 +302,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_outputs_return_none_single_tensor_or_tuple_in_declared_order(self):
         from dataclasses import replace
-        from frisk import load_kernel, KernelMetadata
+        from weft import load_kernel, KernelMetadata
         kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
         q, k, v, out = self.inputs
         for outputs, expected in (((), None), (('O',), out), (('O', 'Q'), (out, q))):
@@ -317,8 +317,8 @@ class RuntimeTests(unittest.TestCase):
                     self.assertIs(actual, expected)
 
     def test_metadata_driven_arbitrary_scalar_argument_order(self):
-        from frisk.metadata import KernelArgument, KernelMetadata
-        import frisk.language as fr
+        from weft.metadata import KernelArgument, KernelMetadata
+        import weft.language as fr
         metadata = KernelMetadata('other_kernel', (
             KernelArgument('scale', fr.f32), KernelArgument('N', fr.index),
             KernelArgument('enabled', fr.i1), KernelArgument('half', fr.f16),

@@ -1,4 +1,4 @@
-add_frisk_library(FriskAnalysis
+add_weft_library(WeftAnalysis
   ThreadAnalysis.cpp
   ThreadBounds.cpp
   LowerInfo.cpp
@@ -30,7 +30,7 @@ add_frisk_library(FriskAnalysis
   MLIRSCFDialect
   MLIRVectorDialect
   MLIRViewLikeInterface
-  FriskIR
+  WeftIR
   DeepgengraphTritonIR
   DeepgengraphIR 
 )

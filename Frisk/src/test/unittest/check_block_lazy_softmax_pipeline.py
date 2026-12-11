@@ -69,8 +69,8 @@ def main():
         with log.open('w') as stream:
             proc = subprocess.run(list(map(str, args)), stdout=stream, stderr=stream,
                                   cwd=work, timeout=300,
-                                  env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async',
-                                       'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                                  env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
+                                       'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
         text = log.read_text()
         assert proc.returncode == 0, text[-16000:]
         for marker in ('Block lazy softmax base: scaled-state=5',
@@ -79,8 +79,8 @@ def main():
             assert marker in text, marker + '\n' + '\n'.join(
                 line for line in text.splitlines()
                 if line.startswith(('AutoPipeline', 'Cross BN', 'Shared ', 'Thread elide')))
-        fragment = module_after(text, '---- after frisk-fragment-scheduling -----')
-        assert 'frisk.wave_any' in fragment and 'frisk.lazy_rebase' in fragment
+        fragment = module_after(text, '---- after weft-fragment-scheduling -----')
+        assert 'weft.wave_any' in fragment and 'weft.lazy_rebase' in fragment
         assert not re.search(r'^        .*scf.if', fragment, re.M), \
             'first-iteration choices must become selects inside the rescale branch'
         assert 'arith.select' in fragment

@@ -42,8 +42,8 @@ def check(work, tool, llvm, existing):
         if not existing:
             with log.open("w") as stream:
                 subprocess.run(command, check=True, stdout=stream, stderr=stream,
-                               env={**os.environ, "FRISK_GM_TO_SHM_MODE": "async",
-                                    "FRISK_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
+                               env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
+                                    "WEFT_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
         text = out.read_text()
         diagnostic = log.read_text()
         assert "0 staged, 0 fallback" in diagnostic
@@ -54,9 +54,9 @@ def check(work, tool, llvm, existing):
         if loop:
             # New exports dump the unified pipeline; accept historical logs
             # for --existing as well.
-            marker = "---- after frisk-fragment-scheduling -----"
+            marker = "---- after weft-fragment-scheduling -----"
             if marker not in diagnostic:
-                marker = "---------- after frisk-simplify-loop-control ---------"
+                marker = "---------- after weft-simplify-loop-control ---------"
             specialized = module_after(diagnostic, marker)
             assert "pipeline.scheduled" not in specialized
             assert "SimplifyLoopControl: 1 small loops specialized" in diagnostic

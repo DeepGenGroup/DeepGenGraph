@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile shared attention and execute independently tiled Frisk IR on CPU.
+"""Compile shared attention and execute independently tiled Weft IR on CPU.
 
 Usage: OPENBLAS_NUM_THREADS=1 python3 check_attention_split_d.py path/to/MyTest
 Requires NumPy. This checks the actual lowered addresses, loop-carried sums,
@@ -116,7 +116,7 @@ def execute(nodes, env, grid):
                 else:
                     env.update({f"{target}#{i}": v for i, v in enumerate(values)})
             continue
-        if op.startswith(("affine.yield", "scf.yield", "frisk.mask_yield")):
+        if op.startswith(("affine.yield", "scf.yield", "weft.mask_yield")):
             return tuple(env[n] for n in args)
         if op == "return":
             return
@@ -145,21 +145,21 @@ def execute(nodes, env, grid):
         elif op.startswith("memref.transpose"):
             perm = re.search(r"-> \((.*?)\)", op)[1]
             value = env[args[0]].transpose(tuple(map(int, re.findall(r"d(\d+)", perm))))
-        elif op.startswith(("frisk.zero", "frisk.alloc_buffer")):
+        elif op.startswith(("weft.zero", "weft.alloc_buffer")):
             shape, dtype = result_type(op)
-            value = np.zeros(shape, dtype=dtype) if op.startswith("frisk.zero") else np.full(shape, np.nan, dtype=dtype)
-        elif op.startswith("frisk.buffer_view"):
+            value = np.zeros(shape, dtype=dtype) if op.startswith("weft.zero") else np.full(shape, np.nan, dtype=dtype)
+        elif op.startswith("weft.buffer_view"):
             origin = re.search(r"\[(.*?)\], ranges", op)[1]
             shape, _ = result_type(op)
             value = subview(env[args[0]], [expr(x, env) for x in origin.split(",")], shape)
-        elif op.startswith("frisk.copy"):
+        elif op.startswith("weft.copy"):
             src, dst = (env[n] for n in args[:2])
             if " to " in op and " at " in op:
                 positions = [env[n] for n in args[2:]]
                 dst = subview(dst, affine_map(op, positions, env), src.shape)
             np.copyto(dst, src, casting="unsafe")
             continue
-        elif op.startswith("frisk.mask starts"):
+        elif op.startswith("weft.mask starts"):
             starts = re.search(r"starts = \[(.*?)\]", op)[1]
             row, col = [env[n] for n in re.findall(SSA, starts)]
             shape, _ = result_type(op)
@@ -167,7 +167,7 @@ def execute(nodes, env, grid):
             local = {**env, block_args[0]: row + np.arange(shape[0])[:, None],
                      block_args[1]: col + np.arange(shape[1])[None, :]}
             value = np.broadcast_to(execute(body, local, grid)[0], shape).astype(np.float32)
-        elif op.startswith("frisk.reduce"):
+        elif op.startswith("weft.reduce"):
             axis = int(re.search(r"dim = (\d+)", op)[1])
             kind = re.search(r'kind = "(\w+)"', op)[1]
             if kind == 'add':
@@ -178,17 +178,17 @@ def execute(nodes, env, grid):
                 raise AssertionError(f'Unsupported reduction: {kind}')
             env[args[1]][...] = value
             continue
-        elif op.startswith("frisk.gemm"):
+        elif op.startswith("weft.gemm"):
             assert "transA = false, transB = false" in op
             value = (env[args[0]].astype(np.float32) @ env[args[1]].astype(np.float32)
                      + env[args[2]])
-        elif op.startswith("frisk.exp2"):
+        elif op.startswith("weft.exp2"):
             value = np.exp2(env[args[0]])
-        elif op.startswith("frisk.cast"):
+        elif op.startswith("weft.cast"):
             value = np.asarray(env[args[0]]).astype(result_type(op)[1])
-        elif op.startswith(("frisk.add", "frisk.sub", "frisk.max", "frisk.mul", "frisk.div")):
-            fn = {"frisk.add": np.add, "frisk.sub": np.subtract, "frisk.max": np.fmax,
-                  "frisk.mul": np.multiply, "frisk.div": np.divide}[op.split()[0]]
+        elif op.startswith(("weft.add", "weft.sub", "weft.max", "weft.mul", "weft.div")):
+            fn = {"weft.add": np.add, "weft.sub": np.subtract, "weft.max": np.fmax,
+                  "weft.mul": np.multiply, "weft.div": np.divide}[op.split()[0]]
             value = fn(env[args[0]], env[args[1]]).astype(result_type(op)[1])
         else:
             raise AssertionError(f"Unsupported IR (do not silently skip): {op}")
@@ -255,7 +255,7 @@ def main():
             ir, shape = generate_ir(source, bm, bn, bk, softmax="legacy", b=2, h=3, s=256)
             assert shape == (2, 3, 256, 128), shape
             kernel = ir.split("  deepgengraph.kernel", 1)[1]
-            assert f"frisk.attention_tiles = array<i64: {bk}, {bk}>" in kernel
+            assert f"weft.attention_tiles = array<i64: {bk}, {bk}>" in kernel
             assert kernel.count("deepgengraph.precise_dot_op") == 2, kernel
             assert len(re.findall(r"(?:scf|affine)\.for", kernel)) == 1, kernel
             assert not re.search(r"%(?:od|dk|cBK)\b", kernel), kernel
@@ -271,8 +271,8 @@ def main():
             assert not re.search(r"error:|Assertion .*failed|LLVM ERROR", log), log[-5000:]
             assert "define amdgpu_kernel void @Attn_p2" in output.read_text()
             normalized = log.split("after createNormalizeAttentionKLayoutPass ---------", 1)[1].split("----- after", 1)[0]
-            assert normalized.count("frisk.exp2") == 1, normalized
-            assert normalized.count("frisk.gemm(") == 1 + 128 // bk, normalized
+            assert normalized.count("weft.exp2") == 1, normalized
+            assert normalized.count("weft.gemm(") == 1 + 128 // bk, normalized
             error = check_numerics(log, bm)
             print(f"PASS BM={bm} BN={bn} BK={bk}: LLVM export, lowered-IR CPU execution; max_abs={error:.6g}", flush=True)
         full_bm = 128

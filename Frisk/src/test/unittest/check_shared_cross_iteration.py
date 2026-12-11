@@ -24,8 +24,8 @@ def fixture(trips=4, step=1, loop='affine', dynamic=False, stages=4, lower=0):
     body = f'''
 %kbuf = memref.alloc() alignment = 16 : memref<512xf16, 3>
 %ksrc = memref.subview %gm[%iv, 0] [1, 512] [1, 1] : {gm} to memref<512xf16, strided<[1], offset: ?>, 1>
-%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {{alignment = 16 : i64, frisk.dma_bytes = 16 : i64}} : memref<512xf16, strided<[1], offset: ?>, 1>, memref<512xf16, 3> -> !frisk.async_task
-frisk.wait_buffer_ready %ktask : !frisk.async_task
+%ktask = weft.async_copy_gm_to_shm %ksrc to %kbuf {{alignment = 16 : i64, weft.dma_bytes = 16 : i64}} : memref<512xf16, strided<[1], offset: ?>, 1>, memref<512xf16, 3> -> !weft.async_task
+weft.wait_buffer_ready %ktask : !weft.async_task
 %k = memref.load %kbuf[%idx] : memref<512xf16, 3>
 gpu.barrier
 '''
@@ -34,18 +34,18 @@ gpu.barrier
     text = re.sub(r'vector.store %read\d+,.*\n', '', text)
     # Physical fixtures explicitly supply the provisional early contract.
     # Candidate discovery belongs to AutoPipeline, not this consumer test.
-    text = text.replace('%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {',
-                        '%ktask = frisk.async_copy_gm_to_shm %ksrc to %kbuf {frisk.cross_iteration_buffer = array<i64: 1, 0>, frisk.cross_iteration_issue, ')
-    text = re.sub(r'(%task' + str(stages - 1) + r' = frisk.async_copy_gm_to_shm [^\n]*?\{)',
-                  r'\1frisk.cross_iteration_anchor, ', text)
-    text = text.replace('}\nreturn', '} {frisk.cross_iteration_plan}\nreturn')
+    text = text.replace('%ktask = weft.async_copy_gm_to_shm %ksrc to %kbuf {',
+                        '%ktask = weft.async_copy_gm_to_shm %ksrc to %kbuf {weft.cross_iteration_buffer = array<i64: 1, 0>, weft.cross_iteration_issue, ')
+    text = re.sub(r'(%task' + str(stages - 1) + r' = weft.async_copy_gm_to_shm [^\n]*?\{)',
+                  r'\1weft.cross_iteration_anchor, ', text)
+    text = text.replace('}\nreturn', '} {weft.cross_iteration_plan}\nreturn')
     return text
 
 
 def run(path, text, enabled=True, extra=()):
     path.write_text(text)
     command = [str(TOOLS/'ThreadTilingTest'), str(path),
-               '--lower-frisk-fragments=double-buffer=true cross-iteration=' + str(enabled).lower(),
+               '--lower-weft-fragments=double-buffer=true cross-iteration=' + str(enabled).lower(),
                *extra, '--verify-each']
     result = subprocess.run(command, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
@@ -131,9 +131,9 @@ def simulate(text, bound=None):
                 local[m[1]] = local[m[2]]
             elif m := re.match(r'(%\w+) = memref.subview %\w+\[([^,]+), 0\]', line):
                 local[m[1]] = value(m[2], local)
-            elif m := re.match(r'(%\w+) = frisk.async_task_completed', line):
+            elif m := re.match(r'(%\w+) = weft.async_task_completed', line):
                 local[m[1]] = None
-            elif m := re.match(r'(%\w+) = frisk.async_copy_gm_to_shm (%\w+) to (%\w+)', line):
+            elif m := re.match(r'(%\w+) = weft.async_copy_gm_to_shm (%\w+) to (%\w+)', line):
                 offset, source = local[m[3]], local[m[2]]
                 assert 0 <= offset <= capacity - 1024
                 assert not any(overlap(offset, other) for other in readers), 'overwrite before reader handoff'
@@ -141,19 +141,19 @@ def simulate(text, bound=None):
                 serial += 1
                 local[m[1]] = serial
                 pending[serial] = offset, source
-                if 'frisk.cross_bn_k0' in line:
+                if 'weft.cross_bn_k0' in line:
                     issued.append(source)
-            elif m := re.match(r'frisk.wait_buffer_ready (%\w+)', line):
+            elif m := re.match(r'weft.wait_buffer_ready (%\w+)', line):
                 task = local[m[1]]
                 if task is not None:
                     offset, source = pending.pop(task)
                     memory[offset:offset+1024] = [source] * 1024
                 readers.clear()
-            elif m := re.match(r'%\w+ = (memref.load|frisk.read_matrix_from_shm) (%\w+)\[', line):
+            elif m := re.match(r'%\w+ = (memref.load|weft.read_matrix_from_shm) (%\w+)\[', line):
                 offset = local[m[2]]
                 assert not any(overlap(offset, item[0]) for item in pending.values()), 'read before completion'
                 expected = 0 if iteration is None else iteration
-                if m[1] == 'frisk.read_matrix_from_shm':
+                if m[1] == 'weft.read_matrix_from_shm':
                     expected = matrix
                     matrix += 1
                     v_reads.append((iteration, expected))
@@ -227,30 +227,30 @@ def main():
                 assert 'Cross BN K0 plan: buffer=' in log, log
                 assert 'LDS=2048' in log
                 assert out.count('scf.if') == 2, out
-                assert 'iter_args' in out and '!frisk.async_task' in out
+                assert 'iter_args' in out and '!weft.async_task' in out
                 assert 'arith.cmpi slt' in out and 'arith.cmpi ugt' in out
-                assert out.count('frisk.async_copy_gm_to_shm') == source.count('frisk.async_copy_gm_to_shm') + 1
+                assert out.count('weft.async_copy_gm_to_shm') == source.count('weft.async_copy_gm_to_shm') + 1
                 for bound in ((0, 1, 3, 4) if dynamic else (None,)):
                     simulate(out, bound)
                 again, _ = run(path, out)
                 assert out == again, 'repeated execution planning changes a materialized schedule'
-                for lowering in ('--frisk-lower-async-copy', '--frisk-lower-async-to-sync'):
+                for lowering in ('--weft-lower-async-copy', '--weft-lower-async-to-sync'):
                     lowered, _ = run(path, out, extra=(lowering,))
-                    assert '!frisk.async_task' not in lowered
+                    assert '!weft.async_task' not in lowered
                 if dynamic:
                     lowered, _ = run(path, out, extra=('--test-async-to-llvm',))
-                    assert '!frisk.async_task' not in lowered and 'llvm.func' in lowered
+                    assert '!weft.async_task' not in lowered and 'llvm.func' in lowered
                 count += 1
         out, _ = run(path, base)
-        scheduled = base.replace('{frisk.cross_iteration_plan}',
-                                 '{frisk.cross_iteration_plan, pipeline.scheduled}')
+        scheduled = base.replace('{weft.cross_iteration_plan}',
+                                 '{weft.cross_iteration_plan, pipeline.scheduled}')
         assert scheduled != base
         preserved, diagnostic = run(path, scheduled)
         baseline, _ = run(path, scheduled, False)
         assert preserved == baseline
         assert 'existing pipeline schedule owns task/slot lifetimes' in diagnostic, diagnostic
-        last_slot = re.findall(r'frisk.read_matrix_from_shm (%\w+)\[', out)[-1]
-        broken = re.sub(r'(frisk.async_copy_gm_to_shm %\w+ to )%\w+( \{[^\n]*frisk.cross_bn_k0)',
+        last_slot = re.findall(r'weft.read_matrix_from_shm (%\w+)\[', out)[-1]
+        broken = re.sub(r'(weft.async_copy_gm_to_shm %\w+ to )%\w+( \{[^\n]*weft.cross_bn_k0)',
                         lambda m: m[1] + last_slot + m[2], out)
         try:
             simulate(broken)
@@ -265,13 +265,13 @@ def main():
             with_registers.replace('%yes =', 'gpu.barrier\n%yes ='),
             with_registers.replace('%yes =',
                 '%conditional_read = memref.load %kbuf[%idx] : memref<512xf16, 3>\n%yes ='),
-            base.replace('frisk.cross_iteration_buffer', 'test.no_cross_storage'),
-            base.replace('frisk.cross_iteration_buffer = array<i64: 1, 0>',
-                         'frisk.cross_iteration_buffer = array<i64: 2, 1>'),
-            base.replace('frisk.cross_iteration_plan', 'test.no_cross_plan'),
-            base.replace('frisk.cross_iteration_issue', 'test.no_cross_issue'),
-            base.replace('frisk.cross_iteration_anchor', 'test.no_cross_anchor'),
-            base.replace('frisk.cross_iteration_issue,', 'frisk.cross_iteration_issue = 1 : i64,'),
+            base.replace('weft.cross_iteration_buffer', 'test.no_cross_storage'),
+            base.replace('weft.cross_iteration_buffer = array<i64: 1, 0>',
+                         'weft.cross_iteration_buffer = array<i64: 2, 1>'),
+            base.replace('weft.cross_iteration_plan', 'test.no_cross_plan'),
+            base.replace('weft.cross_iteration_issue', 'test.no_cross_issue'),
+            base.replace('weft.cross_iteration_anchor', 'test.no_cross_anchor'),
+            base.replace('weft.cross_iteration_issue,', 'weft.cross_iteration_issue = 1 : i64,'),
             base.replace('affine.for %iv = 0 to 4 step 1', 'affine.for %iv = 0 to %tid'),
             base.replace('%gm[%iv, 0]', '%gm[%c0, 0]'),
             re.sub(r'(%read3 = [^\n]+)\n',

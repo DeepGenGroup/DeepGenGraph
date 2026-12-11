@@ -4,7 +4,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/ADT/StringRef.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 struct LocalReductionOptions {
   bool approximate = false;
   unsigned chains = 4;
@@ -32,5 +32,5 @@ public:
 };
 
 void optimizeLocalReductions(llvm::Module &, LocalReductionOptions options = {});
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

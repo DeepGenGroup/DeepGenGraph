@@ -11,7 +11,7 @@ TOOL = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else
         Path(__file__).resolve().parents[2] / 'build/test/MyTest')
 
 # Each independent index consumes an anchor on the aligned global. Only after
-# those loads become frisk.lds_load can the two trailing loads share an anchor.
+# those loads become weft.lds_load can the two trailing loads share an anchor.
 indices = ', '.join(f'%i{i}: index' for i in range(128))
 body = ['%pool = memref.get_global @pool : memref<4096xf32, 3>',
         '%sum0 = arith.constant 0.0 : f32']
@@ -46,11 +46,11 @@ with tempfile.TemporaryDirectory() as directory:
             [str(TOOL), str(path), '--reorder=0', '--llvm-opt=0',
              f'--output={directory}/probe.ll', *options],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
-            env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'legacy'})
+            env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'legacy'})
         assert run.returncode == 0, run.stdout[-3000:]
-        stage = 'frisk-thread-interleave-qk' if qk in options else 'thread finalizeFragmentLDSPrefetch'
+        stage = 'weft-thread-interleave-qk' if qk in options else 'thread finalizeFragmentLDSPrefetch'
         snapshot = run.stdout.split(f'---- after {stage} -----\n', 1)[1].split('\n}', 1)[0]
-        assert snapshot.count('frisk.lds_load') >= 128, options
+        assert snapshot.count('weft.lds_load') >= 128, options
         if prefetch in options and qk in options:
             assert 'byte_offset = 4 : i64' in snapshot, 'QK lost the remaining address proof'
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 TOOL = (Path(sys.argv[1]) if len(sys.argv) > 1 else
         Path(__file__).resolve().parent.parent / "build/test/ThreadTilingTest").resolve()
-MARKER = "frisk.loopUnrollFull"
+MARKER = "weft.loopUnrollFull"
 
 
 def run(source, directory, name, *passes):
@@ -28,26 +28,26 @@ def main():
         source = """
 func.func @gemm(%a: memref<64x128xf16, 3>, %b: memref<128x32xf16, 3>,
                 %out: memref<64x32xf32, 3>) attributes {thread_num = 64 : i32} {
-  %g_init = frisk.zero : memref<64x32xf32>
-  %g = frisk.gemm(%a, %b, %g_init) {transA = false, transB = false}
+  %g_init = weft.zero : memref<64x32xf32>
+  %g = weft.gemm(%a, %b, %g_init) {transA = false, transB = false}
     : memref<64x128xf16, 3>, memref<128x32xf16, 3>, memref<64x32xf32> -> memref<64x32xf32>
-  frisk.copy %g to %out [affine_map<() -> (2)>]
+  weft.copy %g to %out [affine_map<() -> (2)>]
     : memref<64x32xf32>, memref<64x32xf32, 3>
   return
 }
 """
-        tiled = run(source, work, "gemm-tiled", "--convert-friskbase-to-thread=matrix-loads=false")
-        bridges = [line for line in tiled.splitlines() if "frisk.to_threadTile" in line]
-        assert sum("frisk.fragment_source" in line for line in bridges) == 2, tiled
+        tiled = run(source, work, "gemm-tiled", "--convert-weftbase-to-thread=matrix-loads=false")
+        bridges = [line for line in tiled.splitlines() if "weft.to_threadTile" in line]
+        assert sum("weft.fragment_source" in line for line in bridges) == 2, tiled
         k_count = int(re.findall(r"affine.for .* = 0 to (\d+) iter_args",
-                                tiled.split("frisk.warp_mma_rr", 1)[0])[-1])
+                                tiled.split("weft.warp_mma_rr", 1)[0])[-1])
         assert k_count > 1, tiled
-        mma_count = tiled.count("frisk.warp_mma_rr")
-        finalized = run(tiled, work, "gemm-final", "--finalize-thread-tiling", "--lower-frisk-fragments")
+        mma_count = tiled.count("weft.warp_mma_rr")
+        finalized = run(tiled, work, "gemm-final", "--finalize-thread-tiling", "--lower-weft-fragments")
         assert MARKER not in finalized, finalized
         assert 'iterLabel = "gemm_k"' not in finalized, finalized
         assert not re.search(r'iterLabel = "load\d+"', finalized), finalized
-        assert finalized.count("frisk.warp_mma_rr") == mma_count * k_count, finalized
+        assert finalized.count("weft.warp_mma_rr") == mma_count * k_count, finalized
         assert "memref.load" in finalized and "affine.store" in finalized, finalized
         print("PASS GEMM A/B assembly and MMA loops fully unrolled")
 
@@ -58,25 +58,25 @@ func.func @nested(%init: f32, %x: f32) -> f32 attributes {thread_num = 64 : i32}
     %s = affine.for %j = 0 to 3 iter_args(%b = %a) -> f32 {
       %v = arith.addf %b, %x : f32
       affine.yield %v : f32
-    } {frisk.loopUnrollFull = true}
+    } {weft.loopUnrollFull = true}
     affine.yield %s : f32
-  } {frisk.loopUnrollFull = true}
+  } {weft.loopUnrollFull = true}
   return %r : f32
 }
 """
-        ir = run(nested, work, "nested", "--finalize-thread-tiling", "--lower-frisk-fragments")
+        ir = run(nested, work, "nested", "--finalize-thread-tiling", "--lower-weft-fragments")
         assert "affine.for" not in ir and ir.count("arith.addf") == 6, ir
         # False and absent markers must preserve both loops.
-        for name, attrs in [("false", " {frisk.loopUnrollFull = false}"),
+        for name, attrs in [("false", " {weft.loopUnrollFull = false}"),
                             ("absent", "")]:
-            ir = run(nested.replace(" {frisk.loopUnrollFull = true}", attrs),
-                     work, name, "--finalize-thread-tiling", "--lower-frisk-fragments")
+            ir = run(nested.replace(" {weft.loopUnrollFull = true}", attrs),
+                     work, name, "--finalize-thread-tiling", "--lower-weft-fragments")
             assert ir.count("affine.for") == 2, ir
         print("PASS nested iter_args, false markers and unmarked loops")
 
         dynamic = nested.replace("%init: f32, %x: f32", "%init: f32, %x: f32, %n: index")
         dynamic = dynamic.replace("%i = 0 to 2", "%i = 0 to %n")
-        ir = run(dynamic, work, "dynamic", "--finalize-thread-tiling", "--lower-frisk-fragments")
+        ir = run(dynamic, work, "dynamic", "--finalize-thread-tiling", "--lower-weft-fragments")
         assert ir.count("affine.for") == 1 and MARKER in ir, ir
         assert ir.count("arith.addf") == 3, ir
         print("PASS dynamic outer loop retained, static inner loop unrolled")

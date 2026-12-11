@@ -2,7 +2,7 @@
 #ifndef DEEPGENGRAPH_THREAD_SCHEDULE_UTILS_H
 #define DEEPGENGRAPH_THREAD_SCHEDULE_UTILS_H
 #include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -13,7 +13,7 @@
 #include <cassert>
 #include <cstdint>
 
-namespace mlir::frisk::thread_schedule {
+namespace mlir::weft::thread_schedule {
 using Ops = SmallVector<Operation *, 64>;
 constexpr StringLiteral Barrier = "llvm.amdgcn.sched.barrier";
 
@@ -80,7 +80,7 @@ inline bool pure(Operation *op) {
 // A planned next-iteration launch stays fixed while register-only softmax
 // computations are scheduled around it. Check the region, not just its marker.
 inline bool crossIterationIssue(Operation *op) {
-  if (!isa<scf::IfOp>(op) || !op->hasAttr("frisk.cross_bn_k0")) return false;
+  if (!isa<scf::IfOp>(op) || !op->hasAttr("weft.cross_bn_k0")) return false;
   return !op->walk([&](Operation *nested) {
     if (nested == op || isa<scf::YieldOp, AsyncCopyGmToShmOp>(nested) || pure(nested))
       return WalkResult::advance();
@@ -156,7 +156,7 @@ inline SchedBarrierOp guard(Operation *before, StringRef marker, uint32_t mask) 
 // including these guards, remains in the same order. Explicit guards and the
 // final softmax guards do not grant this permission. Software refinement and
 // the backend instruction allow mask are separate contracts.
-inline constexpr StringLiteral MemoryMMAGuard = "frisk.memory_mma_guard";
+inline constexpr StringLiteral MemoryMMAGuard = "weft.memory_mma_guard";
 inline void guardMemoryAndMMA(Operation *before, StringRef marker, uint32_t mask) {
   assert((mask & ~(barrier_mask::VALU | barrier_mask::SALU |
                    barrier_mask::TRANS)) == 0 && "must protect memory and MMA");
@@ -177,7 +177,7 @@ inline bool isScheduleBarrier(Operation *op) {
   return call && call.getCallee() && *call.getCallee() == Barrier;
 }
 
-// A class mask describes machine instructions, not arbitrary Frisk operations.
+// A class mask describes machine instructions, not arbitrary Weft operations.
 // Until selection, conservatively reject movement across either representation.
 inline bool preservesScheduleBarriers(ArrayRef<Operation *> original,
                                       ArrayRef<Operation *> order) {
@@ -208,5 +208,5 @@ inline void markFunction(func::FuncOp f, StringRef marker, StringRef value) {
   attrs.push_back(b.getArrayAttr({b.getStringAttr(marker), b.getStringAttr(value)}));
   f->setAttr("llvm.passthrough", b.getArrayAttr(attrs));
 }
-} // namespace mlir::frisk::thread_schedule
+} // namespace mlir::weft::thread_schedule
 #endif

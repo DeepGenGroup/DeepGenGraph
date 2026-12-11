@@ -5,8 +5,8 @@ import re
 import subprocess
 
 TOOL = Path(__file__).resolve().parents[2] / 'build/test/ThreadTilingTest'
-PASS = '--frisk-prefetch-fragment-lds='
-FINALIZE = '--frisk-thread-prefetch-paired-lds=window=fragment'
+PASS = '--weft-prefetch-fragment-lds='
+FINALIZE = '--weft-thread-prefetch-paired-lds=window=fragment'
 INST = 'v_mmac_f32_16x16x16_f16 $0, $1, $2, $3'
 
 
@@ -24,15 +24,15 @@ def fixture(boundary='', space=3, loop=False):
                 f'warp_layout = array<i64: {lanes}>, warp_threads = 64 : i64, '
                 'thread_creg_order = array<i64: 0, 1>, warp_layout_order = array<i64: 0, 1>, '
                 'warp_repeat_order = array<i64: 0, 1>}')
-    lines = [f'!a = !frisk.fragment<vector<1x4xf16>, {layout("A", "1, 4", "1, 1", "16, 4")}>',
-             f'!b = !frisk.fragment<vector<4x1xf16>, {layout("B", "4, 1", "1, 1", "4, 16")}>',
-             f'!c = !frisk.fragment<vector<1x4xf32>, {layout("C", "1, 1", "1, 4", "16, 4")}>',
+    lines = [f'!a = !weft.fragment<vector<1x4xf16>, {layout("A", "1, 4", "1, 1", "16, 4")}>',
+             f'!b = !weft.fragment<vector<4x1xf16>, {layout("B", "4, 1", "1, 1", "4, 16")}>',
+             f'!c = !weft.fragment<vector<1x4xf32>, {layout("C", "1, 1", "1, 4", "16, 4")}>',
              'module { func.func private @opaque()',
              f'func.func @kernel(%sm: memref<16x128xf16, {space}>, %av: vector<1x4xf16>, '
-             '%cv: vector<1x4xf32>, %idx: index, %task: !frisk.async_task) -> vector<1x4xf32> '
+             '%cv: vector<1x4xf32>, %idx: index, %task: !weft.async_task) -> vector<1x4xf32> '
              'attributes {thread_num = 64 : i32} {',
-             '%a = frisk.pack_frag %av : vector<1x4xf16> -> !a',
-             '%seed = frisk.pack_frag %cv : vector<1x4xf32> -> !c',
+             '%a = weft.pack_frag %av : vector<1x4xf16> -> !a',
+             '%seed = weft.pack_frag %cv : vector<1x4xf32> -> !c',
              '%zero = arith.constant 0 : index']
     load_attrs = ('block_layout = array<i64: 1, 1>, block_layout_order = array<i64: 0, 1>, '
                   'block_repeat = array<i64: 1, 8>, thread_widths = array<i64: 4, 1>, '
@@ -49,22 +49,22 @@ def fixture(boundary='', space=3, loop=False):
         if not loop:
             lines.append(f'%i{i} = arith.constant {i} : index')
         index = '%i' if loop else f'%i{i}'
-        lines.append(f'%b{i} = frisk.load_frag %sm[%zero, {index}] {{{load_attrs}}} : '
+        lines.append(f'%b{i} = weft.load_frag %sm[%zero, {index}] {{{load_attrs}}} : '
                      f'memref<16x128xf16, {space}> -> !b')
         acc = '%acc' if loop else ('%seed' if i == 0 else f'%m{i-1}')
-        lines.append(f'%m{i} = frisk.gemm_frag %a, %b{i}, acc = {acc} '
+        lines.append(f'%m{i} = weft.gemm_frag %a, %b{i}, acc = {acc} '
                      f'{{inst_name = "{INST}", inst_constraints = "=v,v,v,0"}} : !a, !b, !c -> !c')
         if boundary:
             lines.append(boundary)
     if loop:
-        lines.extend(['affine.yield %m0 : !c', '} {frisk.fragment_loop}'])
-    lines.extend([f'%v = frisk.unpack_frag {"%out" if loop else "%m7"} : !c -> vector<1x4xf32>',
+        lines.extend(['affine.yield %m0 : !c', '} {weft.fragment_loop}'])
+    lines.extend([f'%v = weft.unpack_frag {"%out" if loop else "%m7"} : !c -> vector<1x4xf32>',
                   'return %v : vector<1x4xf32>', '} }'])
     return '\n'.join(lines)
 
 
 def events(text):
-    return re.findall(r'frisk\.(load_frag|gemm_frag)\b', text)
+    return re.findall(r'weft\.(load_frag|gemm_frag)\b', text)
 
 
 def graph(text):
@@ -74,10 +74,10 @@ def graph(text):
         m = re.match(r'\s*(%\w+) = arith.constant (\d+) : index', line)
         if m:
             values[m[1]] = ('index', int(m[2]))
-        m = re.match(r'\s*(%\w+) = frisk.load_frag %\w+\[(%\w+), (%\w+)\]', line)
+        m = re.match(r'\s*(%\w+) = weft.load_frag %\w+\[(%\w+), (%\w+)\]', line)
         if m:
             values[m[1]] = ('read', values[m[2]], values[m[3]])
-        m = re.match(r'\s*(%\w+) = frisk.gemm_frag (%\w+), (%\w+), acc = (%\w+)', line)
+        m = re.match(r'\s*(%\w+) = weft.gemm_frag (%\w+), (%\w+), acc = (%\w+)', line)
         if m:
             values[m[1]] = ('mma', values[m[3]], values.get(m[4], 'seed'))
     return [v for v in values.values() if v[0] == 'mma']
@@ -89,9 +89,9 @@ def main():
         result = run(source, PASS + f'distance={distance}')
         assert graph(source) == graph(result)
         assert events(result) != events(source)
-        assert result.count('frisk.lds_prefetch_anchor') > 0
+        assert result.count('weft.lds_prefetch_anchor') > 0
         assert run(result, PASS + f'distance={distance}') == result
-        assert 'frisk.sched_barrier' not in result
+        assert 'weft.sched_barrier' not in result
         # Bootstrap just the next MMA's operand before MMA 0; remaining reads
         # start after MMA 0 so their address setup cannot delay startup.
         read = mma = 0
@@ -109,17 +109,17 @@ def main():
     run(source, PASS + 'distance=9', ok=False)
     run(result, PASS + 'distance=2', ok=False)
     for boundary in ('gpu.barrier', 'func.call @opaque() : () -> ()',
-                     'frisk.wait_buffer_ready %task : !frisk.async_task',
+                     'weft.wait_buffer_ready %task : !weft.async_task',
                      'memref.store %av_scalar, %sm[%zero, %zero] : memref<16x128xf16, 3>'):
-        blocked = fixture(boundary).replace('%a = frisk.pack_frag',
-            '%av_scalar = vector.extract %av[0, 0] : f16 from vector<1x4xf16>\n%a = frisk.pack_frag')
+        blocked = fixture(boundary).replace('%a = weft.pack_frag',
+            '%av_scalar = vector.extract %av[0, 0] : f16 from vector<1x4xf16>\n%a = weft.pack_frag')
         blocked = run(blocked)
         result = run(blocked, PASS + 'distance=8 reduction-distance=4')
         assert events(result) == events(blocked)
-        assert 'frisk.lds_prefetch_anchor' not in result
+        assert 'weft.lds_prefetch_anchor' not in result
     global_reads = run(fixture(space=1), PASS + 'distance=8')
     assert events(global_reads) == events(source)
-    assert 'frisk.lds_prefetch_anchor' not in global_reads
+    assert 'weft.lds_prefetch_anchor' not in global_reads
     authored = run(fixture().replace('thread_num = 64 : i32}',
                                     'thread_num = 64 : i32, pipeline.scheduled}'))
     assert run(authored, PASS + 'distance=8') == authored
@@ -132,7 +132,7 @@ def main():
     startup = fixture().replace('%i2 = arith.constant 2 : index',
         '%two = arith.constant 2 : index\n%i2 = arith.addi %idx, %two : index')
     startup = run(startup, PASS + 'distance=8')
-    mmas = [m.start() for m in re.finditer('frisk.gemm_frag', startup)]
+    mmas = [m.start() for m in re.finditer('weft.gemm_frag', startup)]
     setup = startup.index('arith.addi')
     assert mmas[0] < setup < mmas[1]
 
@@ -140,13 +140,13 @@ def main():
     # Follow the carried accumulator through pack/unpack instead of applying
     # the cold-start limit to every epoch (which repeatedly drains the window).
     carried = fixture()
-    load0 = next(l for l in carried.splitlines() if '%b0 = frisk.load_frag' in l)
-    mma0 = next(l for l in carried.splitlines() if '%m0 = frisk.gemm_frag' in l)
+    load0 = next(l for l in carried.splitlines() if '%b0 = weft.load_frag' in l)
+    mma0 = next(l for l in carried.splitlines() if '%m0 = weft.gemm_frag' in l)
     prefix = ('%prior_index = arith.constant 7 : index\n' +
               load0.replace('%b0', '%prior_b').replace('%i0', '%prior_index') + '\n' +
               mma0.replace('%m0', '%prior_m').replace('%b0', '%prior_b') + '\n' +
-              '%prior_v = frisk.unpack_frag %prior_m : !c -> vector<1x4xf32>\n'
-              '%carried = frisk.pack_frag %prior_v : vector<1x4xf32> -> !c\n'
+              '%prior_v = weft.unpack_frag %prior_m : !c -> vector<1x4xf32>\n'
+              '%carried = weft.pack_frag %prior_v : vector<1x4xf32> -> !c\n'
               'gpu.barrier\n')
     carried = carried.replace(mma0, mma0.replace('acc = %seed', 'acc = %carried'))
     carried = carried.replace(load0, prefix + load0)
@@ -169,14 +169,14 @@ def main():
     # reduction's lane-local instructions do not exist until later lowering.
     def with_tail(text, operand):
         return text.replace('-> vector<1x4xf32> attributes',
-            '-> (vector<1x4xf32>, !frisk.fragment<vector<1x1xf32>, {}>) attributes').replace(
+            '-> (vector<1x4xf32>, !weft.fragment<vector<1x1xf32>, {}>) attributes').replace(
             'return %v : vector<1x4xf32>',
-            f'%rf = frisk.pack_frag {operand} : vector<1x4xf32> -> !frisk.fragment<vector<1x4xf32>, {{}}>\n'
-            '%red = frisk.reduce_frag "add" %rf {dim = 1 : i64, lane_extent = 4 : i64, '
+            f'%rf = weft.pack_frag {operand} : vector<1x4xf32> -> !weft.fragment<vector<1x4xf32>, {{}}>\n'
+            '%red = weft.reduce_frag "add" %rf {dim = 1 : i64, lane_extent = 4 : i64, '
             'lane_stride = 16 : i64, warp_threads = 64 : i64, reduction_width = 4 : i64, '
             'output_fragment_shape = array<i64: 1, 1>} : '
-            '!frisk.fragment<vector<1x4xf32>, {}> -> !frisk.fragment<vector<1x1xf32>, {}>\n'
-            'return %v, %red : vector<1x4xf32>, !frisk.fragment<vector<1x1xf32>, {}>')
+            '!weft.fragment<vector<1x4xf32>, {}> -> !weft.fragment<vector<1x1xf32>, {}>\n'
+            'return %v, %red : vector<1x4xf32>, !weft.fragment<vector<1x1xf32>, {}>')
 
     tail = with_tail(carried, '%v')
     limited = run(tail, PASS + 'distance=8 reduction-distance=2')
@@ -189,15 +189,15 @@ def main():
 
     # Real SSA address dependence forbids moving a load ahead of its producer.
     dependent = fixture().replace('%i1 = arith.constant 1 : index',
-        '%v0 = frisk.unpack_frag %m0 : !c -> vector<1x4xf32>\n'
+        '%v0 = weft.unpack_frag %m0 : !c -> vector<1x4xf32>\n'
         '%s0 = vector.extract %v0[0, 0] : f32 from vector<1x4xf32>\n'
         '%n0 = arith.fptoui %s0 : f32 to i32\n'
         '%i1 = arith.index_cast %n0 : i32 to index')
     dependent = run(dependent, PASS + 'distance=8')
-    first_mma = dependent.index('frisk.gemm_frag')
+    first_mma = dependent.index('weft.gemm_frag')
     index_value = re.search(r'(%\w+) = arith.index_cast', dependent)[1]
     dependent_load = next(line for line in dependent.splitlines()
-                          if 'frisk.load_frag' in line and index_value + ']' in line)
+                          if 'weft.load_frag' in line and index_value + ']' in line)
     assert first_mma < dependent.index('arith.fptoui') < dependent.index(dependent_load)
 
     # A live scalar reduction stays in place; only the read passes across it.
@@ -212,17 +212,17 @@ def main():
 
     for extent in (1, 4):
         collective = fixture().replace('%i1 = arith.constant 1 : index',
-            '%rf = frisk.pack_frag %cv : vector<1x4xf32> -> !frisk.fragment<vector<1x4xf32>, {}>\n'
-            '%red = frisk.reduce_frag "add" %rf '
+            '%rf = weft.pack_frag %cv : vector<1x4xf32> -> !weft.fragment<vector<1x4xf32>, {}>\n'
+            '%red = weft.reduce_frag "add" %rf '
             f'{{dim = 1 : i64, lane_extent = {extent} : i64, lane_stride = 16 : i64, '
             'warp_threads = 64 : i64, reduction_width = 4 : i64, '
             'output_fragment_shape = array<i64: 1, 1>} : '
-            '!frisk.fragment<vector<1x4xf32>, {}> -> !frisk.fragment<vector<1x1xf32>, {}>\n'
+            '!weft.fragment<vector<1x4xf32>, {}> -> !weft.fragment<vector<1x1xf32>, {}>\n'
             '%i1 = arith.constant 1 : index')
         collective = collective.replace('-> vector<1x4xf32> attributes',
-            '-> (vector<1x4xf32>, !frisk.fragment<vector<1x1xf32>, {}>) attributes')
+            '-> (vector<1x4xf32>, !weft.fragment<vector<1x1xf32>, {}>) attributes')
         collective = collective.replace('return %v : vector<1x4xf32>',
-            'return %v, %red : vector<1x4xf32>, !frisk.fragment<vector<1x1xf32>, {}>')
+            'return %v, %red : vector<1x4xf32>, !weft.fragment<vector<1x1xf32>, {}>')
         output = run(collective, PASS + 'distance=8 reduction-distance=4')
         assert events(output)[:2] == (['load_frag', 'load_frag'] if extent == 1
                                      else ['load_frag', 'gemm_frag'])
@@ -232,30 +232,30 @@ def main():
     lowering_source = loop.replace('module {', 'module { llvm.func @llvm_context()')
     lowered = run(lowering_source, '--convert-fragment-to-thread', '--finalize-thread-tiling',
                   '--thread-ir-legalize')
-    assert lowered.count('frisk.lds_prefetch_anchor') == loop.count('frisk.lds_prefetch_anchor')
+    assert lowered.count('weft.lds_prefetch_anchor') == loop.count('weft.lds_prefetch_anchor')
     optimized = run(lowered, '--ir-deep-optimize=reorder-after-unroll=true')
     # Two bootstrap four-element reads precede MMA 0 even at distance 4. The generic late
     # scheduler must not sink their scalar payloads back across that anchor.
     assert optimized.split('llvm.inline_asm', 1)[0].count('memref.load') == 8
     finalized = run(lowered, FINALIZE)
-    assert 'frisk.lds_prefetch_anchor' not in finalized
-    assert 'frisk.sched_barrier' in finalized
-    assert finalized.count('mask = 1028 : i32') == finalized.count('frisk.sched_barrier')
+    assert 'weft.lds_prefetch_anchor' not in finalized
+    assert 'weft.sched_barrier' in finalized
+    assert finalized.count('mask = 1028 : i32') == finalized.count('weft.sched_barrier')
     assert run(finalized, FINALIZE) == finalized
 
     from check_thread_fragment_schedules import paired, graph as thread_graph
     physical = run(paired())
     assert thread_graph(run(physical, FINALIZE)) == thread_graph(physical)
     # No pair closure may move a read across an MMA in this mode.
-    assert 'frisk.lds_pair' not in run(physical, FINALIZE)
+    assert 'weft.lds_pair' not in run(physical, FINALIZE)
     lines = paired().splitlines()
-    load_lines = [line for line in lines if '= frisk.lds_load' in line]
-    lines = [line for line in lines if '= frisk.lds_load' not in line]
+    load_lines = [line for line in lines if '= weft.lds_load' in line]
+    lines = [line for line in lines if '= weft.lds_load' not in line]
     at = next(i for i, line in enumerate(lines) if '= llvm.inline_asm' in line)
     lines[at:at] = load_lines
     batched = run('\n'.join(lines))
     result = run(batched, FINALIZE)
-    assert result.count('frisk.lds_pair') == 8
+    assert result.count('weft.lds_pair') == 8
     assert thread_graph(result) == thread_graph(batched)
     assert run(result, FINALIZE) == result
 
@@ -264,8 +264,8 @@ def main():
     # The old single-MMA-gap restriction left six of these eight reads single.
     def outstanding(spacing=128, boundary=''):
         lines = paired(spacing=spacing).splitlines()
-        reads = [line for line in lines if '= frisk.lds_load' in line]
-        lines = [line for line in lines if '= frisk.lds_load' not in line]
+        reads = [line for line in lines if '= weft.lds_load' in line]
+        lines = [line for line in lines if '= weft.lds_load' not in line]
         out = []
         for line in lines:
             if '= llvm.inline_asm' in line:
@@ -276,35 +276,35 @@ def main():
                     if boundary: out.append(boundary)
                     out.append(reads[i+2])
                 if i < 6:
-                    line = line.replace('{test.id', '{frisk.lds_prefetch_anchor, test.id')
+                    line = line.replace('{test.id', '{weft.lds_prefetch_anchor, test.id')
             out.append(line)
         return '\n'.join(out).replace('-> (vector<4xf32>, f32) {',
-            '-> (vector<4xf32>, f32) attributes {frisk.fragment_lds_prefetch = "2:0"} {')
+            '-> (vector<4xf32>, f32) attributes {weft.fragment_lds_prefetch = "2:0"} {')
 
     def without_anchors(text):
-        return run(re.sub(r'frisk\.(?:lds_prefetch_anchor|scheduled_mma|register_mma),? ?', '', text))
+        return run(re.sub(r'weft\.(?:lds_prefetch_anchor|scheduled_mma|register_mma),? ?', '', text))
 
     for spacing in (128, 4096):
         source = run(outstanding(spacing))
         result = run(source, FINALIZE)
         assert thread_graph(without_anchors(source)) == thread_graph(without_anchors(result))
-        assert result.count('frisk.lds_pair') == 8
-        assert result.count('frisk.sched_barrier') == 6
+        assert result.count('weft.lds_pair') == 8
+        assert result.count('weft.sched_barrier') == 6
         assert result.count('mask = 1028 : i32') == 6
-        assert 'frisk.lds_prefetch_anchor' not in result
+        assert 'weft.lds_prefetch_anchor' not in result
         assert run(result, FINALIZE) == result
         lines = result.splitlines()
         for tag in range(4):
             positions = [n for n, line in enumerate(lines)
-                         if f'frisk.lds_pair = {tag} :' in line]
+                         if f'weft.lds_pair = {tag} :' in line]
             assert len(positions) == 2
-            assert not any('frisk.sched_barrier' in line or 'v_mmac_' in line
+            assert not any('weft.sched_barrier' in line or 'v_mmac_' in line
                            for line in lines[positions[0]:positions[1]])
         # Use the production translation extension, then the legacy contract
         # completion entry point, and O3. The scheduled MMA must remain inside
         # its compiler guard bracket at every stage (a pure call can escape).
         low = run(result, '--test-async-to-llvm')
-        direct = subprocess.run([str(TOOL.parent/'FriskSemanticsTest'), '-', '--llvm'],
+        direct = subprocess.run([str(TOOL.parent/'WeftSemanticsTest'), '-', '--llvm'],
             input=low, text=True, capture_output=True, check=True).stdout
         prepared = subprocess.run([str(TOOL.parent/'LegacyLLVMExportTest'),
             '--export-contracts-only', '-'], input=direct, text=True,
@@ -316,7 +316,7 @@ def main():
             assert 'memory(inaccessiblemem: readwrite)' in ir
             export_events = [line for line in ir.splitlines() if 'v_mmac_' in line or
                       'call void @llvm.amdgcn.sched.barrier' in line]
-            anchored = [i for i, line in enumerate(export_events) if '!frisk.scheduled_mma' in line]
+            anchored = [i for i, line in enumerate(export_events) if '!weft.scheduled_mma' in line]
             assert len(anchored) == 3
             for i in anchored:
                 assert 'asm sideeffect' in export_events[i]
@@ -324,14 +324,14 @@ def main():
                 assert i+1 < len(export_events) and 'sched.barrier' in export_events[i+1]
 
     consumed = paired().replace('-> (vector<4xf32>, f32) {',
-        '-> (vector<4xf32>, f32) attributes {frisk.fragment_lds_prefetch = "2:0"} {')
-    assert 'frisk.lds_pair' not in run(consumed, FINALIZE)
+        '-> (vector<4xf32>, f32) attributes {weft.fragment_lds_prefetch = "2:0"} {')
+    assert 'weft.lds_pair' not in run(consumed, FINALIZE)
     for boundary in ('gpu.barrier', 'func.call @unknown() : () -> ()',
                      'memref.store %zero, %dst[%i] : memref<1xf32, 3>'):
         source = outstanding(boundary=boundary).replace(
             '%other: index)', '%other: index, %dst: memref<1xf32, 3>)')
         result = run(source, FINALIZE)
-        assert result.count('frisk.lds_pair') == 2
+        assert result.count('weft.lds_pair') == 2
     print('PASS: fragment read-ahead distances, SSA, memory boundaries, loop unrolling, replay, lowering and physical pairs')
 
 

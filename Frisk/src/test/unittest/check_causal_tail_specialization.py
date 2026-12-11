@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 def options():
     return [
-        '--input-ir=frisk.block_ir', '--pipeline=0', '--reorder=1', '--pack-shared=1',
+        '--input-ir=weft.block_ir', '--pipeline=0', '--reorder=1', '--pack-shared=1',
         '--wmma-layout=3.3', '--math=approx', '--threads=256', '--block-warps=4,1',
         '--register-lifetimes=1', '--uniform-masks=1', '--prefetch-packets=1',
         '--fuse-mask-add=1', '--lds-reuse-words=0', '--dma-pack=useKPack',
@@ -155,11 +155,11 @@ def main():
         inp, out, log = [work / ('kernel' + suffix) for suffix in ('.mlir', '.ll', '.log')]
         inp.write_text(source(args.sequence))
         with log.open('w') as stream:
-            proc = subprocess.run([str(ROOT / 'Frisk/build/src/FriskExe'), *options(),
+            proc = subprocess.run([str(ROOT / 'Frisk/build/bin/WeftExe'), *options(),
                 f'--input={inp}', f'--output={out}'], cwd=work, stdout=stream,
                 stderr=subprocess.STDOUT, timeout=600,
-                env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async',
-                     'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
+                     'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
         diagnostic = log.read_text()
         assert proc.returncode == 0, diagnostic[-12000:]
         for marker in ('Masked loop tails: 1 iterations peeled',

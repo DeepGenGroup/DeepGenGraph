@@ -26,27 +26,27 @@ def main():
                               text=True, timeout=120)
         assert proc.returncode == 0, proc.stdout[-8000:]
         base = module_after(proc.stdout,
-                            "---------- after createConvertFriskToBasePass ---------")
+                            "---------- after createConvertWeftToBasePass ---------")
         for attr in ("stage", "order"):
             arrays = re.findall(r"pipeline\." + attr + r" = array<i64: ([^>]+)>", base)
             assert len(arrays) == 1, "only the seqLen loop should be annotated"
             assert len(arrays[0].split(",")) == 17
         scheduled = module_after(proc.stdout,
-                                 "---------- after frisk-pipeline-schedule ---------")
+                                 "---------- after weft-pipeline-schedule ---------")
         assert scheduled.count("pipeline.scheduled") == 1
         assert "pipeline.num_stages = 3" in scheduled
         assert "pipeline.slots = 2" in scheduled
         # alloc_buffer's custom printer omits discardable slot attributes.
         for shape in ("128x32", "32x128", "64x32"):
-            assert len(re.findall(r"frisk\.alloc_buffer[^\n]*-> memref<" +
+            assert len(re.findall(r"weft\.alloc_buffer[^\n]*-> memref<" +
                                   shape + r"xf16, 3>", scheduled)) == 2
-        assert scheduled.count("frisk.copy_to_reg") == 2
+        assert scheduled.count("weft.copy_to_reg") == 2
         thread = module_after(proc.stdout,
                               "---------- after convert-fragment-to-thread ---------")
-        assert not re.search(r"frisk\.(?:copy_to_reg|gemm)\b", thread)
+        assert not re.search(r"weft\.(?:copy_to_reg|gemm)\b", thread)
         finalized = module_after(proc.stdout,
                                   "---------- after createFinalizeThreadTilingPass ---------")
-        assert not re.search(r"frisk\.(?:copy_to_reg|to_threadTile|from_threadTile|gemm)\b", finalized)
+        assert not re.search(r"weft\.(?:copy_to_reg|to_threadTile|from_threadTile|gemm)\b", finalized)
         llvm = output.read_text()
         assert "define amdgpu_kernel void @Attn_p2" in llvm
         assert "v_mmac_f32_16x16x16_f16" in llvm

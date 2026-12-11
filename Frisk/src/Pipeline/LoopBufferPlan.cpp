@@ -2,7 +2,7 @@
 #include "LoopBufferPlanInternal.h"
 #include "Pipeline/PipelineSchedule.h"
 #include "Analysis/LivelinessAnalyze.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -19,9 +19,9 @@ using namespace mlir;
 // tiles. Gemm's legacy unqualified MemWrite effect describes its result, not
 // mutation of A/B. Do not extend this exception to arbitrary ComputedTile ops.
 bool mlir::pipeline::readsPipelineOperands(Operation *op) {
-  return isa<frisk::GemmOp, frisk::AddOp, frisk::SubOp, frisk::MaxOp, frisk::MulOp,
-             frisk::DivOp, frisk::Exp2Op, frisk::CastOp,
-             frisk::ReadMatrixFromShmOp>(op);
+  return isa<weft::GemmOp, weft::AddOp, weft::SubOp, weft::MaxOp, weft::MulOp,
+             weft::DivOp, weft::Exp2Op, weft::CastOp,
+             weft::ReadMatrixFromShmOp>(op);
 }
 
 using namespace mlir::pipeline::detail;
@@ -61,20 +61,20 @@ bool LoopBufferPlan::localDestination(Value value) {
   // Private storage/results in this iteration cannot alias the global source.
   Operation *def = value.getDefiningOp();
   return def && loop->isAncestor(def) &&
-         (isa<frisk::AllocBufferOp, memref::AllocOp, memref::AllocaOp>(def) ||
-          pipeline::readsPipelineOperands(def) || isa<frisk::ZeroOp>(def));
+         (isa<weft::AllocBufferOp, memref::AllocOp, memref::AllocaOp>(def) ||
+          pipeline::readsPipelineOperands(def) || isa<weft::ZeroOp>(def));
 }
 
 bool LoopBufferPlan::safeEffects(Operation *op) {
   if (op->hasAttr(storageIndexAttr)) return isMemoryEffectFree(op);
   if (op->hasAttr(storageReleaseAttr))
-    return isa<frisk::SyncThreadsInBlockOp>(op) &&
+    return isa<weft::SyncThreadsInBlockOp>(op) &&
            op->getNextNode() == loop.getBody()->getTerminator();
   // A causal mask computes a fresh tile from its coordinate arguments. Keep
   // the region in the consumer iteration, and accept it only when every
   // nested operation is free of memory effects (including nested control
   // flow). An opaque or effectful mask body must still reject prefetching.
-  if (isa<frisk::MaskOp>(op)) {
+  if (isa<weft::MaskOp>(op)) {
     for (Region &region : op->getRegions())
       if (region.walk([](Operation *nested) {
             return isMemoryEffectFree(nested) ? WalkResult::advance()
@@ -84,11 +84,11 @@ bool LoopBufferPlan::safeEffects(Operation *op) {
     return true;
   }
   if (producers.contains(op) || waits.contains(op) ||
-      isa<frisk::AllocBufferOp, frisk::ZeroOp>(op) || pipeline::readsPipelineOperands(op))
+      isa<weft::AllocBufferOp, weft::ZeroOp>(op) || pipeline::readsPipelineOperands(op))
     return true;
-  if (auto copy = dyn_cast<frisk::CopyOp>(op))
+  if (auto copy = dyn_cast<weft::CopyOp>(op))
     return localDestination(copy.getDst());
-  if (auto reduce = dyn_cast<frisk::ReduceOp>(op))
+  if (auto reduce = dyn_cast<weft::ReduceOp>(op))
     return localDestination(reduce->getOperand(1));
   // Reject opaque/async regions. Ordinary structured control flow is executed
   // at the original iteration and recursively checked for global mutations.
@@ -134,7 +134,7 @@ bool LoopBufferPlan::analyze() {
       return reject("loop or ancestor already has an explicit pipeline schedule");
   // Require block-uniform bounds and enclosing control flow, since slot waits
   // are collective. Checking a body operation includes this loop's bounds.
-  if (!frisk::isInBlockUniformControlFlow(loop.getBody()->getTerminator()))
+  if (!weft::isInBlockUniformControlFlow(loop.getBody()->getTerminator()))
     return reject("loop bounds/control flow are not proven block-uniform");
   if (slots < 1 || distance < 0 || slots <= distance)
     return reject("buffer slots must exceed prefetch distance to protect live versions");
@@ -149,12 +149,12 @@ bool LoopBufferPlan::analyze() {
 
   for (Operation &op : loop.getBody()->without_terminator()) {
     Value source, destination;
-    if (auto async = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
+    if (auto async = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
       source = async.getSrc();
       destination = async.getDst();
-      if (async->hasAttr("frisk.source_map"))
+      if (async->hasAttr("weft.source_map"))
         return reject("run automatic pipelining before physical packing");
-    } else if (auto copy = dyn_cast<frisk::CopyOp>(op)) {
+    } else if (auto copy = dyn_cast<weft::CopyOp>(op)) {
       if (copy.getMask())
         return reject("masked transfer requires full-tile specialization before prefetch");
       source = copy.getSrc();
@@ -184,7 +184,7 @@ bool LoopBufferPlan::analyze() {
         src.getElementType() != dst.getElementType())
       continue;
     // 寻找dst的 allocBufferOp，定义位置必须位于 loop内。且在 rotated 里无记录
-    auto alloc = destination.getDefiningOp<frisk::AllocBufferOp>();
+    auto alloc = destination.getDefiningOp<weft::AllocBufferOp>();
     bool versioned = loop->hasAttr(pipeline::bufferVersionedAttr);
     if ((!versioned && (!alloc || alloc->getBlock() != loop.getBody())) ||
         !rotated.insert(destination).second)
@@ -195,7 +195,7 @@ bool LoopBufferPlan::analyze() {
       return reject("prefetch address depends on a loop-carried value or non-speculatable operation");
     Transfer transfer{&op, source, destination, alloc, {destination}, {}};
     if (versioned && !recoverVersions(transfer)) return false;
-    if (auto copy = dyn_cast<frisk::CopyOp>(op); copy && copy.hasValueResult()) {
+    if (auto copy = dyn_cast<weft::CopyOp>(op); copy && copy.hasValueResult()) {
       transfer.handles.push_back(copy.getValueResult());
       rotated.insert(copy.getValueResult());
     }
@@ -219,7 +219,7 @@ bool LoopBufferPlan::analyze() {
         // proof. Direct reads cover block GEMMs, arithmetic and scalar tests.
         bool read = pipeline::readsPipelineOperands(user) ||
                     isa<memref::LoadOp, affine::AffineLoadOp>(user) ||
-                    (isa<frisk::CopyOp>(user) && use.getOperandNumber() == 0);
+                    (isa<weft::CopyOp>(user) && use.getOperandNumber() == 0);
         if (!read || user->getBlock() != loop.getBody() ||
             !transfer.op->isBeforeInBlock(user))
           return reject("prefetch storage escapes, aliases, is mutated, or is read before its copy");
@@ -228,15 +228,15 @@ bool LoopBufferPlan::analyze() {
     if (consumers.empty())
       return reject("prefetch storage has no direct consumer");
     // asyncCopy 返回一个异步token。需要 WaitBufferReadyOp 等待这个任务完成
-    if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(transfer.op)) {
+    if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(transfer.op)) {
       for (Operation *user : copy.getToken().getUsers()) {
-        if (!isa<frisk::WaitBufferReadyOp>(user) || user->getBlock() != loop.getBody())
+        if (!isa<weft::WaitBufferReadyOp>(user) || user->getBlock() != loop.getBody())
           return reject("async task escapes the iteration or has an unsupported consumer");
         waits.insert(user);
         ready.push_back(user);
       }
     }
-    if (isa<frisk::AsyncCopyGmToShmOp>(transfer.op))
+    if (isa<weft::AsyncCopyGmToShmOp>(transfer.op))
       for (Operation *consumer : consumers)
         if (!llvm::any_of(ready, [&](Operation *wait) {
               return transfer.op->isBeforeInBlock(wait) &&
@@ -276,7 +276,7 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
       b.clone(op, mapping);
   for (auto [i, transfer] : llvm::enumerate(transfers)) {
     Value source = mapping.lookupOrDefault(transfer.source);
-    if (isa<frisk::AsyncCopyGmToShmOp>(transfer.op)) {
+    if (isa<weft::AsyncCopyGmToShmOp>(transfer.op)) {
       mapping.map(transfer.buffer, slots[i]);
       tasks.push_back(b.clone(*transfer.op, mapping)->getResult(0));
     } else {
@@ -286,10 +286,10 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
         alignment = 1;
       if (auto attr = transfer.op->getAttrOfType<IntegerAttr>("alignment"))
         alignment = attr.getInt();
-      auto issue = b.create<frisk::AsyncCopyGmToShmOp>(
+      auto issue = b.create<weft::AsyncCopyGmToShmOp>(
           transfer.op->getLoc(), source, slots[i], alignment);
-      if (Attribute strideAlignment = transfer.op->getAttr("frisk.dynamic_stride_alignment"))
-        issue->setAttr("frisk.dynamic_stride_alignment", strideAlignment);
+      if (Attribute strideAlignment = transfer.op->getAttr("weft.dynamic_stride_alignment"))
+        issue->setAttr("weft.dynamic_stride_alignment", strideAlignment);
       tasks.push_back(issue.getToken());
     }
   }
@@ -301,7 +301,7 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
 void LoopBufferPlan::protectReaders(OpBuilder &b) {
   // Both schedules retain collective reader release. Versioning alone does
   // not prove a barrier redundant; downstream lifetime analysis owns elision.
-  b.create<frisk::SyncThreadsInBlockOp>(loop.getLoc());
+  b.create<weft::SyncThreadsInBlockOp>(loop.getLoc());
 }
 
 
@@ -314,9 +314,9 @@ void LoopBufferPlan::buildPrefetchLoop() {
   // DMA. Short and non-multiple trip counts need no special epilogue.
   Value nonempty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lb, ub);
   Value extent = b.create<arith::SubIOp>(loc, ub, lb);
-  auto taskType = frisk::friskAsyncTaskType::get(b.getContext());
+  auto taskType = weft::weftAsyncTaskType::get(b.getContext());
   SmallVector<Type> taskTypes(transfers.size(), taskType);
-  Value completed = b.create<frisk::AsyncTaskCompletedOp>(loc, taskType);
+  Value completed = b.create<weft::AsyncTaskCompletedOp>(loc, taskType);
   SmallVector<Value> emptyTasks(transfers.size(), completed), initialTasks;
   for (int64_t i = 0; i < distance; ++i) {
     Value offsetDistance = b.create<arith::ConstantIndexOp>(loc, i * loop.getStepAsInt());
@@ -365,7 +365,7 @@ void LoopBufferPlan::buildPrefetchLoop() {
   // wait-all. Moving these waits after the issue would serialize the prefetch.
   auto taskQueue = steady.getRegionIterArgs().drop_front(originalCarriers);
   for (Value task : taskQueue.take_front(transfers.size()))
-    b.create<frisk::WaitBufferReadyOp>(loc, task);
+    b.create<weft::WaitBufferReadyOp>(loc, task);
   // Release all previous-iteration readers before reusing their slot. This is
   // explicit even on backends where readiness also includes a block barrier.
   protectReaders(b);
@@ -415,7 +415,7 @@ void LoopBufferPlan::buildPrefetchLoop() {
   // proof and permits storage reuse before/after the entire pipeline region.
   b.setInsertionPointAfter(steady);
   for (Value task : steady.getResults().drop_front(originalCarriers))
-    b.create<frisk::WaitBufferReadyOp>(loc, task);
+    b.create<weft::WaitBufferReadyOp>(loc, task);
   loop.replaceAllUsesWith(steady.getResults().take_front(originalCarriers));
   loop.erase();
 }
@@ -435,7 +435,7 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
     StringRef hintName = loopPipelineOptAttr;
     auto legacyHint = op->getAttr(loopPipelineHintAttr);
     if (hint && legacyHint) {
-      op->emitError("use only one of frisk.pipeline_opt and frisk.pipeline_hint");
+      op->emitError("use only one of weft.pipeline_opt and weft.pipeline_hint");
       invalid = true;
       return;
     }
@@ -475,7 +475,7 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
     if (schedule) {
       if (!distance) return;
       if (!op->hasAttr(bufferVersionedAttr)) {
-        op->emitRemark("automatic pipeline skipped: run frisk-multiversion-buffer before scheduling");
+        op->emitRemark("automatic pipeline skipped: run weft-multiversion-buffer before scheduling");
         return;
       }
       auto capacity = op->getAttrOfType<IntegerAttr>("pipeline.slots");
@@ -490,7 +490,7 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
   for (auto candidate : candidates) {
     auto loop = dyn_cast<affine::AffineForOp>(candidate.op);
     if (!loop) {
-      candidate.op->emitRemark("automatic pipeline skipped: requires a Frisk Base affine.for");
+      candidate.op->emitRemark("automatic pipeline skipped: requires a Weft Base affine.for");
       continue;
     }
     LoopBufferPlan plan(loop, candidate.slots, candidate.distance);

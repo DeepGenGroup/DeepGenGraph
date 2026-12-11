@@ -90,8 +90,8 @@ def capture(name, case, output, mytest, verify_lowering):
     options = [str(cfg[k]) for k in POSITIONAL]
     options += [f"--{key}={value}" for key, value in cfg.items()
                 if key not in POSITIONAL and key not in INPUT_ONLY]
-    environment = {"FRISK_GM_TO_SHM_MODE": cfg["copy"],
-                   "FRISK_GM_TO_SHM_ALIGNMENT": cfg["alignment"]}
+    environment = {"WEFT_GM_TO_SHM_MODE": cfg["copy"],
+                   "WEFT_GM_TO_SHM_ALIGNMENT": cfg["alignment"]}
     env = dict(os.environ, **environment)
     prefix = [str(mytest), str(dest / "input.mlir"), "0"]
     with tempfile.TemporaryDirectory(prefix=f"cpsat-{name}-") as scratch:
@@ -151,7 +151,7 @@ def capture(name, case, output, mytest, verify_lowering):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path(__file__).parent / "baselines")
-    parser.add_argument("--mytest", type=Path, default=ROOT / "build/src/FriskExe")
+    parser.add_argument("--mytest", type=Path, default=ROOT / "build/bin/WeftExe")
     parser.add_argument("--verify-lowering", action="store_true",
                         help="also compile original/replayed inputs through LLVM and compare bytes")
     args = parser.parse_args()

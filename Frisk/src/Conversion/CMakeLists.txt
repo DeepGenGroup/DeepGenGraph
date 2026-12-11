@@ -1,5 +1,5 @@
 add_subdirectory(ConvertToLLVM)
-add_subdirectory(FriskToBase)
-add_subdirectory(FriskGraphLowering)
+add_subdirectory(WeftToBase)
+add_subdirectory(WeftGraphLowering)
 
-# get frisk library : ConvertThreadToLLVMIR  FriskToBase
+# get weft library : ConvertThreadToLLVMIR  WeftToBase

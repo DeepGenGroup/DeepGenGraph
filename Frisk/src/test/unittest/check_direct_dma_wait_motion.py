@@ -2,15 +2,15 @@
 """Direct-only DMA crossing, barrier lifetime proof and retained completions."""
 import re
 
-from check_frisk_async_copy import lower
+from check_weft_async_copy import lower
 
-PASS = '--frisk-schedule-async-copies'
+PASS = '--weft-schedule-async-copies'
 SRC = 'memref<128xi32, 1>'
 DST = 'memref<128xi32, 3>'
-ISSUE_A = f'%task_a = frisk.async_copy_gm_to_shm %src to %a : {SRC}, {DST} -> !frisk.async_task'
-ISSUE_B = f'%task_b = frisk.async_copy_gm_to_shm %src to %b : {SRC}, {DST} -> !frisk.async_task'
-WAIT_A = f'frisk.wait_buffer_ready %task_a : !frisk.async_task'
-WAIT_B = f'frisk.wait_buffer_ready %task_b : !frisk.async_task'
+ISSUE_A = f'%task_a = weft.async_copy_gm_to_shm %src to %a : {SRC}, {DST} -> !weft.async_task'
+ISSUE_B = f'%task_b = weft.async_copy_gm_to_shm %src to %b : {SRC}, {DST} -> !weft.async_task'
+WAIT_A = f'weft.wait_buffer_ready %task_a : !weft.async_task'
+WAIT_B = f'weft.wait_buffer_ready %task_b : !weft.async_task'
 
 
 def fixture(prefix='', body_prefix='', body_suffix='', attributes=''):
@@ -36,7 +36,7 @@ def fixture(prefix='', body_prefix='', body_suffix='', attributes=''):
 
 
 def sequence(ir):
-    return re.findall(r'frisk\.(async_copy_gm_to_shm|wait_buffer_ready)\b', ir)
+    return re.findall(r'weft\.(async_copy_gm_to_shm|wait_buffer_ready)\b', ir)
 
 
 def check(source, crosses, passes=(PASS,)):
@@ -51,7 +51,7 @@ def check(source, crosses, passes=(PASS,)):
 
 def main():
     result = check(fixture(), True)
-    lowered = lower(result, '--frisk-lower-async-copy', '--verify-each')
+    lowered = lower(result, '--weft-lower-async-copy', '--verify-each')
     assert lowered.count('rocdl.asyncmark') == 2
     assert lowered.count('rocdl.wait.asyncmark 0') == 2
     assert lowered.count('gpu.barrier') == 2
@@ -63,9 +63,9 @@ def main():
     alias = fixture().replace('%b = memref.alloc() : ' + DST,
                               f'%b = memref.cast %a : {DST} to {DST}')
     check(alias, False)
-    check(fixture().replace('%b = memref.alloc()', '%b = memref.alloc() {frisk.shm_pool}'), False)
+    check(fixture().replace('%b = memref.alloc()', '%b = memref.alloc() {weft.shm_pool}'), False)
     check(fixture().replace('%b = memref.alloc()',
-                            '%b = memref.alloc() {frisk.shared_pack = 4 : i64}'), False)
+                            '%b = memref.alloc() {weft.shared_pack = 4 : i64}'), False)
     external = fixture().replace(f'%cond: i1)', f'%cond: i1, %b: {DST})')
     check(external.replace(f'%b = memref.alloc() : {DST}', ''), False)
     selected = fixture().replace('%b = memref.alloc()', '%storage = memref.alloc()')
@@ -74,22 +74,22 @@ def main():
 
     # Do not cross fallback/staging transfers in either direction.
     for issue in (ISSUE_A, ISSUE_B):
-        for attr in ('frisk.force_sync', 'alignment = 2 : i64'):
+        for attr in ('weft.force_sync', 'alignment = 2 : i64'):
             check(fixture().replace(issue, issue.replace(' : ', f' {{{attr}}} : ', 1)), False)
     staged_src = 'memref<16x16xf16, strided<[1, 16]>, 1>'
     staged_dst = 'memref<256xf16, 3>'
-    staged_issue = f'''%task_staged_dst = frisk.async_copy_gm_to_shm %staged_src to %staged_dst
-      {{alignment = 4 : i64, frisk.source_map = affine_map<(d0) -> (d0 floordiv 16, d0 mod 16)>}}
-      : {staged_src}, {staged_dst} -> !frisk.async_task'''
+    staged_issue = f'''%task_staged_dst = weft.async_copy_gm_to_shm %staged_src to %staged_dst
+      {{alignment = 4 : i64, weft.source_map = affine_map<(d0) -> (d0 floordiv 16, d0 mod 16)>}}
+      : {staged_src}, {staged_dst} -> !weft.async_task'''
     for first in (False, True):
         text = fixture().replace('%cond: i1)', f'%cond: i1, %staged_src: {staged_src})')
         text = text.replace('%z = arith.constant',
                             f'%staged_dst = memref.alloc() : {staged_dst}\n %z = arith.constant')
         text = text.replace(ISSUE_A if first else ISSUE_B, staged_issue)
         text = text.replace(WAIT_A if first else WAIT_B,
-                            f'frisk.wait_buffer_ready %task_staged_dst : !frisk.async_task')
+                            f'weft.wait_buffer_ready %task_staged_dst : !weft.async_task')
         out = check(text, False)
-        assert 'lds-repack' in lower(out, '--frisk-lower-async-copy', '--verify-each')
+        assert 'lds-repack' in lower(out, '--weft-lower-async-copy', '--verify-each')
 
     # Old readers/writers of B may rely on wait A's block barrier, even though
     # the two destination allocations are disjoint. An earlier explicit
@@ -106,14 +106,14 @@ def main():
 
     # Leave manually scheduled and divergent code alone.
     for attr in ('pipeline.scheduled', 'pipeline.stage = 0 : i64',
-                 'frisk.pipelined'):
+                 'weft.pipelined'):
         check(fixture(attributes=', ' + attr), False)
     check(fixture(body_prefix='scf.if %cond {', body_suffix='}'), False)
     check(fixture(body_prefix='affine.for %i = 0 to 4 {', body_suffix='}'), False)
     check(fixture(body_prefix='affine.for %i = 0 to 4 {',
                   body_suffix='gpu.barrier\n }'), True)
     check(fixture(body_prefix='affine.for %i = 0 to 4 {', body_suffix='}'),
-          True, ('--lower-frisk-fragments',))
+          True, ('--lower-weft-fragments',))
     # A block-varying loop remains forbidden even with a tail barrier.
     check(fixture(prefix='%tid = gpu.thread_id x',
                   body_prefix='affine.for %i = 0 to %tid {',

@@ -65,7 +65,7 @@ def module_after(log, marker):
 
 def main():
     source = (HERE / "test_input_shared_d.mlir").read_text()
-    pattern = r",\s*frisk\.qk_pipeline_hint\s*=\s*\d+\s*:\s*i64"
+    pattern = r",\s*weft\.qk_pipeline_hint\s*=\s*\d+\s*:\s*i64"
     assert len(re.findall(pattern, source)) == 1
     rng = np.random.default_rng(42)
     q, k, v = [rng.normal(size=(2, 4096, 128)).astype(np.float16) for _ in range(3)]
@@ -77,17 +77,17 @@ def main():
             name = f"s{stages}-bk{bk}-{packing}"
             mlir, output, logpath = [work / (name + suffix) for suffix in (".mlir", ".ll", ".log")]
             mlir.write_text(re.sub(pattern, "" if stages is None else
-                                  f", frisk.qk_pipeline_hint = {stages} : i64", source))
+                                  f", weft.qk_pipeline_hint = {stages} : i64", source))
             cmd = [str(TOOL), str(mlir), "0", str(output),
                    "1", "1", "3.3", "approx", "256", "4,1",
                    "1", "1", "1", "0", "0", packing, "asm128", str(bk), "32"]
             with logpath.open("w") as log:
                 proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                      env={**os.environ, "FRISK_GM_TO_SHM_MODE": "async",
-                                           "FRISK_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
+                                      env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
+                                           "WEFT_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
             log = logpath.read_text()
             assert proc.returncode == 0 and "error:" not in log, log[-8000:]
-            scheduled = module_after(log, "---------- after frisk-auto-pipeline ---------")
+            scheduled = module_after(log, "---------- after weft-auto-pipeline ---------")
             if stages:
                 assert scheduled.count("pipeline.scheduled") == 1
                 assert f"pipeline.num_stages = {stages} : i64" in scheduled

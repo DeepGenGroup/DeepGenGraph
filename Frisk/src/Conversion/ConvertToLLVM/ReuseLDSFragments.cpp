@@ -8,7 +8,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 // Reuse never crosses a synchronization or unknown call, even if an opaque
 // call happens to be annotated readonly. Only known register operations may
@@ -43,7 +43,7 @@ void reuseLDSFragments(llvm::Module &module, unsigned maxWords) {
   for (auto &function : module) {
     const auto &triple = module.getTargetTriple();
     if (function.isDeclaration() || function.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
-        function.hasFnAttribute("frisk.lds_reuse") ||
+        function.hasFnAttribute("weft.lds_reuse") ||
         (!triple.isAMDGPU() && !(triple.str().empty() &&
           function.getCallingConv() == llvm::CallingConv::AMDGPU_KERNEL))) continue;
     for (auto &block : function) {
@@ -101,9 +101,9 @@ void reuseLDSFragments(llvm::Module &module, unsigned maxWords) {
         if (!reused) available.push_back(load);
       }
     }
-    function.addFnAttr("frisk.lds_reuse", std::to_string(maxWords));
+    function.addFnAttr("weft.lds_reuse", std::to_string(maxWords));
   }
   llvm::errs() << "ReuseLDSFragments: " << removed << " loads removed, at most "
                << maxWords << " retained register words per thread\n";
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

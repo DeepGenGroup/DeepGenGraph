@@ -3,7 +3,7 @@
 
 #include "Analysis/LowerInfo.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // ISA register order is creg first, then warp_repeat. Keep it distinct from
 // the row-major vector coordinates used by thread tiling.
@@ -66,8 +66,8 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
       info.warpInstUnroll != coordXY_t{1, 1})
     return false;
   auto element = source.getElementType();
-  if (!((element.isF16() && load.elementType == FriskDType::f16) ||
-        (element.isF32() && load.elementType == FriskDType::f32)))
+  if (!((element.isF16() && load.elementType == WeftDType::f16) ||
+        (element.isF32() && load.elementType == WeftDType::f32)))
     return false;
   const auto &mma = info.base_layout;
   auto instructionShape = mma.get_warp_widths_total();
@@ -110,8 +110,8 @@ inline const WarpMatrtixCopyShmToRegInfo *getMatrixLoadInstruction(
   for (const auto &inst : hw.matrixLoadInsts)
     if (op.getM() == inst.m && op.getN() == inst.n &&
         op.getAlt() == inst.alt && op.getTranspose() == inst.transpose &&
-        ((op.getElementBitWidth() == 16 && inst.elementType == FriskDType::f16) ||
-         (op.getElementBitWidth() == 32 && inst.elementType == FriskDType::f32)))
+        ((op.getElementBitWidth() == 16 && inst.elementType == WeftDType::f16) ||
+         (op.getElementBitWidth() == 32 && inst.elementType == WeftDType::f32)))
       return &inst;
   return nullptr;
 }
@@ -162,5 +162,5 @@ inline int64_t selectMatrixPacketRows(const WarpMatrtixCopyShmToRegInfo &inst,
   }
   return selected;
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

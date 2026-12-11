@@ -5,7 +5,7 @@
 #include "Analysis/LivelinessAnalyze.h"
 #include <string>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 enum class SharedAccessKind { Read, Write, AsyncCopy, SyncCopy, MatrixRead, Unknown };
 
@@ -164,7 +164,7 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
     HWSpecification &hw, const SharedPlanningOptions &options = {});
 
 // Read-only scheduling and allocation against one immutable IR snapshot.
-// Double buffering consumes frisk.shared_pipeline_plan from AutoPipeline and
+// Double buffering consumes weft.shared_pipeline_plan from AutoPipeline and
 // preserves the unbuffered plan's LDS budget. No unmarked stream is scheduled.
 SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel,
                                           bool doubleBuffer = false,
@@ -172,9 +172,9 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel,
 void dumpSharedMemoryExecution(const SharedExecutionPlan &plan, llvm::raw_ostream &os);
 
 // Shared decoding/encoding for the planner and physical packer. Legacy single
-// XOR attrs are supported; the generic ordered form is frisk.shared_swizzles.
+// XOR attrs are supported; the generic ordered form is weft.shared_swizzles.
 std::optional<ShmDataIODesc> readSharedLayout(Operation *storage, MemRefType type);
 void writeSharedLayout(Operation *storage, const ShmDataIODesc &layout);
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

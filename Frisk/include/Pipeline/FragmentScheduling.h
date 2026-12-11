@@ -4,7 +4,7 @@
 namespace mlir {
 class OpPassManager;
 
-namespace frisk {
+namespace weft {
 
 struct FragmentSchedulingOptions {
   // Disable fusion, prefetch and DMA/wait scheduling before CP-SAT export.
@@ -30,7 +30,7 @@ void buildFragmentSchedulingPipeline(
     OpPassManager &pm, const FragmentSchedulingOptions &options);
 void registerFragmentSchedulingPipeline();
 
-} // namespace frisk
+} // namespace weft
 } // namespace mlir
 
 #endif

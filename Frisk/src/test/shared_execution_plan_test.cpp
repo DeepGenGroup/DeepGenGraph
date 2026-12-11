@@ -10,7 +10,7 @@
 #include <cstdlib>
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 static void check(bool value, const char *message) {
   if (!value) { llvm::errs() << "FAIL: " << message << '\n'; std::exit(1); }
 }
@@ -23,7 +23,7 @@ static std::string text(Operation *op) {
 int main(int argc, char **argv) {
   check(argc == 2 || argc == 3, "provide an execution fixture, optionally cross-iteration");
   DialectRegistry registry;
-  registry.insert<FriskDialect, func::FuncDialect, arith::ArithDialect,
+  registry.insert<WeftDialect, func::FuncDialect, arith::ArithDialect,
                   affine::AffineDialect, memref::MemRefDialect, gpu::GPUDialect,
                   scf::SCFDialect, vector::VectorDialect>();
   MLIRContext context(registry);
@@ -77,15 +77,15 @@ int main(int argc, char **argv) {
   check(!baseline.execution->lifetimes.interferes(a, b) && execution.lifetimes.interferes(a, b),
         "earlier issue extends the lifetime and forbids overlapping slots");
   auto issue = pipeline.stages[1].issue;
-  auto oldWidth = issue->getAttr("frisk.dma_bytes");
-  issue->setAttr("frisk.dma_bytes", IntegerAttr::get(IntegerType::get(&context, 64), 4));
+  auto oldWidth = issue->getAttr("weft.dma_bytes");
+  issue->setAttr("weft.dma_bytes", IntegerAttr::get(IntegerType::get(&context, 64), 4));
   auto mutated = text(function);
   {
     ScopedDiagnosticHandler expected(&context, [](Diagnostic &) { return success(); });
     check(failed(planned.materializeExecution()), "stale copy contract is rejected");
   }
   check(text(function) == mutated, "invalidated plan does not partially materialize");
-  issue->setAttr("frisk.dma_bytes", oldWidth);
+  issue->setAttr("weft.dma_bytes", oldWidth);
   auto before = pipeline.stages[0].ready;
   OpBuilder builder(before);
   auto extra = builder.create<gpu::BarrierOp>(before.getLoc());

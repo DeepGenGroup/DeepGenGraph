@@ -194,11 +194,11 @@ def generate_ir(source, bm, bn, bk=None, softmax="online", *,
     kernel = shared_attention_kernel(kernel, b, h, s, d, bm, bn)
     if bk is not None:
         kernel = replace_once(kernel, r"attributes \{parallel_map =",
-                              f"attributes {{frisk.attention_tiles = array<i64: {bk}, {bk}>, parallel_map =")
+                              f"attributes {{weft.attention_tiles = array<i64: {bk}, {bk}>, parallel_map =")
     if has_tail:
         kernel = replace_once(kernel, r"attributes \{",
-                              "attributes {frisk.checked_global_io, "
-                              f"frisk.attention_causal = {str(causal).lower()}, ")
+                              "attributes {weft.checked_global_io, "
+                              f"weft.attention_causal = {str(causal).lower()}, ")
         kernel = replace_once(kernel, r"%keyEnd = arith.addi %qStart, %cBM : index",
                               "%qEnd = arith.addi %qStart, %cBM : index\n"
                               "      %keyEnd = arith.minsi %qEnd, %cS : index")
@@ -239,8 +239,8 @@ def generate_ir(source, bm, bn, bk=None, softmax="online", *,
     normal = f"strided<[{h*s*d}, {s*d}, {d}, 1]>"
     key = f"strided<[{h*s*d}, {s*d}, 1, {d}]>"
     kernel = replace_once(kernel, r"attributes \{",
-                          f"attributes {{frisk.arg_layouts = [{normal}, {key}, {normal}, {normal}], "
-                          'frisk.arg_roles = ["q", "k", "v", ""], ')
+                          f"attributes {{weft.arg_layouts = [{normal}, {key}, {normal}, {normal}], "
+                          'weft.arg_roles = ["q", "k", "v", ""], ')
     return prefix + kernel + source[end:], (b, h, s, d)
 
 
@@ -307,7 +307,7 @@ def online_softmax_kernel(kernel, bm, bn, d):
              "scaledL": "scale_sum", "scaledO": "scale_output",
              "weights": "weights"}
     for name, role in roles.items():
-        marker = f'{{frisk.online_softmax = "exp2-v1", frisk.softmax_role = "{role}"}}'
+        marker = f'{{weft.online_softmax = "exp2-v1", weft.softmax_role = "{role}"}}'
         if name == "nextM":
             kernel = replace_once(kernel, r"(%nextM = deepgengraph.reduce[^\n]*op = MAX)",
                                   lambda m: m[0] + " " + marker)

@@ -2,7 +2,7 @@
 // Keep the existing FP32 sum DAG; no lifetime-asm pattern matching is required.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "ThreadScheduleUtils.h"
-#include "Dialect/Frisk/IR/FriskInterfaces.h"
+#include "Dialect/Weft/IR/WeftInterfaces.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -10,10 +10,10 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include <functional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace thread_schedule;
-constexpr StringLiteral Marker = "frisk.softmax_fragments";
+constexpr StringLiteral Marker = "weft.softmax_fragments";
 // Pin exp2, FP32 sums, half packing and their PV MMAs to the memory schedule.
 // Protecting only MATRIX would let TRANS/VALU collect ahead of the PV groups.
 constexpr uint32_t SoftmaxAllowMask = barrier_mask::allowExcept(
@@ -83,7 +83,7 @@ bool checkedLoadIf(Operation *op) {
 // none of the moving values is captured by either arm (checked by schedule).
 bool fullTileIOIf(Operation *op) {
   auto branch = dyn_cast<scf::IfOp>(op);
-  if (!branch || !branch->hasAttr("frisk.full_tile_io") ||
+  if (!branch || !branch->hasAttr("weft.full_tile_io") ||
       branch->getNumResults() ||
       getControlUniformity(branch.getCondition()) != ControlUniformity::Workgroup)
     return false;
@@ -96,7 +96,7 @@ bool fullTileIOIf(Operation *op) {
             vector::StoreOp, gpu::BarrierOp, SyncThreadsInBlockOp>(nested) ||
         pure(nested)) return WalkResult::advance();
     StringRef name = nested->getName().getStringRef();
-    if (name == "frisk.async_copy_gm_to_shm" || name == "frisk.wait_buffer_ready")
+    if (name == "weft.async_copy_gm_to_shm" || name == "weft.wait_buffer_ready")
       return WalkResult::advance();
     return WalkResult::interrupt();
   }).wasInterrupted();
@@ -112,7 +112,7 @@ bool knownFixed(Operation *op) {
   if (isa<LDSLoadOp, ReadMatrixFromShmOp, gpu::BarrierOp,
           SyncThreadsInBlockOp, gpu::ShuffleOp, vector::StoreOp>(op)) return true;
   StringRef name = op->getName().getStringRef();
-  if (name == "frisk.async_copy_gm_to_shm" || name == "frisk.wait_buffer_ready") return true;
+  if (name == "weft.async_copy_gm_to_shm" || name == "weft.wait_buffer_ready") return true;
   return false;
 }
 
@@ -243,10 +243,10 @@ public:
     mode = value == SoftmaxFragmentMode::PV ? "pv" : value == SoftmaxFragmentMode::Fragment ? "fragment" : "off";
   }
   Option<std::string> mode{*this, "mode", llvm::cl::init("off")};
-  StringRef getArgument() const final { return "frisk-thread-schedule-softmax-fragments"; }
+  StringRef getArgument() const final { return "weft-thread-schedule-softmax-fragments"; }
   StringRef getDescription() const final { return "Schedule softmax fragments and their original sums in ThreadIR"; }
   void getDependentDialects(DialectRegistry &r) const final {
-    r.insert<FriskDialect, LLVM::LLVMDialect, math::MathDialect>();
+    r.insert<WeftDialect, LLVM::LLVMDialect, math::MathDialect>();
   }
   void runOnOperation() final {
     if (mode != "off" && mode != "fragment" && mode != "pv") {
@@ -278,4 +278,4 @@ public:
 std::unique_ptr<Pass> createThreadScheduleSoftmaxFragmentsPass(SoftmaxFragmentMode mode) {
   return std::make_unique<ThreadScheduleSoftmaxFragmentsPass>(mode);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

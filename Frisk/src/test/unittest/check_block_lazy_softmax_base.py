@@ -17,7 +17,7 @@ from check_auto_pipeline_attention import module_after
 ROOT = Path(__file__).resolve().parents[4]
 BUILD = ROOT / '3rd/build/test'
 OPT = '/data2/xsl/install/bin/opt'
-PASS = '--frisk-block-lazy-softmax-base'
+PASS = '--weft-block-lazy-softmax-base'
 
 
 class QueryXModel(LLVMWorkgroupModel):
@@ -32,8 +32,8 @@ class QueryXModel(LLVMWorkgroupModel):
 def run(args, source=None, ok=True):
     p = subprocess.run(list(map(str, args)), input=source, text=True,
                        capture_output=True, timeout=300,
-                       env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async',
-                            'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                       env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
+                            'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
     assert (p.returncode == 0) == ok, p.stderr[-12000:]
     return p
 
@@ -49,10 +49,10 @@ def main():
         run([sys.executable, ROOT / 'generate_attention_ir.py', '--b', 1, '--h', 1,
              '--s', 512, '--d', 64, '--bm', 128, '--bn', 128, '--bk', 32,
              '--causal', '--output', source])
-        assert 'frisk.online_softmax = "exp2-v1"' in source.read_text()
+        assert 'weft.online_softmax = "exp2-v1"' in source.read_text()
         hinted = work / 'hinted.mlir'
-        hinted.write_text(source.read_text().replace('frisk.attention_tiles =',
-            'frisk.qk_pipeline_hint = 2 : i64, frisk.attention_tiles =', 1))
+        hinted.write_text(source.read_text().replace('weft.attention_tiles =',
+            'weft.qk_pipeline_hint = 2 : i64, weft.attention_tiles =', 1))
         exported = {}
         for mode in ('off', '8', 'off+bypass', '8+bypass'):
             lazy_mode = mode.split('+')[0]
@@ -70,52 +70,52 @@ def main():
             log = work / (mode + '.log')
             with log.open('w') as stream:
                 p = subprocess.run(list(map(str, args)), stdout=stream, stderr=stream,
-                                   cwd=work, timeout=300, env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async',
-                                                    'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                                   cwd=work, timeout=300, env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
+                                                    'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
             text = log.read_text()
             assert p.returncode == 0, text[-16000:]
             if mode == 'off':
-                block = module_after(text, '---------- after frisk-op-fuse ---------')
+                block = module_after(text, '---------- after weft-op-fuse ---------')
             if lazy_mode != 'off':
                 assert 'Block lazy softmax base: scaled-state=3' in text, text[-16000:]
-                early = module_after(text, '---------- after frisk-block-lazy-softmax-base ---------')
-                assert 'frisk.softmax_rebase_required' in early
-                assert 'frisk.wave_any' not in early
-                assert 'frisk.block_uniform = false' in early and 'frisk.block_uniform = true' in early
-                fragment = module_after(text, '---- after frisk-fragment-scheduling -----')
-                assert 'frisk.softmax_rebase_required' not in fragment
-                assert 'frisk.wave_any' in fragment
-                assert 'frisk.lane_reduce_frag' in fragment, 'conditional recurrence did not defer lane sums'
-                layouts = [line for line in fragment.splitlines() if 'frisk.convert_layout_frag' in line]
+                early = module_after(text, '---------- after weft-block-lazy-softmax-base ---------')
+                assert 'weft.softmax_rebase_required' in early
+                assert 'weft.wave_any' not in early
+                assert 'weft.block_uniform = false' in early and 'weft.block_uniform = true' in early
+                fragment = module_after(text, '---- after weft-fragment-scheduling -----')
+                assert 'weft.softmax_rebase_required' not in fragment
+                assert 'weft.wave_any' in fragment
+                assert 'weft.lane_reduce_frag' in fragment, 'conditional recurrence did not defer lane sums'
+                layouts = [line for line in fragment.splitlines() if 'weft.convert_layout_frag' in line]
                 assert len(layouts) == 2 and all(line.startswith('    %') for line in layouts), \
                     'PV layout conversions must stay outside the key loop'
                 assert 'Fragment lazy softmax base:' not in text
             if bypass:
-                scheduled = module_after(text, '---------- after frisk-auto-pipeline ---------')
+                scheduled = module_after(text, '---------- after weft-auto-pipeline ---------')
                 assert 'pipeline.scheduled' in scheduled, 'bypass disabled QK prefetch'
                 assert 'MaskAddBypassBlock: Attn_p2: 1 groups' in text
                 if lazy_mode != 'off':
-                    assert text.index('after frisk-block-lazy-softmax-base') < text.index('after frisk-block-mask-add-bypass')
+                    assert text.index('after weft-block-lazy-softmax-base') < text.index('after weft-block-mask-add-bypass')
                 assert 'MaskAddBypassFragment:' not in text
-                fragment = module_after(text, '---- after frisk-fragment-scheduling -----')
-                assert fragment.count('frisk.mask_add_bypass') == 1
+                fragment = module_after(text, '---- after weft-fragment-scheduling -----')
+                assert fragment.count('weft.mask_add_bypass') == 1
             exported[mode] = out.read_text()
             run([OPT, '-passes=default<O3>,verify', '-disable-output', out])
             print('PASS causal pipeline, split output and LLVM/O3:', mode, flush=True)
 
         changed = transform(block, PASS)
-        assert 'frisk.lazy_softmax_base = "block-v1"' in changed
-        assert 'frisk.softmax_rebase_required' in changed and 'frisk.wave_any' not in changed
+        assert 'weft.lazy_softmax_base = "block-v1"' in changed
+        assert 'weft.softmax_rebase_required' in changed and 'weft.wave_any' not in changed
         assert transform(changed, PASS) == changed
         for threshold in ('0', '-1', '16', 'nan', 'inf'):
             transform(block, PASS + '=threshold=' + threshold, ok=False)
         rejected = [
-            block.replace('frisk.online_softmax = "exp2-v1"', 'frisk.online_softmax = "unknown"'),
+            block.replace('weft.online_softmax = "exp2-v1"', 'weft.online_softmax = "unknown"'),
             block.replace('0xFF800000', '0.0'),
             block.replace('thread_num = 256', 'thread_num = 32'),
-            block.replace('frisk.block_warps = array<i64: 4, 1>', 'frisk.block_warps = array<i64: 2, 2>'),
+            block.replace('weft.block_warps = array<i64: 4, 1>', 'weft.block_warps = array<i64: 2, 2>'),
             block.replace('thread_num = 256 : i32', 'thread_num = 256 : i32, strictfp'),
-            block.replace('frisk.mul', 'frisk.add'),
+            block.replace('weft.mul', 'weft.add'),
         ]
         before, flag, after = block.rpartition('transA = false')
         assert flag
@@ -123,27 +123,27 @@ def main():
         for candidate in rejected:
             assert transform(candidate, PASS) == transform(candidate), 'rejection changed IR'
         # A semantic hint cannot authorize an observable extra use of alpha.
-        alpha = re.search(r'(%\w+) = frisk.exp2 .*? -> (memref<[^>]+>)', block)
+        alpha = re.search(r'(%\w+) = weft.exp2 .*? -> (memref<[^>]+>)', block)
         assert alpha
         observed = block.replace('module {', f'module {{\nfunc.func private @observe({alpha[2]})', 1)
         observed = observed.replace(alpha[0], alpha[0] + f'\nfunc.call @observe({alpha[1]}) : ({alpha[2]}) -> ()', 1)
         assert transform(observed, PASS) == transform(observed)
         # Forged uniformity hints cannot authorize a lane-varying branch, or
         # hide a workgroup barrier in a wave-uniform conditional.
-        unsafe = '''func.func @unsafe(%p: i1, %x: !frisk.fragment<vector<1x1xf32>, {}>)
-            -> !frisk.fragment<vector<1x1xf32>, {}> {
-          %r = scf.if %p -> (!frisk.fragment<vector<1x1xf32>, {}>) {
-            %e = frisk.elementwise_frag "exp2" %x : (!frisk.fragment<vector<1x1xf32>, {}>)
-                -> !frisk.fragment<vector<1x1xf32>, {}>
-            scf.yield %e : !frisk.fragment<vector<1x1xf32>, {}>
-          } else { scf.yield %x : !frisk.fragment<vector<1x1xf32>, {}> }
-            {frisk.lazy_rebase, frisk.block_uniform = true, frisk.wave_uniform = true}
-          return %r : !frisk.fragment<vector<1x1xf32>, {}>
+        unsafe = '''func.func @unsafe(%p: i1, %x: !weft.fragment<vector<1x1xf32>, {}>)
+            -> !weft.fragment<vector<1x1xf32>, {}> {
+          %r = scf.if %p -> (!weft.fragment<vector<1x1xf32>, {}>) {
+            %e = weft.elementwise_frag "exp2" %x : (!weft.fragment<vector<1x1xf32>, {}>)
+                -> !weft.fragment<vector<1x1xf32>, {}>
+            scf.yield %e : !weft.fragment<vector<1x1xf32>, {}>
+          } else { scf.yield %x : !weft.fragment<vector<1x1xf32>, {}> }
+            {weft.lazy_rebase, weft.block_uniform = true, weft.wave_uniform = true}
+          return %r : !weft.fragment<vector<1x1xf32>, {}>
         }'''
         transform(unsafe, '--fuse-fragment-accumulator', ok=False)
         barrier = unsafe.replace('%r = scf.if %p',
-            '%vote = frisk.wave_any %p {wave_size = 64 : i64}\n%r = scf.if %vote')
-        barrier = barrier.replace('%e = frisk.elementwise_frag', 'gpu.barrier\n%e = frisk.elementwise_frag')
+            '%vote = weft.wave_any %p {wave_size = 64 : i64}\n%r = scf.if %vote')
+        barrier = barrier.replace('%e = weft.elementwise_frag', 'gpu.barrier\n%e = weft.elementwise_frag')
         transform(barrier, '--fuse-fragment-accumulator', ok=False)
         print('PASS annotations, idempotence, threshold and escaped-state rejection', flush=True)
 

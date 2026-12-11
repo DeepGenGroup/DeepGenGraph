@@ -1,12 +1,12 @@
 #include "Analysis/LowerInfo.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Parser/Parser.h"
 #include <cstdlib>
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 
 static void check(bool condition, const char *message) {
   if (!condition) {
@@ -26,17 +26,17 @@ module {
                        %v: memref<128x32xf16, 3>,
                        %old: vector<128x32xf32>)
       attributes {thread_num = 256 : i32,
-                  frisk.block_warps = array<i64: 4, 1>} {
-    %scores_init = frisk.zero : memref<128x128xf32>
-    %scores = frisk.gemm(%q, %k, %scores_init) {transA = false, transB = false} : memref<128x32xf16, 3>, memref<32x128xf16, 3>, memref<128x128xf32> -> memref<128x128xf32>
-    %shared = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<128x128xf32, 3>
-    %copied = frisk.copy %scores to %shared [affine_map<() -> (2)>] : memref<128x128xf32>, memref<128x128xf32, 3> -> memref<128x128xf32, 3>
-    %row = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<128x1xf32, 3>
-    frisk.reduce %copied, %row {dim = 1 : i64, kind = "max"} : memref<128x128xf32, 3>, memref<128x1xf32, 3>
-    %scaled = frisk.mul %old, %row : vector<128x32xf32>, memref<128x1xf32, 3> -> memref<128x32xf32>
-    %pv_init = frisk.zero : memref<128x32xf32>
-    %pv = frisk.gemm(%p, %v, %pv_init) {transA = false, transB = false} : memref<128x128xf16, 3>, memref<128x32xf16, 3>, memref<128x32xf32> -> memref<128x32xf32>
-    %sum = frisk.add %scaled, %pv : memref<128x32xf32>, memref<128x32xf32> -> memref<128x32xf32>
+                  weft.block_warps = array<i64: 4, 1>} {
+    %scores_init = weft.zero : memref<128x128xf32>
+    %scores = weft.gemm(%q, %k, %scores_init) {transA = false, transB = false} : memref<128x32xf16, 3>, memref<32x128xf16, 3>, memref<128x128xf32> -> memref<128x128xf32>
+    %shared = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<128x128xf32, 3>
+    %copied = weft.copy %scores to %shared [affine_map<() -> (2)>] : memref<128x128xf32>, memref<128x128xf32, 3> -> memref<128x128xf32, 3>
+    %row = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<128x1xf32, 3>
+    weft.reduce %copied, %row {dim = 1 : i64, kind = "max"} : memref<128x128xf32, 3>, memref<128x1xf32, 3>
+    %scaled = weft.mul %old, %row : vector<128x32xf32>, memref<128x1xf32, 3> -> memref<128x32xf32>
+    %pv_init = weft.zero : memref<128x32xf32>
+    %pv = weft.gemm(%p, %v, %pv_init) {transA = false, transB = false} : memref<128x128xf16, 3>, memref<128x32xf16, 3>, memref<128x32xf32> -> memref<128x32xf32>
+    %sum = weft.add %scaled, %pv : memref<128x32xf32>, memref<128x32xf32> -> memref<128x32xf32>
     return
   }
 }
@@ -52,8 +52,8 @@ static void testIndependentLoopAxes(MLIRContext &context) {
         %out:2 = affine.for %i = 0 to 2
             iter_args(%lhs = %a, %rhs = %b)
             -> (memref<32x32xf16, 3>, memref<32x32xf16, 3>) {
-          %c_init = frisk.zero : memref<32x32xf32>
-          %c = frisk.gemm(%lhs, %rhs, %c_init) {transA = false, transB = false} : memref<32x32xf16, 3>, memref<32x32xf16, 3>, memref<32x32xf32> -> memref<32x32xf32>
+          %c_init = weft.zero : memref<32x32xf32>
+          %c = weft.gemm(%lhs, %rhs, %c_init) {transA = false, transB = false} : memref<32x32xf16, 3>, memref<32x32xf16, 3>, memref<32x32xf32> -> memref<32x32xf32>
           affine.yield %lhs, %rhs : memref<32x32xf16, 3>, memref<32x32xf16, 3>
         }
         return
@@ -91,12 +91,12 @@ static void testChainedGemm(MLIRContext &context) {
                        %b: memref<32x128xf16, 3>,
                        %d: memref<128x32xf16, 3>)
           attributes {thread_num = 256 : i32,
-                      frisk.block_warps = array<i64: 2, 2>} {
-        %c_init = frisk.zero : memref<128x128xf32>
-        %c = frisk.gemm(%a, %b, %c_init) {transA = false, transB = false} : memref<128x32xf16, 3>, memref<32x128xf16, 3>, memref<128x128xf32> -> memref<128x128xf32>
-        %half = frisk.cast %c : memref<128x128xf32> -> memref<128x128xf16>
-        %e_init = frisk.zero : memref<128x32xf32>
-        %e = frisk.gemm(%half, %d, %e_init) {transA = false, transB = false} : memref<128x128xf16>, memref<128x32xf16, 3>, memref<128x32xf32> -> memref<128x32xf32>
+                      weft.block_warps = array<i64: 2, 2>} {
+        %c_init = weft.zero : memref<128x128xf32>
+        %c = weft.gemm(%a, %b, %c_init) {transA = false, transB = false} : memref<128x32xf16, 3>, memref<32x128xf16, 3>, memref<128x128xf32> -> memref<128x128xf32>
+        %half = weft.cast %c : memref<128x128xf32> -> memref<128x128xf16>
+        %e_init = weft.zero : memref<128x32xf32>
+        %e = weft.gemm(%half, %d, %e_init) {transA = false, transB = false} : memref<128x128xf16>, memref<128x32xf16, 3>, memref<128x32xf32> -> memref<128x32xf32>
         return
       }
     }
@@ -178,7 +178,7 @@ static void testGemmLayoutContracts(MLIRContext &context) {
                              %b: memref<32x64xf16, 3>,
                              %acc: memref<32x64xf32>)
             attributes {thread_num = 64 : i32} {
-          %c = frisk.gemm(%a, %b, %acc) {transA = false, transB = false}
+          %c = weft.gemm(%a, %b, %acc) {transA = false, transB = false}
               : memref<32x32xf16, 3>, memref<32x64xf16, 3>,
                 memref<32x64xf32> -> memref<32x64xf32>
           return
@@ -196,11 +196,11 @@ static void testGemmLayoutContracts(MLIRContext &context) {
     GemmOp gemm;
     func.walk([&](GemmOp op) { gemm = op; });
     if (mode)
-      gemm->setAttr("frisk.contiguous_c", UnitAttr::get(&context));
+      gemm->setAttr("weft.contiguous_c", UnitAttr::get(&context));
     if (mode == 2 || mode == 4)
-      gemm->setAttr("frisk.b_permute", UnitAttr::get(&context));
+      gemm->setAttr("weft.b_permute", UnitAttr::get(&context));
     if (mode == 3)
-      gemm->setAttr("frisk.inner_inst_b_permute", UnitAttr::get(&context));
+      gemm->setAttr("weft.inner_inst_b_permute", UnitAttr::get(&context));
     auto *infos = LowerInfoAnalysis::run(func);
     auto *layouts = infos->getGemmLayouts(gemm);
     check(layouts, "every inferred GEMM records both layout contracts");
@@ -226,7 +226,7 @@ static void testGemmLayoutContracts(MLIRContext &context) {
 
 int main(int argc, char **argv) {
   DialectRegistry registry;
-  registry.insert<FriskDialect, arith::ArithDialect, func::FuncDialect,
+  registry.insert<WeftDialect, arith::ArithDialect, func::FuncDialect,
                   affine::AffineDialect>();
   MLIRContext context(registry);
   StringRef mode = argc > 1 ? argv[1] : "";
@@ -293,7 +293,7 @@ int main(int argc, char **argv) {
   for (auto &entry : *layouts)
     for (Attr attr : entry.second.calculateAttr)
       check(attr != Attr::UnknownReduce, "resolve every reduction scope");
-  func->setAttr("frisk.block_warps",
+  func->setAttr("weft.block_warps",
                 DenseI64ArrayAttr::get(&context, {2, 2}));
   layouts = LowerInfoAnalysis::run(func);
   check(layouts->getLowerInfo(reduce.getSrc(), reduce)->calculateAttr[1] ==

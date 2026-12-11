@@ -1,6 +1,6 @@
 //===- PipelineSchedule.cpp -----------------------------------------------===//
 //
-// FA3 style software pipelining for annotated frisk `affine.for` loops.
+// FA3 style software pipelining for annotated weft `affine.for` loops.
 //
 // The scheme is attached to the loop itself, mirroring tilelang's
 // `T.Pipelined(..., stage = [...], order = [...])`:
@@ -38,7 +38,7 @@
 
 #include "Pipeline/PipelineSchedule.h"
 
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -134,7 +134,7 @@ struct RotatedBuffer {
   int64_t slots = 1;
   SmallVector<Value> slotValues;
   /// Every value that denotes this buffer: `original` plus the handle of each
-  /// `frisk.copy ... to %original` writing into it.  The Frisk IR keeps using
+  /// `weft.copy ... to %original` writing into it.  The Weft IR keeps using
   /// those handles instead of the buffer, so the dependency scan, the slot
   /// selection and the substitution all have to follow them as well.
   SmallVector<Value, 2> handles;
@@ -149,12 +149,12 @@ struct RotatedBuffer {
 /// buffer and its reader usually have different offsets).
 using SlotHandleMap = DenseMap<std::pair<unsigned, int64_t>, Value>;
 
-/// The buffer a value denotes.  `frisk.copy` can hand back the handle of the
-/// buffer it writes into (`%tile = frisk.copy %src to %slot`), and the Frisk IR
+/// The buffer a value denotes.  `weft.copy` can hand back the handle of the
+/// buffer it writes into (`%tile = weft.copy %src to %slot`), and the Weft IR
 /// passes that handle around instead of the buffer itself; the handle therefore
 /// denotes the same buffer as its destination.
 Value bufferOf(Value value) {
-  while (auto copy = value.getDefiningOp<frisk::CopyOp>()) {
+  while (auto copy = value.getDefiningOp<weft::CopyOp>()) {
     Value dst = copy.getDstMemRef();
     if (dst == value)
       break;
@@ -164,33 +164,33 @@ Value bufferOf(Value value) {
 }
 
 /// Every value the statements use to denote `buffer`: the buffer plus the
-/// handle of each `frisk.copy ... to <handle>` writing into it.  A dependency
+/// handle of each `weft.copy ... to <handle>` writing into it.  A dependency
 /// found through a handle is a dependency on the buffer, and a statement that
 /// touches a handle touches the buffer.
 SmallVector<Value, 2> bufferHandles(Value buffer, ArrayRef<Statement> stmts) {
   SmallVector<Value, 2> handles{buffer};
   for (const Statement &st : stmts)
     for (Operation *op : st.ops)
-      if (auto copy = dyn_cast<frisk::CopyOp>(op))
+      if (auto copy = dyn_cast<weft::CopyOp>(op))
         if (bufferOf(copy.getDstMemRef()) == buffer)
           llvm::append_range(handles, copy.getResults());
   return handles;
 }
 
 /// Values that are written by the statements of the loop body.
-// 这个 op「写」了什么。frisk.copy 取 dst（真的写进 buffer，句柄只是同一个
-// buffer 的别名），frisk.reduce 取 dst，
+// 这个 op「写」了什么。weft.copy 取 dst（真的写进 buffer，句柄只是同一个
+// buffer 的别名），weft.reduce 取 dst，
 // 其它 op 取所有 memref/vector 结果（比如 gemm 产出的 memref)
 void collectWrittenValues(Operation *op, SmallVectorImpl<Value> &out) {
-  if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
+  if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
     out.push_back(bufferOf(copy.getDst()));
     return;
   }
-  if (auto copy = dyn_cast<frisk::CopyOp>(op)) {
+  if (auto copy = dyn_cast<weft::CopyOp>(op)) {
     out.push_back(bufferOf(copy.getDstMemRef()));
     return;
   }
-  if (auto reduce = dyn_cast<frisk::ReduceOp>(op)) {
+  if (auto reduce = dyn_cast<weft::ReduceOp>(op)) {
     out.push_back(reduce.getDst());
     return;
   }
@@ -202,9 +202,9 @@ void collectWrittenValues(Operation *op, SmallVectorImpl<Value> &out) {
 }
 
 /// Does this op write into one of the loop carried values?
-// 是不是在写循环携带值。只有 frisk.copy 的目标正好是某个 iter_arg 才算。
+// 是不是在写循环携带值。只有 weft.copy 的目标正好是某个 iter_arg 才算。
 bool writesLoopCarriedValue(Operation *op, ValueRange iterArgs) {
-  auto copy = dyn_cast<frisk::CopyOp>(op);
+  auto copy = dyn_cast<weft::CopyOp>(op);
   if (!copy)
     return false;
   return llvm::is_contained(iterArgs, copy.getDstMemRef());
@@ -242,7 +242,7 @@ private:
                                       ArrayRef<unsigned> indices);
 
   /// Does `st` read or write `buffer`, either directly or through one of its
-  /// `frisk.copy` handles?
+  /// `weft.copy` handles?
   static bool statementTouches(const Statement &st, const RotatedBuffer &buffer);
 
   /// The slot handle a statement with `offset` uses for `buffer`.  Keyed on
@@ -446,13 +446,13 @@ LogicalResult PipelineScheduler::collectRotatedBuffers() {
   // Completion follows the issued task, including across schedule steps.
   for (const Statement &producer : stmts) {
     for (Operation *operation : producer.ops) {
-      auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(operation);
+      auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(operation);
       if (!copy) continue;
       Value buffer = bufferOf(copy.getDst());
-      SmallVector<frisk::WaitBufferReadyOp> waits;
+      SmallVector<weft::WaitBufferReadyOp> waits;
       unsigned distance = 0;
       for (Operation *user : copy.getToken().getUsers()) {
-        auto wait = dyn_cast<frisk::WaitBufferReadyOp>(user);
+        auto wait = dyn_cast<weft::WaitBufferReadyOp>(user);
         if (!wait || !opToStmt.count(wait))
           return copy.emitError("pipeline task must be consumed by a wait in the scheduled loop");
         const Statement &completion = stmts[opToStmt.lookup(wait)];
@@ -467,11 +467,11 @@ LogicalResult PipelineScheduler::collectRotatedBuffers() {
       tasks.push_back({copy.getToken(), producer.offset,
                        SmallVector<Value>(distance), Value()});
       for (Operation *user : buffer.getUsers()) {
-        if (user == operation || isa<frisk::WaitBufferReadyOp>(user)) continue;
+        if (user == operation || isa<weft::WaitBufferReadyOp>(user)) continue;
         auto found = opToStmt.find(user);
         if (found == opToStmt.end()) continue; // Diagnosed below.
         const Statement &consumer = stmts[found->second];
-        bool ready = llvm::any_of(waits, [&](frisk::WaitBufferReadyOp wait) {
+        bool ready = llvm::any_of(waits, [&](weft::WaitBufferReadyOp wait) {
           const Statement &completion = stmts[opToStmt.lookup(wait)];
           if (completion.stage < producer.stage || completion.stage > consumer.stage)
             return false;
@@ -506,12 +506,12 @@ LogicalResult PipelineScheduler::collectRotatedBuffers() {
       // The destination stays occupied until task completion even if no data
       // reader uses it. Waits no longer appear in the buffer's SSA use list.
       for (const auto &task : tasks)
-        if (auto issue = task.original.getDefiningOp<frisk::AsyncCopyGmToShmOp>();
+        if (auto issue = task.original.getDefiningOp<weft::AsyncCopyGmToShmOp>();
             bufferOf(issue.getDst()) == bufferOf(written))
           for (Operation *user : issue.getToken().getUsers())
             maxLead = std::max(maxLead,
                 st.offset - stmts[opToStmt.lookup(user)].offset);
-      // 遍历它的所有 use（含 frisk.copy 给出的句柄，它们指向同一个 buffer）
+      // 遍历它的所有 use（含 weft.copy 给出的句柄，它们指向同一个 buffer）
       SmallVector<Value, 2> handles = bufferHandles(written, stmts);
       for (Value handle : handles) {
         for (OpOperand &use : handle.getUses()) {
@@ -575,13 +575,13 @@ LogicalResult PipelineScheduler::collectRotatedBuffers() {
                << "buffer " << written << " needs " << slots
                << " slots but only " << options.maxSlots
                << " are supported (reduce the stage distance)";
-      // 必须是 frisk.alloc_buffer 的结果，否则报错
+      // 必须是 weft.alloc_buffer 的结果，否则报错
       Operation *alloc = written.getDefiningOp();
-      if (!isa_and_nonnull<frisk::AllocBufferOp, memref::AllocOp>(alloc) || alloc->getNumOperands())
+      if (!isa_and_nonnull<weft::AllocBufferOp, memref::AllocOp>(alloc) || alloc->getNumOperands())
         return loop.emitError()
                << "value " << written
                << " crosses pipeline stages but is not the result of a "
-                  "static `frisk.alloc_buffer`/`memref.alloc`; materialising it is not supported yet";
+                  "static `weft.alloc_buffer`/`memref.alloc`; materialising it is not supported yet";
       // 记录成 RotatedBuffer
       RotatedBuffer buffer;
       buffer.original = written;
@@ -630,7 +630,7 @@ Value PipelineScheduler::offsetIv(OpBuilder &builder, Value iv, int64_t offset,
   return builder.create<affine::AffineApplyOp>(loc, map, ValueRange{iv});
 }
 
-// 这条语句有没有读/写这个 buffer：buffer 本身和它的 frisk.copy 句柄都算
+// 这条语句有没有读/写这个 buffer：buffer 本身和它的 weft.copy 句柄都算
 // （copy 的 src/dst、gemm 的 A/B、mul 的操作数…都是操作数，查操作数就够）
 bool PipelineScheduler::statementTouches(const Statement &st,
                                          const RotatedBuffer &buffer) {
@@ -745,7 +745,7 @@ void PipelineScheduler::emitStatement(OpBuilder &builder, const Statement &st,
     } else {
       slot = buffer.slotValues[modulo(parity + st.offset, buffer.slots)];
     }
-    // 句柄（`%tile = frisk.copy %src to %slot`）和 buffer 本身指向同一份存储，
+    // 句柄（`%tile = weft.copy %src to %slot`）和 buffer 本身指向同一份存储，
     // 一起绑到选出来的槽，读句柄的语句才能读到正确的槽
     for (Value handle : buffer.handles)
       map.map(handle, slot);
@@ -754,7 +754,7 @@ void PipelineScheduler::emitStatement(OpBuilder &builder, const Statement &st,
   SmallVector<Value> producedTasks;
   SmallVector<Type> producedTypes;
   for (Operation *op : st.ops)
-    if (auto issue = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
+    if (auto issue = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
       producedTasks.push_back(issue.getToken());
       producedTypes.push_back(issue.getToken().getType());
     }
@@ -768,19 +768,19 @@ void PipelineScheduler::emitStatement(OpBuilder &builder, const Statement &st,
   for (Operation *op : st.ops) {
     // Allocations are hoisted / rotated beforehand.
     // alloc 跳过（前面统一处理过）
-    if (isa<frisk::AllocBufferOp, memref::AllocOp>(op))
+    if (isa<weft::AllocBufferOp, memref::AllocOp>(op))
       continue;
     // 如果是写 iter_arg 的 copy 且在「丢弃写回」模式（prologue/epilogue），
     // 不克隆，改成记录 writtenIterArgs[dst] = 映射后的 src
     // 这就是 prologue 里 rowsum 写回被截获、转成稳态循环初值的机制
     if (dropLoopCarriedWrites && writesLoopCarriedValue(op, loop.getRegionIterArgs())) {
-      auto copy = cast<frisk::CopyOp>(op);
+      auto copy = cast<weft::CopyOp>(op);
       if (writtenIterArgs)
         (*writtenIterArgs)[copy.getDstMemRef()] =
             map.lookupOrDefault(copy.getSrcMemRef());
       continue;
     }
-    if (auto wait = dyn_cast<frisk::WaitBufferReadyOp>(op))
+    if (auto wait = dyn_cast<weft::WaitBufferReadyOp>(op))
       for (auto &task : tasks)
         if (task.original == wait.getToken()) {
           unsigned distance = task.producerOffset - st.offset;
@@ -788,7 +788,7 @@ void PipelineScheduler::emitStatement(OpBuilder &builder, const Statement &st,
                                           : task.current);
         }
     Operation *cloned = builder.clone(*op, map);
-    if (auto issue = dyn_cast<frisk::AsyncCopyGmToShmOp>(op))
+    if (auto issue = dyn_cast<weft::AsyncCopyGmToShmOp>(op))
       for (auto &task : tasks)
         if (task.original == issue.getToken()) task.current = cloned->getResult(0);
   }
@@ -848,7 +848,7 @@ LogicalResult PipelineScheduler::build() {
   // 它们在原循环里每次迭代都重新分配，语义上是同一个 buffer，提出来后所有克隆共享，也避免重复分配
   SmallVector<Operation *> hoist;
   for (Operation &op : loop.getBody()->getOperations()) {
-    if (!isa<frisk::AllocBufferOp, memref::AllocOp>(&op))
+    if (!isa<weft::AllocBufferOp, memref::AllocOp>(&op))
       continue;
     bool rotates = llvm::any_of(rotated, [&](const RotatedBuffer &buffer) {
       return buffer.original == op.getResult(0);
@@ -860,8 +860,8 @@ LogicalResult PipelineScheduler::build() {
     op->moveBefore(loop);
 
   if (!tasks.empty()) {
-    completedTask = builder.create<frisk::AsyncTaskCompletedOp>(
-        loc, frisk::friskAsyncTaskType::get(context));
+    completedTask = builder.create<weft::AsyncTaskCompletedOp>(
+        loc, weft::weftAsyncTaskType::get(context));
     for (auto &task : tasks)
       for (Value &previous : task.previous) previous = completedTask;
   }
@@ -897,7 +897,7 @@ LogicalResult PipelineScheduler::build() {
     }
     advanceTasks();
     if (k < -1)
-      builder.create<frisk::SyncThreadsInBlockOp>(loc);
+      builder.create<weft::SyncThreadsInBlockOp>(loc);
   }
 
   // 4) Entry values of the steady loop: whatever the prologue produced for a
@@ -918,7 +918,7 @@ LogicalResult PipelineScheduler::build() {
           return loop.emitError()
                  << "cannot materialise the prologue value of loop carried "
                     "value #" << index;
-        produced = builder.create<frisk::CopyToRegOp>(loc, iterArg.getType(),
+        produced = builder.create<weft::CopyToRegOp>(loc, iterArg.getType(),
                                                       produced);
       }
       init = produced;
@@ -945,7 +945,7 @@ LogicalResult PipelineScheduler::build() {
     // The single synchronisation point of a steady state step: it makes sure
     // that the slot written by this step is no longer read by the step before.
     // 循环体顶部唯一一个 barrier。它保证本步要写的槽在上一步已经读完（距离 2 的依赖）
-    nb.create<frisk::SyncThreadsInBlockOp>(bodyLoc);
+    nb.create<weft::SyncThreadsInBlockOp>(bodyLoc);
     // 算 k = iv - lb、tile = k/step、parity = tile % 2、isEven
     Value zeroIdx = nb.create<arith::ConstantIndexOp>(bodyLoc, 0);
     Value twoIdx = nb.create<arith::ConstantIndexOp>(bodyLoc, 2);
@@ -986,7 +986,7 @@ LogicalResult PipelineScheduler::build() {
                     guardForOffset.lookup(st.offset), map, nullptr,
                     &slotHandles);
     }
-    // 对 iter_arg 的「更新」是由克隆出来的 frisk.copy ... to %iter_arg 原地写
+    // 对 iter_arg 的「更新」是由克隆出来的 weft.copy ... to %iter_arg 原地写
     // 寄存器完成的，SSA 值本身不变，所以直接转发——和原循环 affine.yield
     // %arg5, %arg6 的写法一致
     SmallVector<Value> yielded(args.take_front(originalCarriers));
@@ -1011,7 +1011,7 @@ LogicalResult PipelineScheduler::build() {
   // 插入点挪到新循环之后，插一个 barrier，把稳态循环最后写的槽和 epilogue 的读隔开
   builder.setInsertionPointAfter(newLoop);
   loadTaskHistory(newLoop.getResults().drop_front(originalCarriers));
-  builder.create<frisk::SyncThreadsInBlockOp>(loc);
+  builder.create<weft::SyncThreadsInBlockOp>(loc);
   // 算最后一块（被 peel 的）的 tile 与 parity：
   // lastK = ub - step - lb、lastTile = lastK/step、lastParity = lastTile % 2。
   Value twoIdx = builder.create<arith::ConstantIndexOp>(loc, 2);
@@ -1055,7 +1055,7 @@ LogicalResult PipelineScheduler::build() {
              << "cannot materialise the epilogue value of the loop carried "
                 "value #0";
     epilogueResult =
-        builder.create<frisk::CopyToRegOp>(loc, want, epilogueResult);
+        builder.create<weft::CopyToRegOp>(loc, want, epilogueResult);
   }
 
   // 7) Republish the results of the original loop and drop it.

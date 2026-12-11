@@ -14,9 +14,9 @@ class LDSOverlapTests(unittest.TestCase):
         values = []
         for i in range(3):
             read, consume = 2 * i, 2 * i + 1
-            p['operations'][read].update(kind='shm_reg', name='frisk.read_matrix_from_shm',
+            p['operations'][read].update(kind='shm_reg', name='weft.read_matrix_from_shm',
                                          reads=[0], zero_issue=False)
-            p['operations'][consume].update(kind='wmma', name='frisk.gemm_frag', zero_issue=False)
+            p['operations'][consume].update(kind='wmma', name='weft.gemm_frag', zero_issue=False)
             p['dependencies'].append(dict(src=read, dst=consume, kind='ssa', same_stage=True))
             values.append(dict(producer=read, words=4, users=[dict(op=consume, distance=0)]))
         # No physical buffer is needed for this synthetic register-only probe;

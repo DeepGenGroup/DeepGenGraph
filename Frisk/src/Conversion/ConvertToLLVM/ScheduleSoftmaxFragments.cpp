@@ -1,7 +1,7 @@
 // CLI compatibility only. Scheduling is implemented exclusively in ThreadIR.
 #include "Conversion/ConvertToLLVM/ScheduleSoftmaxFragments.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 bool parseSoftmaxFragmentOption(llvm::StringRef arg, SoftmaxFragmentMode &mode,
                                bool &consumed) {
   consumed = arg.starts_with("--softmax-fragments");
@@ -13,4 +13,4 @@ bool parseSoftmaxFragmentOption(llvm::StringRef arg, SoftmaxFragmentMode &mode,
   else return false;
   return true;
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

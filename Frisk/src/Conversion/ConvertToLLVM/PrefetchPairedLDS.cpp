@@ -1,7 +1,7 @@
 // CLI compatibility only. Scheduling is implemented exclusively in ThreadIR.
 #include "Conversion/ConvertToLLVM/PrefetchPairedLDS.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 bool parsePairedLDSOption(llvm::StringRef arg,unsigned &distance,bool &consumed) {
   consumed=arg.starts_with("--k-lds-prefetch");
   if (!consumed) return true;
@@ -14,4 +14,4 @@ bool parsePairedLDSTailOption(llvm::StringRef arg, unsigned &distance, bool &con
   return arg.consume_front("--k-tail-prefetch=") &&
          !arg.getAsInteger(10, distance) && distance <= 8;
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

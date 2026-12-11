@@ -5,9 +5,9 @@
 
 namespace mlir::pipeline {
 // User-authored DSL opt-in; the legacy spelling remains supported.
-inline constexpr StringLiteral loopPipelineOptAttr = "frisk.pipeline_opt";
-inline constexpr StringLiteral loopPipelineHintAttr = "frisk.pipeline_hint";
-inline constexpr StringLiteral loopBufferSlotsAttr = "frisk.buffer_slots";
+inline constexpr StringLiteral loopPipelineOptAttr = "weft.pipeline_opt";
+inline constexpr StringLiteral loopPipelineHintAttr = "weft.pipeline_hint";
+inline constexpr StringLiteral loopBufferSlotsAttr = "weft.buffer_slots";
 inline constexpr StringLiteral bufferVersionedAttr = "pipeline.buffer_versioned";
 
 inline bool hasLoopPipelineHint(Operation *op) {

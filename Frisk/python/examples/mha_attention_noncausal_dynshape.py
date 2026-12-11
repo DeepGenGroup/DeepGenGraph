@@ -10,30 +10,30 @@ GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
 
 from pathlib import Path
 
-import frisk.language as fr
-from frisk import kernel_global
-from frisk.language import _BlockIdx, _ThreadIdx
+import weft.language as wl
+from weft import kernel_global
+from weft.language import _BlockIdx, _ThreadIdx
 
 
 B, H, D = 1, 32, 128
 BM, BN = 128, 128
-SQ, SK = fr.dim("qLen"), fr.dim("kvLen")  # 运行期维度，不是 constexpr
+SQ, SK = wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
-QType = fr.global_mem(
-    (B, H, SQ, D), fr.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
+QType = wl.global_mem(
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
 )
-KType = fr.global_mem(
-    (B, H, D, SK), fr.f16, strides=(H * SK * D, SK * D, 1, D), role="k"
+KType = wl.global_mem(
+    (B, H, D, SK), wl.f16, strides=(H * SK * D, SK * D, 1, D), role="k"
 )
-VType = fr.global_mem(
-    (B, H, SK, D), fr.f16, strides=(H * SK * D, SK * D, D, 1), role="v"
+VType = wl.global_mem(
+    (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v"
 )
-OType = fr.global_mem(
-    (B, H, SQ, D), fr.f16, strides=(H * SQ * D, SQ * D, D, 1)
+OType = wl.global_mem(
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
 )
 
 @kernel_global(
-    grid=(fr.cdiv(SQ, BM), H, B),
+    grid=(wl.cdiv(SQ, BM), H, B),
     block=(256, 1, 1),
     query_tile=BM,
     attention_tiles=(32, 32),
@@ -42,80 +42,80 @@ OType = fr.global_mem(
     outputs=("O",),
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
-            qLen: fr.index, kvLen: fr.index):
+            qLen: wl.index, kvLen: wl.index):
     # 属性访问按需生成 gpu.block_id / gpu.thread_id，均为 index 类型。
     # 若需要全部六个索引：bx, by, bz = _BlockIdx(); tx, ty, tz = _ThreadIdx()
     bz = _BlockIdx().z
     by = _BlockIdx().y
     bx = _BlockIdx().x
 
-    scale = fr.cast(fr.constant(0.127531052, fr.f32), fr.f16)
-    neg_inf = fr.constant(float("-inf"), fr.f32)
-    zero = fr.constant(0.0, fr.f32)
-    zero_half = fr.constant(0.0, fr.f16)
+    scale = wl.cast(wl.constant(0.127531052, wl.f32), wl.f16)
+    neg_inf = wl.constant(float("-inf"), wl.f32)
+    zero = wl.constant(0.0, wl.f32)
+    zero_half = wl.constant(0.0, wl.f16)
     q0 = bx * BM
 
-    q_mask = fr.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
-    acc_init = fr.zeros((BM, D), fr.f32)
-    l_init = fr.zeros((BM, 1), fr.f32)
-    m_init = fr.full((BM, 1), neg_inf, fr.f32)
+    q_mask = wl.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
+    acc_init = wl.zeros((BM, D), wl.f32)
+    l_init = wl.zeros((BM, 1), wl.f32)
+    m_init = wl.full((BM, 1), neg_inf, wl.f32)
 
     # 每个 query tile 都遍历完整 KV 序列，不受 query 坐标或 qLen 限制。
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
-    with fr.affine_for(
+    with wl.affine_for(
         0, kvLen, step=BN,
         iter_args=(acc_init, l_init, m_init),
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args
-        k_mask = fr.mem_mask(starts=(0, kv0), limits=(D, kvLen), shape=(D, BN))
-        v_mask = fr.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
+        k_mask = wl.mem_mask(starts=(0, kv0), limits=(D, kvLen), shape=(D, BN))
+        v_mask = wl.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
 
-        q = fr.load(
+        q = wl.load(
             Q, starts=(bz, by, bx * BM, 0), shape=(BM, D),
             mask=q_mask, other=zero_half,
         )
-        k = fr.load(
+        k = wl.load(
             K, starts=(bz, by, 0, kv0), shape=(D, BN),
             mask=k_mask, other=zero_half,
         )
 
-        q_scaled = fr.mul(q, scale)
+        q_scaled = wl.mul(q, scale)
         # 注解可省略；这里只表达逻辑 shape/dtype，不指定 shared/register。
-        scores: fr.tile[(BM, BN), fr.f32] = fr.gemm(
-            q_scaled, k, fr.zeros((BM, BN), fr.f32), transA=False, transB=False
+        scores: wl.tile[(BM, BN), wl.f32] = wl.gemm(
+            q_scaled, k, wl.zeros((BM, BN), wl.f32), transA=False, transB=False
         )
 
         # K 的越界位置补零仍会产生 exp2(0) 权重，必须在 softmax 前屏蔽。
         # 这里只屏蔽 KV 尾块，不施加因果三角 mask。
-        bias = fr.mask(
-            starts=(q0, kv0), sizes=(BM, BN), dtype=fr.f32,
-            body=lambda qi, kj: fr.if_value(fr.uge(kj, kvLen), neg_inf, zero),
+        bias = wl.mask(
+            starts=(q0, kv0), sizes=(BM, BN), dtype=wl.f32,
+            body=lambda qi, kj: wl.if_value(wl.uge(kj, kvLen), neg_inf, zero),
         )
-        scores = fr.add(scores, bias)
+        scores = wl.add(scores, bias)
 
         # 整合全部七种 softmax_role，包括输出累加器的 rescale。
         # 四个结果都是 tile，形状和 dtype 按 op 契约推导。
-        p, l_new, m_new, acc_scaled = fr.online_softmax(
+        p, l_new, m_new, acc_scaled = wl.online_softmax(
             scores, l, m, acc, axis=1, exp_mode="exp2-v1"
         )
-        p_half = fr.cast(p, fr.f16)
+        p_half = wl.cast(p, wl.f16)
 
-        v = fr.load(
+        v = wl.load(
             V, starts=(bz, by, kv0, 0), shape=(BN, D),
             mask=v_mask, other=zero_half,
         )
-        pv = fr.gemm(
-            p_half, v, fr.zeros((BM, D), fr.f32), transA=False, transB=False
+        pv = wl.gemm(
+            p_half, v, wl.zeros((BM, D), wl.f32), transA=False, transB=False
         )
-        acc_new = fr.add(acc_scaled, pv)
+        acc_new = wl.add(acc_scaled, pv)
 
-        fr.yield_(acc_new, l_new, m_new)
+        wl.yield_(acc_new, l_new, m_new)
 
     acc_final, l_final, _ = loop.results
-    result = fr.div(acc_final, l_final)
-    fr.store(
-        O, fr.cast(result, fr.f16),
+    result = wl.div(acc_final, l_final)
+    wl.store(
+        O, wl.cast(result, wl.f16),
         starts=(bz, by, bx * BM, 0), mask=q_mask,
     )
 
@@ -123,7 +123,7 @@ def run(argv=None):
     """用户控制输入、模式、baseline 和校验；装饰器负责编译和启动。"""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Dynamic noncausal Frisk attention")
+    parser = argparse.ArgumentParser(description="Dynamic noncausal Weft attention")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
     parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
     parser.add_argument("--q-len", type=int, default=4100)
@@ -134,8 +134,8 @@ def run(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output-dir")
     parser.add_argument("--pipeline")
-    parser.add_argument("--compiler", help="FriskExe path; overrides FRISK_EXE_PATH")
-    parser.add_argument("--codegen", help="HSACO script; overrides FRISK_CODEGEN_PATH")
+    parser.add_argument("--compiler", help="WeftExe path; overrides WEFT_EXE_PATH")
+    parser.add_argument("--codegen", help="HSACO script; overrides WEFT_CODEGEN_PATH")
     parser.add_argument("--llvm-dir")
     parser.add_argument("--rocm-bc")
     parser.add_argument("--gpu-arch")
@@ -185,7 +185,7 @@ def run(argv=None):
     # baseline、正确性策略和计时由用户定义，不封装进 kernel_global。
     import os
     import sys
-    from frisk._attention_runner import timing_summary
+    from weft._attention_runner import timing_summary
 
     extension_path = Path(os.environ["FA_SO_PATH"])
     sys.path.insert(0, str(extension_path.parent))

@@ -9,7 +9,7 @@ from pathlib import Path
 from check_early_mask_add_bypass import RAW_SOURCE, SOURCE, CONSUMER, uniform_branches
 
 TOOL = Path(sys.argv[1]).resolve()
-PASS = '--frisk-block-mask-add-bypass'
+PASS = '--weft-block-mask-add-bypass'
 
 
 def main():
@@ -25,33 +25,33 @@ def main():
             return (out.read_text() if ok else ''), p.stderr
 
         shared = RAW_SOURCE.replace(
-            '%16 = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>',
-            '%16 = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32, 3>')
-        shared = shared.replace('%qkme = frisk.exp2 %16 : memref<64x32xf32>',
-                                '%qkme = frisk.exp2 %16 : memref<64x32xf32, 3>')
+            '%16 = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>',
+            '%16 = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32, 3>')
+        shared = shared.replace('%qkme = weft.exp2 %16 : memref<64x32xf32>',
+                                '%qkme = weft.exp2 %16 : memref<64x32xf32, 3>')
         local_constants = RAW_SOURCE.replace('scf.yield %cst_0 : f32',
             '%masked_const = arith.constant 0xFF800000 : f32\n          scf.yield %masked_const : f32')
         local_constants = local_constants.replace('scf.yield %cst : f32',
             '%clear_const = arith.constant 0.0 : f32\n          scf.yield %clear_const : f32')
         for name, source in [('select', SOURCE), ('scalar-if', RAW_SOURCE),
                              ('local-constants', local_constants),
-                             ('lhs', SOURCE.replace(CONSUMER, '%16 = frisk.add %maskTIle, %qk')),
+                             ('lhs', SOURCE.replace(CONSUMER, '%16 = weft.add %maskTIle, %qk')),
                              ('shared', shared)]:
             block, log = run(source, PASS)
             assert 'MaskAddBypassBlock: Attn_p2: 1 groups, 2048 additions' in log
             branches = list(uniform_branches(block))
             assert len(branches) == 1
             clear, masked, attrs = branches[0]
-            assert 'frisk.add' not in clear and 'frisk.gemm' not in clear
-            assert 'frisk.mask' in masked and 'frisk.add' in masked
-            assert 'frisk.mask_clear_tile_excluded' in masked
-            assert 'frisk.block_tile_if' in attrs
+            assert 'weft.add' not in clear and 'weft.gemm' not in clear
+            assert 'weft.mask' in masked and 'weft.add' in masked
+            assert 'weft.mask_clear_tile_excluded' in masked
+            assert 'weft.block_tile_if' in attrs
             assert run(block, PASS)[0] == run(block)[0], 'not idempotent'
             for typed in (True, False):
                 options = 'uniform-masks=true fuse-mask-add=true'
                 if name in ('scalar-if', 'local-constants'):
                     options += ' causal-mask=i32'
-                converted, _ = run(block, '--convert-friskbase-to-' +
+                converted, _ = run(block, '--convert-weftbase-to-' +
                     ('fragment' if typed else 'thread') + '=' + options)
                 outer = [line for line in converted.splitlines() if 'scf.if' in line and '->' in line]
                 assert any('vector<' in line for line in outer), outer
@@ -59,15 +59,15 @@ def main():
                 if typed:
                     assert 'uniform = false' in converted
                     converted, _ = run(converted,
-                        '--frisk-fragment-scheduling=heuristic-scheduling=false simplify-loop-control=false',
+                        '--weft-fragment-scheduling=heuristic-scheduling=false simplify-loop-control=false',
                         '--convert-fragment-to-thread')
-                lowered, _ = run(converted, '--finalize-thread-tiling', '--lower-frisk-fragments',
-                    '--ir-deep-optimize', '--canonicalize', '--cse', '--frisk-bypass-mask-adds')
+                lowered, _ = run(converted, '--finalize-thread-tiling', '--lower-weft-fragments',
+                    '--ir-deep-optimize', '--canonicalize', '--cse', '--weft-bypass-mask-adds')
                 branches = list(uniform_branches(lowered))
                 assert len(branches) == 1, len(branches)
                 assert 'arith.addf' not in branches[0][0]
                 assert 'arith.addf' in branches[0][1]
-                assert 'frisk.to_thread_tile' not in lowered and 'frisk.from_thread_tile' not in lowered
+                assert 'weft.to_thread_tile' not in lowered and 'weft.from_thread_tile' not in lowered
             print('PASS block and thread bridges:', name, flush=True)
 
         rejected = [
@@ -79,11 +79,11 @@ def main():
             ('barrier', SOURCE.replace(CONSUMER, 'gpu.barrier\n      ' + CONSUMER)),
             ('nonuniform', SOURCE.replace('starts = [%0, %loopK]', 'starts = [%thread_id_x, %loopK]')),
             ('multi-use', SOURCE.replace(CONSUMER,
-                '%extra = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n' + CONSUMER)),
-            ('physical-score', SOURCE.replace('%maskTIle = frisk.mask',
-                '%stored = frisk.alloc_buffer {scope = "local", alignment = 16} -> memref<64x32xf32>\n'
-                'frisk.copy %qk to %stored [affine_map<() -> (2)>] : memref<64x32xf32>, memref<64x32xf32>\n'
-                '%maskTIle = frisk.mask').replace(CONSUMER, '%16 = frisk.add %stored, %maskTIle')),
+                '%extra = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n' + CONSUMER)),
+            ('physical-score', SOURCE.replace('%maskTIle = weft.mask',
+                '%stored = weft.alloc_buffer {scope = "local", alignment = 16} -> memref<64x32xf32>\n'
+                'weft.copy %qk to %stored [affine_map<() -> (2)>] : memref<64x32xf32>, memref<64x32xf32>\n'
+                '%maskTIle = weft.mask').replace(CONSUMER, '%16 = weft.add %stored, %maskTIle')),
         ]
         for attr in ('strictfp', 'llvm.strictfp', 'optnone', 'llvm.optnone',
                      'optimize_none', 'llvm.optimize_none',
@@ -121,16 +121,16 @@ def main():
         forged, count = re.subn(r'(%\w+ = scf.if) %\w+ -> \(memref<64x32xf32>\)',
             r'%lane = arith.cmpi eq, %thread_id_x, %c1 : index\n      \1 %lane -> (memref<64x32xf32>)', block)
         assert count == 1
-        run(forged, '--convert-friskbase-to-fragment', ok=False)
+        run(forged, '--convert-weftbase-to-fragment', ok=False)
 
         for row, col, clear in [(64, 32, True), (64, 33, True), (64, 34, False),
                                 (64, 128, False), (0, 0, False), (-1, 0, False),
                                 (0, -1, False), (-64, 0, False)]:
-            source = SOURCE.replace('%maskTIle = frisk.mask',
+            source = SOURCE.replace('%maskTIle = weft.mask',
                 f'%row = arith.constant {row} : index\n%col = arith.constant {col} : index\n'
-                '%maskTIle = frisk.mask').replace('starts = [%0, %loopK]', 'starts = [%row, %col]')
+                '%maskTIle = weft.mask').replace('starts = [%0, %loopK]', 'starts = [%row, %col]')
             result, _ = run(source, PASS, '--canonicalize')
-            assert ('frisk.mask starts' not in result) == clear, (row, col)
+            assert ('weft.mask starts' not in result) == clear, (row, col)
         print('PASS tile boundaries and unsigned wraparound', flush=True)
 
 

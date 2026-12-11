@@ -1,5 +1,5 @@
 // ===========================================================================
-// Pass: SimplifyBoundedAffine（frisk-simplify-bounded-affine）   优化汇总.py 第 17 项，thread 阶段，未实测
+// Pass: SimplifyBoundedAffine（weft-simplify-bounded-affine）   优化汇总.py 第 17 项，thread 阶段，未实测
 //
 // 作用：利用循环上下界证明 affine.apply 里的 floordiv / mod 可以消掉，去掉有符号除法，并让更多
 // 地址计算变成循环不变量，由 secondLowering 的 LICM 外提。
@@ -168,7 +168,7 @@ std::optional<Range> loopRange(Value value) {
 struct SimplifyBoundedAffinePass
     : PassWrapper<SimplifyBoundedAffinePass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyBoundedAffinePass)
-  StringRef getArgument() const final { return "frisk-simplify-bounded-affine"; }
+  StringRef getArgument() const final { return "weft-simplify-bounded-affine"; }
   StringRef getDescription() const final {
     return "Fold affine floordiv/mod decided by constant affine.for bounds";
   }
@@ -197,6 +197,6 @@ struct SimplifyBoundedAffinePass
 };
 } // namespace
 
-std::unique_ptr<Pass> mlir::frisk::createSimplifyBoundedAffinePass() {
+std::unique_ptr<Pass> mlir::weft::createSimplifyBoundedAffinePass() {
   return std::make_unique<SimplifyBoundedAffinePass>();
 }

@@ -8,16 +8,16 @@ import tempfile
 import textwrap
 import unittest
 
-import frisk.language as fr
+import weft.language as fr
 
 ROOT = Path(__file__).resolve().parents[3]
-TOOL = ROOT / "Frisk/build/src/test/FriskGraphOpt"
+TOOL = ROOT / "Frisk/build/src/test/WeftGraphOpt"
 PIPELINE_TOOL = ROOT / "Frisk/build/src/test/ThreadTilingTest"
 
 
 class LanguageTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="frisk-language-")
+        self.directory = tempfile.TemporaryDirectory(prefix="weft-language-")
         self.addCleanup(self.directory.cleanup)
         self.number = 0
 
@@ -26,9 +26,9 @@ class LanguageTests(unittest.TestCase):
         self.number += 1
         path.write_text(
             "from __future__ import annotations\n"
-            "import frisk.language as fr\n"
-            "from frisk import kernel_global\n"
-            "from frisk.language import _BlockIdx, _ThreadIdx, _BlockDim, _GridDim\n"
+            "import weft.language as fr\n"
+            "from weft import kernel_global\n"
+            "from weft.language import _BlockIdx, _ThreadIdx, _BlockDim, _GridDim\n"
             + textwrap.dedent(body), encoding="utf-8")
         return path, runpy.run_path(str(path))
 
@@ -67,15 +67,15 @@ class LanguageTests(unittest.TestCase):
         kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mha_attention_causal_dynshape.py"))["Attn_p2"]
         module = fr.compile(kernel, verify=TOOL.is_file())
         text = module.text
-        for op, count in (("friskgraph.load ", 3), ("friskgraph.store ", 1),
-                          ("friskgraph.gemm ", 2), ("friskgraph.online_softmax ", 1),
+        for op, count in (("weftgraph.load ", 3), ("weftgraph.store ", 1),
+                          ("weftgraph.gemm ", 2), ("weftgraph.online_softmax ", 1),
                           ("affine.for ", 1), ("scf.if ", 1)):
             self.assertEqual(text.count(op), count, op)
         self.assertNotIn("vector<", text)
         self.assertNotIn("alloc_shm", text)
         self.assertIn("strided<[?, ?, 1, 128]>", text)
-        self.assertIn("frisk.seq_len_args = array<i64: 4, 5, 5, 4>", text)
-        self.assertIn("friskgraph.buffer_bindings", text)
+        self.assertIn("weft.seq_len_args = array<i64: 4, 5, 5, 4>", text)
+        self.assertIn("weftgraph.buffer_bindings", text)
         self.assertIn("0xFF800000 : f32", text)
         self.assertEqual(module.launch_config(qLen=4100, kvLen=4097)["gridDims"], [33, 32, 1])
         self.assertEqual(module.launch_config(qLen=1, kvLen=1)["gridDims"], [1, 32, 1])
@@ -92,7 +92,7 @@ class LanguageTests(unittest.TestCase):
             optimized = subprocess.run([str(TOOL), "--canonicalize", "--cse", "--verify-each"],
                                        input=text, text=True, capture_output=True, timeout=30)
             self.assertEqual(optimized.returncode, 0, optimized.stderr)
-            self.assertIn("friskgraph.online_softmax", optimized.stdout)
+            self.assertIn("weftgraph.online_softmax", optimized.stdout)
 
     def test_noncausal_attention_full_kv_loop_and_score_tail_mask(self):
         kernel = runpy.run_path(str(ROOT / "Frisk/python/examples/mha_attention_noncausal_dynshape.py"))["Attn_p2"]
@@ -106,10 +106,10 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(len(comparisons), 1)
         self.assertRegex(comparisons[0], r"arith.cmpi uge, %\w+, %kvLen : index")
         self.assertIn("0xFF800000 : f32", text)
-        self.assertLess(text.index("friskgraph.mask"), text.index("friskgraph.online_softmax"))
-        addition = next(line for line in text.splitlines() if "friskgraph.add " in line)
+        self.assertLess(text.index("weftgraph.mask"), text.index("weftgraph.online_softmax"))
+        addition = next(line for line in text.splitlines() if "weftgraph.add " in line)
         masked_scores = addition.strip().split(" = ")[0]
-        self.assertIn(f"friskgraph.online_softmax {masked_scores},", text)
+        self.assertIn(f"weftgraph.online_softmax {masked_scores},", text)
 
     def test_scalar_types_and_constants(self):
         for dtype in ("f16", "bf16", "f32", "f64"):
@@ -147,7 +147,7 @@ class LanguageTests(unittest.TestCase):
         """).text
         self.assertIn("transA = true, transB = true", text)
         self.assertIn("tensor<1x16xf32>", text)
-        self.assertIn("friskgraph.matmul", text)
+        self.assertIn("weftgraph.matmul", text)
 
     def test_dynamic_dimensions_and_shape_queries(self):
         module = self.compile("""
@@ -160,9 +160,9 @@ class LanguageTests(unittest.TestCase):
                 fr.store(A, x, starts=(0, 0), mask=mask)
         """)
         self.assertEqual(module.launch_config(N=9)["gridDims"], [3, 1, 1])
-        self.assertNotIn("frisk.seq_len_args", module.text)
+        self.assertNotIn("weft.seq_len_args", module.text)
         self.assertIn("memref<?x8xf32, 1>", module.text)
-        self.assertIn("friskgraph.dim_args = {N = 1 : i64}", module.text)
+        self.assertIn("weftgraph.dim_args = {N = 1 : i64}", module.text)
 
     def test_all_gpu_builtin_forms(self):
         text = self.compile("""
@@ -209,9 +209,9 @@ class LanguageTests(unittest.TestCase):
                 fr.store(A, value, starts=(0, 0))
                 scalar = fr.if_value(cond, 0, fr.constant(1.0, fr.f32))
         """).text
-        self.assertLess(text.index("scf.if"), text.index("friskgraph.load"))
-        self.assertLess(text.index("friskgraph.load"), text.index("} else {"))
-        self.assertLess(text.index("} else {"), text.index("friskgraph.full"))
+        self.assertLess(text.index("scf.if"), text.index("weftgraph.load"))
+        self.assertLess(text.index("weftgraph.load"), text.index("} else {"))
+        self.assertLess(text.index("} else {"), text.index("weftgraph.full"))
         # f32 is inferred from the other arm; a Python 0 is not made an index.
         self.assertIn("scf.yield", text)
 
@@ -235,32 +235,32 @@ class LanguageTests(unittest.TestCase):
     def test_loop_attributes_survive_graph_lowering(self):
         module = self.compile('''
             STAGES = 2
-            INNER_ATTRS = {"frisk.loopUnrollFull": True, "frisk.test_marker": None}
+            INNER_ATTRS = {"weft.loopUnrollFull": True, "weft.test_marker": None}
             @kernel_global()
             def test(N: fr.index):
                 init = fr.zeros((2, 3), fr.f32)
                 with fr.affine_for(0, N, iter_args=(init,), attrs={
-                        "frisk.pipeline_opt": STAGES,
-                        "frisk.buffer_slots": 3,
-                        "frisk.test_label": 'a"b',
-                        "frisk.test_order": [0, 1]}) as outer:
+                        "weft.pipeline_opt": STAGES,
+                        "weft.buffer_slots": 3,
+                        "weft.test_label": 'a"b',
+                        "weft.test_order": [0, 1]}) as outer:
                     with fr.affine_for(0, 2, attrs=INNER_ATTRS) as inner:
                         pass
                     fr.yield_(fr.add(outer.iter_args[0], 1.0))
         ''')
         texts = [module.text]
         if TOOL.is_file():
-            result = subprocess.run([str(TOOL), "--lower-frisk-graph", "--verify-each"],
+            result = subprocess.run([str(TOOL), "--lower-weft-graph", "--verify-each"],
                                     input=module.text, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             texts.append(result.stdout)
         for text in texts:
-            for attribute in ("frisk.pipeline_opt = 2 : i64", "frisk.buffer_slots = 3 : i64",
-                              "frisk.loopUnrollFull = true", "frisk.test_marker",
-                              'frisk.test_label = "a\\22b"',
-                              "frisk.test_order = array<i64: 0, 1>"):
+            for attribute in ("weft.pipeline_opt = 2 : i64", "weft.buffer_slots = 3 : i64",
+                              "weft.loopUnrollFull = true", "weft.test_marker",
+                              'weft.test_label = "a\\22b"',
+                              "weft.test_order = array<i64: 0, 1>"):
                 self.assertIn(attribute, text)
-            self.assertEqual(text.count("frisk.pipeline_opt ="), 1)
+            self.assertEqual(text.count("weft.pipeline_opt ="), 1)
 
     @unittest.skipUnless(TOOL.is_file() and PIPELINE_TOOL.is_file(), "build GraphIR and pipeline tools")
     def test_loop_pipeline_opt_reaches_backend(self):
@@ -270,27 +270,27 @@ class LanguageTests(unittest.TestCase):
                      B: fr.global_mem((64, 16), fr.f16)):
                 initial = fr.zeros((16, 16), fr.f32)
                 with fr.affine_for(0, 64, step=16, iter_args=(initial,),
-                                   attrs={"frisk.pipeline_opt": 2}) as loop:
+                                   attrs={"weft.pipeline_opt": 2}) as loop:
                     a = fr.load(A, starts=(0, loop.iv), shape=(16, 16))
                     b = fr.load(B, starts=(loop.iv, 0), shape=(16, 16))
                     fr.yield_(fr.gemm(a, b, loop.iter_args[0]))
         ''')
-        block = subprocess.run([str(TOOL), "--lower-frisk-graph", "--verify-each"],
+        block = subprocess.run([str(TOOL), "--lower-weft-graph", "--verify-each"],
                                input=graph.text, text=True, capture_output=True, timeout=60)
         self.assertEqual(block.returncode, 0, block.stderr)
-        result = subprocess.run([str(PIPELINE_TOOL), "--frisk-multiversion-buffer",
-                                 "--frisk-auto-pipeline", "--verify-each"],
+        result = subprocess.run([str(PIPELINE_TOOL), "--weft-multiversion-buffer",
+                                 "--weft-auto-pipeline", "--verify-each"],
                                 input=block.stdout, text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pipeline.scheduled", result.stdout)
         self.assertIn("pipeline.slots = 2 : i64", result.stdout)
-        self.assertEqual(result.stdout.count("frisk.alloc_buffer"), 4)
-        self.assertNotIn("frisk.pipeline_opt", result.stdout)
+        self.assertEqual(result.stdout.count("weft.alloc_buffer"), 4)
+        self.assertNotIn("weft.pipeline_opt", result.stdout)
 
     def test_loop_unit_hint_and_no_implicit_hint(self):
         for attrs, expected in (("None", None), ("{}", None),
-                                ('{"frisk.pipeline_opt": None}', "frisk.pipeline_opt}"),
-                                ('{"frisk.pipeline_opt": 1}', "frisk.pipeline_opt = 1 : i64")):
+                                ('{"weft.pipeline_opt": None}', "weft.pipeline_opt}"),
+                                ('{"weft.pipeline_opt": 1}', "weft.pipeline_opt = 1 : i64")):
             with self.subTest(attrs=attrs):
                 text = self.compile(f'''
                     @kernel_global()
@@ -299,26 +299,26 @@ class LanguageTests(unittest.TestCase):
                             pass
                 ''').text
                 if expected is None:
-                    self.assertNotIn("frisk.pipeline_opt", text)
+                    self.assertNotIn("weft.pipeline_opt", text)
                 else:
                     self.assertIn(expected, text)
 
     def test_invalid_loop_attributes(self):
         cases = [
-            ('{"frisk.pipeline_opt": N}', "positive i64"),
-            ('{"frisk.pipeline_opt": True}', "positive i64"),
-            ('{"frisk.pipeline_opt": 0}', "positive i64"),
-            ('{"frisk.pipeline_opt": -1}', "positive i64"),
-            ('{"frisk.pipeline_opt": 9223372036854775808}', "positive i64"),
-            ('{"frisk.buffer_slots": None}', "positive i64"),
-            ('{"frisk.pipeline_opt": 2, "frisk.pipeline_hint": 2}', "only one"),
-            ('{"frisk.pipeline_opt": 2, "frisk.pipeline_opt": 3}', "duplicate"),
+            ('{"weft.pipeline_opt": N}', "positive i64"),
+            ('{"weft.pipeline_opt": True}', "positive i64"),
+            ('{"weft.pipeline_opt": 0}', "positive i64"),
+            ('{"weft.pipeline_opt": -1}', "positive i64"),
+            ('{"weft.pipeline_opt": 9223372036854775808}', "positive i64"),
+            ('{"weft.buffer_slots": None}', "positive i64"),
+            ('{"weft.pipeline_opt": 2, "weft.pipeline_hint": 2}', "only one"),
+            ('{"weft.pipeline_opt": 2, "weft.pipeline_opt": 3}', "duplicate"),
             ('{1: 2}', "names must be strings"),
             ('{"pipeline_opt": 2}', "dialect-qualified"),
-            ('{"frisk.bad} return": 2}', "dialect-qualified"),
-            ('{"frisk.test": N}', "compile-time"),
-            ('{"frisk.test": [N]}', "compile-time"),
-            ('{"frisk.test": 9223372036854775808}', "compile-time"),
+            ('{"weft.bad} return": 2}', "dialect-qualified"),
+            ('{"weft.test": N}', "compile-time"),
+            ('{"weft.test": [N]}', "compile-time"),
+            ('{"weft.test": 9223372036854775808}', "compile-time"),
             ('{**{}}', "dictionary expansion"),
             ('[]', "compile-time dictionary"),
         ]
@@ -343,7 +343,7 @@ class LanguageTests(unittest.TestCase):
         """).text
         self.assertIn("arith.cmpi slt", text)
         self.assertIn("arith.cmpi uge", text)
-        self.assertIn("friskgraph.mask_yield", text)
+        self.assertIn("weftgraph.mask_yield", text)
 
     def test_explicit_shared_storage(self):
         text = self.compile("""
@@ -464,11 +464,11 @@ class LanguageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only stage='graph_ir'"):
             fr.compile(kernel, stage="block_ir")
         with self.assertRaisesRegex(fr.GraphVerificationError, "cannot run"):
-            fr.compile(kernel, tool="/nonexistent/frisk-graph-opt")
+            fr.compile(kernel, tool="/nonexistent/weft-graph-opt")
         with self.assertRaisesRegex(RuntimeError, "only valid inside"):
             fr.zeros((4, 8), fr.f32)
 
-    @unittest.skipUnless(TOOL.is_file(), "build FriskGraphOpt for CLI integration")
+    @unittest.skipUnless(TOOL.is_file(), "build WeftGraphOpt for CLI integration")
     def test_cli_outputs(self):
         source, _ = self.source("""
             N = fr.dim("N")
@@ -480,7 +480,7 @@ class LanguageTests(unittest.TestCase):
         ast_path = Path(self.directory.name) / "output.ast.txt"
         launch = Path(self.directory.name) / "launch.json"
         result = subprocess.run(
-            [sys.executable, "-m", "frisk.language", str(source), "--kernel", "test",
+            [sys.executable, "-m", "weft.language", str(source), "--kernel", "test",
              "-o", str(output), "--dump-ast", str(ast_path),
              "--dim", "N=9", "--launch-config", str(launch)],
             capture_output=True, text=True, timeout=30)

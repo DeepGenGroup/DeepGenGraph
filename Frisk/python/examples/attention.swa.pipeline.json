@@ -70,7 +70,7 @@
     "dump-llvm-passes": 0
   },
   "environment": {
-    "FRISK_GM_TO_SHM_MODE": "async",
-    "FRISK_GM_TO_SHM_ALIGNMENT": "16"
+    "WEFT_GM_TO_SHM_MODE": "async",
+    "WEFT_GM_TO_SHM_ALIGNMENT": "16"
   }
 }

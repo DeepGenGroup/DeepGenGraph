@@ -69,7 +69,7 @@ class AttentionShapeTests(unittest.TestCase):
         ir, shape = generate_ir(source, 64, 32, 32, "legacy")
         self.assertEqual(shape, (1, 32, 4096, 128))
         kernel = ir.split("  deepgengraph.kernel", 1)[1]
-        self.assertIn("frisk.attention_tiles = array<i64: 32, 32>", kernel)
+        self.assertIn("weft.attention_tiles = array<i64: 32, 32>", kernel)
         self.assertIn("iter_args(%accO = %outZero, %accL = %rowZero)", kernel)
         self.assertIn("tensor<64x128xf32>", kernel)
         self.assertEqual(kernel.count("deepgengraph.precise_dot_op"), 2)
@@ -78,7 +78,7 @@ class AttentionShapeTests(unittest.TestCase):
         partial, shape = generate_ir(source, 64, 32, h=4)
         self.assertEqual(shape, (1, 4, 4096, 128))
         self.assertIn("grid = [1, 4, 64]", partial)
-        self.assertNotIn("frisk.attention_tiles", partial)
+        self.assertNotIn("weft.attention_tiles", partial)
 
     def test_explicit_launch_layouts(self):
         # Include S == D: layout and semantic role cannot be inferred from
@@ -87,11 +87,11 @@ class AttentionShapeTests(unittest.TestCase):
             ir, _ = generate_ir(TEMPLATE.read_text(), 64, 32,
                                 b=2, h=3, s=sequence, d=64)
             kernel = ir.split("  deepgengraph.kernel", 1)[1]
-            layouts = re.search(r"frisk.arg_layouts = \[(.*?)\], frisk.arg_roles", kernel)[1]
+            layouts = re.search(r"weft.arg_layouts = \[(.*?)\], weft.arg_roles", kernel)[1]
             normal = f"strided<[{3*sequence*64}, {sequence*64}, 64, 1]>"
             key = f"strided<[{3*sequence*64}, {sequence*64}, 1, 64]>"
             self.assertEqual(layouts, f"{normal}, {key}, {normal}, {normal}")
-            self.assertIn('frisk.arg_roles = ["q", "k", "v", ""]', kernel)
+            self.assertIn('weft.arg_roles = ["q", "k", "v", ""]', kernel)
 
     def test_cli(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -120,12 +120,12 @@ class AttentionShapeTests(unittest.TestCase):
                                     b=2, h=3, s=s, causal=causal)
                 kernel = ir.split("  deepgengraph.kernel", 1)[1]
                 self.assertIn(f"grid = [2, 3, {(s + 63) // 64}]", kernel)
-                self.assertIn("frisk.checked_global_io", kernel)
+                self.assertIn("weft.checked_global_io", kernel)
                 self.assertIn("%pastEnd = arith.cmpi uge, %ki, %cS", kernel)
                 self.assertIn("scf.if %invalid" if causal else "scf.if %pastEnd", kernel)
                 self.assertIn("to %keyEnd" if causal else "to %cS", kernel)
         aligned, _ = generate_ir(TEMPLATE.read_text(), 64, 32, s=256, causal=False)
-        self.assertNotIn("frisk.checked_global_io", aligned)
+        self.assertNotIn("weft.checked_global_io", aligned)
         self.assertNotIn("deepgengraph.mask ", aligned)
 
 

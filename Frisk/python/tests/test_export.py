@@ -1,4 +1,4 @@
-"""Portable runners must work without Frisk, torch, HIP or a compiler at export."""
+"""Portable runners must work without Weft, torch, HIP or a compiler at export."""
 import ast
 from contextlib import contextmanager
 import json
@@ -10,8 +10,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from frisk import KernelMetadata, parse_and_get_ast
-from frisk.export import export_attention_runner
+from weft import KernelMetadata, parse_and_get_ast
+from weft.export import export_attention_runner
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
@@ -54,7 +54,7 @@ class ExportTests(unittest.TestCase):
                 for node in ast.walk(ast.parse(self.output.read_text())):
                     if isinstance(node, ast.ImportFrom):
                         self.assertEqual(node.level, 0)
-                        self.assertFalse(node.module.startswith('frisk'))
+                        self.assertFalse(node.module.startswith('weft'))
                 self.assertTrue((self.directory / 'GenHsaco.sh').is_file())
 
     def test_reordered_signature_and_standalone_launcher_binding(self):

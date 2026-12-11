@@ -20,7 +20,7 @@ def fixture(chains=2, steps=8, warp=False, views=False, distinct=False):
         for k in range(steps):
             packet = f'{c}_{k}' if distinct else str(k)
             if c == 0 or distinct:
-                lines += [f'%r{packet} = frisk.lds_load %sm[%idx] {{alignment = 8 : i64, byte_offset = {(c*steps+k)*8} : i64}} : memref<4096xf16, 3> -> vector<4xf16>']
+                lines += [f'%r{packet} = weft.lds_load %sm[%idx] {{alignment = 8 : i64, byte_offset = {(c*steps+k)*8} : i64}} : memref<4096xf16, 3> -> vector<4xf16>']
                 if views:
                     for j in range(4):
                         lines += [f'%x{packet}_{j} = vector.extract %r{packet}[{j}] : f16 from vector<4xf16>']
@@ -29,7 +29,7 @@ def fixture(chains=2, steps=8, warp=False, views=False, distinct=False):
             prev = '%seed' if k == 0 else f'%s{c}_{k-1}'
             tag = f'test.id = "{c}:{k}"'
             if warp:
-                lines += [f'%s{c}_{k} = frisk.warp_mma_rr %a, {b}, {prev} {{inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", inst_constraints = "=v,v,v,0", {tag}}} : vector<4xf16>, vector<4xf16>, {vt} -> {vt}']
+                lines += [f'%s{c}_{k} = weft.warp_mma_rr %a, {b}, {prev} {{inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", inst_constraints = "=v,v,v,0", {tag}}} : vector<4xf16>, vector<4xf16>, {vt} -> {vt}']
             else:
                 lines += [f'%s{c}_{k} = llvm.inline_asm has_side_effects convergent {{{tag}}} "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", "=v,v,v,0" %a, {b}, {prev} : (vector<4xf16>, vector<4xf16>, {vt}) -> {vt}']
             if c == 0 and k == 0:
@@ -55,7 +55,7 @@ def main():
         return p.stdout if ok else p.stderr
 
     def transform(source, width=2, guards=2, words=32, mode='qk'):
-        return run(source, f'--frisk-thread-interleave-{mode}=width={width} guard-group={guards} prefetch-words={words}')
+        return run(source, f'--weft-thread-interleave-{mode}=width={width} guard-group={guards} prefetch-words={words}')
 
     for warp in (False, True):
         for views in (False, True):
@@ -70,12 +70,12 @@ def main():
                                 for k in range(8) for c in range(g, g+w)]
                     assert ids(out) == expected
                     count = 0 if not width or not guards else 32 if guards == -1 else (16+guards-1)//guards
-                    assert out.count('frisk.sched_barrier') == count
+                    assert out.count('weft.sched_barrier') == count
                     if width:
                         first = out.index('test.id')
-                        assert 'frisk.lds_load' not in out[first:], 'late K packet'
+                        assert 'weft.lds_load' not in out[first:], 'late K packet'
                         if guards > 0:
-                            chunks = out.split('frisk.sched_barrier')
+                            chunks = out.split('weft.sched_barrier')
                             assert [len(ids(x)) for x in chunks[:-1]] == [
                                 min(guards, 16-i) for i in range(0, 16, guards)]
                     assert out.count('gpu.barrier') == 2
@@ -84,7 +84,7 @@ def main():
                     assert transform(out, width, guards) == out, 'replay changed schedule'
                     cleaned = run(out, '--canonicalize', '--cse')
                     assert ids(cleaned) == expected
-                    assert cleaned.count('frisk.sched_barrier') == count
+                    assert cleaned.count('weft.sched_barrier') == count
                     cases += 1
 
     # More than one pair, different packet sets, full vs partial guard groups.
@@ -96,7 +96,7 @@ def main():
                 assert result_graph(out) == result_graph(run(source))
                 assert ids(out) == [f'{c}:{k}' for g in range(0, 4, width)
                                     for k in range(3) for c in range(g, g+width)]
-                assert out.count('frisk.sched_barrier') == (0 if not guards else (12+guards-1)//guards)
+                assert out.count('weft.sched_barrier') == (0 if not guards else (12+guards-1)//guards)
                 assert transform(out, width, guards, mode=mode) == out
                 cases += 1
 
@@ -110,7 +110,7 @@ def main():
             '// boundary', '%g = arith.constant 0 : i32\nllvm.call @llvm.amdgcn.sched.barrier(%g) : (i32) -> ()'),
         'nested control': base.replace('// boundary', 'scf.if %mask {\nscf.yield\n}'),
         'weak alignment': base.replace('alignment = 8', 'alignment = 4'),
-        'protected pair': base.replace('byte_offset = 8 : i64', 'byte_offset = 8 : i64, frisk.k_lds_pair = 0 : i64'),
+        'protected pair': base.replace('byte_offset = 8 : i64', 'byte_offset = 8 : i64, weft.k_lds_pair = 0 : i64'),
         'bad asm': base.replace('"=v,v,v,0"', '"=v,v,v,0,~{memory}"'),
         'single chain': fixture(chains=1),
         'single step': fixture(steps=1),
@@ -124,18 +124,18 @@ def main():
         line.replace('%a, %r0, %seed', '%a, %r0, %s0_7') if 'test.id = "1:0"' in line else line
         for line in base.splitlines())
     async_base = base.replace('%idx: index)',
-        '%idx: index, %global: memref<64x64xf16, 1>, %stage: memref<64x64xf16, 3>, %task: !frisk.async_task)')
+        '%idx: index, %global: memref<64x64xf16, 1>, %stage: memref<64x64xf16, 3>, %task: !weft.async_task)')
     bad['DMA issue'] = async_base.replace('// boundary',
-        '%newtask = frisk.async_copy_gm_to_shm %global to %stage : memref<64x64xf16, 1>, memref<64x64xf16, 3> -> !frisk.async_task')
+        '%newtask = weft.async_copy_gm_to_shm %global to %stage : memref<64x64xf16, 1>, memref<64x64xf16, 3> -> !weft.async_task')
     bad['readiness wait'] = async_base.replace('// boundary',
-        'frisk.wait_buffer_ready %task : !frisk.async_task')
+        'weft.wait_buffer_ready %task : !weft.async_task')
     bad['mixed packet view'] = fixture(views=True).replace(
         '%b1 = vector.from_elements %x1_0', '%b1 = vector.from_elements %x0_0')
     # Address depends on an earlier MMA: moving the read above it is illegal.
     bad['dependent address'] = base.replace('// boundary',
         '%lane = vector.extract %s0_0[0] : f32 from vector<4xf32>\n'
         '%int = arith.fptosi %lane : f32 to i32\n%addr = arith.index_cast %int : i32 to index').replace(
-        '%r1 = frisk.lds_load %sm[%idx]', '%r1 = frisk.lds_load %sm[%addr]')
+        '%r1 = weft.lds_load %sm[%idx]', '%r1 = weft.lds_load %sm[%addr]')
     for name, source in bad.items():
         try:
             assert transform(source) == run(source)
@@ -148,10 +148,10 @@ def main():
     assert len(ids(transform(base, words=16))) == 16
     for mode in ('pv', 'qk'):
         for guards in (-2, 33):
-            assert 'guard-group' in run(base, f'--frisk-thread-interleave-{mode}=width=2 guard-group={guards}', ok=False)
+            assert 'guard-group' in run(base, f'--weft-thread-interleave-{mode}=width=2 guard-group={guards}', ok=False)
             cases += 1
     for width in (-1, 3, 8):
-        run(base, f'--frisk-thread-interleave-qk=width={width}', ok=False)
+        run(base, f'--weft-thread-interleave-qk=width={width}', ok=False)
         cases += 1
 
     # Source kinds do not accidentally match each other's regions.
@@ -171,7 +171,7 @@ def main():
                                 str(tmp/'kernel.ll'), '-o', str(tmp/'kernel.o3.ll')], capture_output=True, text=True)
             assert p.returncode == 0, p.stderr
             optimized = (tmp/'kernel.o3.ll').read_text()
-            assert optimized.count('call void @llvm.amdgcn.sched.barrier(i32 1030)') == out.count('frisk.sched_barrier')
+            assert optimized.count('call void @llvm.amdgcn.sched.barrier(i32 1030)') == out.count('weft.sched_barrier')
             if guards:
                 assert 'memory(inaccessiblemem: readwrite)' in optimized
             cases += 1

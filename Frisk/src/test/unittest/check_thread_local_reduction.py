@@ -12,7 +12,7 @@ import tempfile
 
 TOOL = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'build/test/ThreadTilingTest'
 LLVM = Path('/data2/xsl/install/bin')
-PASS = '--frisk-thread-local-reduction'
+PASS = '--weft-thread-local-reduction'
 
 
 def run(command, source):
@@ -43,7 +43,7 @@ def fixture(n=32, op='addf', flags='', tagged=True, gap=-1, escape=-1,
         if late:
             lines.append(f'%v{i} = arith.negf {value} : {ty}')
             value = f'%v{i}'
-        mark = '{frisk.try_multichain}' if tagged and i != gap else ''
+        mark = '{weft.try_multichain}' if tagged and i != gap else ''
         lhs, rhs = (value, prev) if right and i % 2 else (prev, value)
         lines.append(f'%s{i} = arith.{op} {lhs}, {rhs} {flags} {mark} : {ty}')
         prev = f'%s{i}'
@@ -84,12 +84,12 @@ for op, flags in [('addf', 'reassoc,nsz'), ('mulf', 'reassoc,nsz'),
         options = f'approximate=false chains={chains} min-inputs={max(16, 2 * chains)}'
         source = fixture(n=n, op=op, flags=f'fastmath<{flags}>', right=True, late=True)
         result = transform(source, options)
-        assert 'frisk.local_reduction' in result and 'frisk.try_multichain' not in result
+        assert 'weft.local_reduction' in result and 'weft.try_multichain' not in result
         assert result.count('arith.' + op) == n - 1
         if op in ('minimumf', 'maximumf'):
             assert result.count('fastmath<nnan>') == n - 1
             assert 'fastmath<nsz>' not in result
-            assert result.count('arith.select') == 1 and 'frisk.nan_guard' in result
+            assert result.count('arith.select') == 1 and 'weft.nan_guard' in result
             assert result.count('arith.cmpf ord') == (n + 1) // 2
             assert result.count('llvm.freeze') == n
         else:
@@ -103,13 +103,13 @@ for op, seed in [('addf', '0.0'), ('mulf', '1.0'),
                   ('maximumf', '0xFF800000'), ('minimumf', '0x7F800000')]:
     result = transform(fixture(op=op, seed=seed))
     assert result.count('arith.' + op) == 32
-    assert result.count('frisk.local_reduction') == 32
+    assert result.count('weft.local_reduction') == 32
     assert transform(result) == result
 
 # A branching tree is not flattened. Shared values bound the spine, but a long
 # tail can still be split without losing the escaped intermediate result.
 tree = fixture(n=16).replace('return %s15 : f32',
-    '%tree = arith.addf %s15, %s15 {frisk.try_multichain} : f32\nreturn %tree : f32')
+    '%tree = arith.addf %s15, %s15 {weft.try_multichain} : f32\nreturn %tree : f32')
 assert transform(tree).count('arith.addf') == 16
 assert transform(fixture(n=48, escape=16)).count('arith.addf') == 47
 
@@ -121,22 +121,22 @@ for options in ('chains=1', 'chains=17', 'chains=8 min-inputs=15', 'ops=bad'):
 # Exercise the real producer: attributes survive fragment lowering/unrolling,
 # while the cross-lane combines remain unmarked and outside the rewritten chain.
 fragment = '''
-!src = !frisk.fragment<vector<1x32xf32>, {}>
-!dst = !frisk.fragment<vector<1xf32>, {}>
+!src = !weft.fragment<vector<1x32xf32>, {}>
+!dst = !weft.fragment<vector<1xf32>, {}>
 func.func @fragment(%v: vector<1x32xf32>) -> vector<1xf32> {
-  %f = frisk.pack_frag %v : vector<1x32xf32> -> !src
-  %r = frisk.reduce_frag "add" %f {dim = 1 : i64, lane_extent = 4 : i64,
+  %f = weft.pack_frag %v : vector<1x32xf32> -> !src
+  %r = weft.reduce_frag "add" %f {dim = 1 : i64, lane_extent = 4 : i64,
       lane_stride = 1 : i64, warp_threads = 64 : i64, reduction_width = 4 : i64,
       output_fragment_shape = array<i64: 1>} : !src -> !dst
-  %u = frisk.unpack_frag %r : !dst -> vector<1xf32>
+  %u = weft.unpack_frag %r : !dst -> vector<1xf32>
   return %u : vector<1xf32>
 }'''
-lowered = run([TOOL, '--convert-fragment-to-thread', '--lower-frisk-fragments',
+lowered = run([TOOL, '--convert-fragment-to-thread', '--lower-weft-fragments',
                '--ir-deep-optimize', '--canonicalize'], fragment)
-assert 'frisk.try_multichain' in lowered and lowered.count('gpu.shuffle') == 2
+assert 'weft.try_multichain' in lowered and lowered.count('gpu.shuffle') == 2
 result = transform(lowered)
-assert 'frisk.local_reduction' in result and result.count('gpu.shuffle') == 2
-assert sum('arith.addf' in line and 'frisk.local_reduction' not in line
+assert 'weft.local_reduction' in result and result.count('gpu.shuffle') == 2
+assert sum('arith.addf' in line and 'weft.local_reduction' not in line
            for line in result.splitlines()) == 2
 
 # Compile actual transformed scalar functions and execute exact finite inputs.

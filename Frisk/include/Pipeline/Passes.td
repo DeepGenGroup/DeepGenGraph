@@ -3,17 +3,17 @@
 
 include "mlir/Pass/PassBase.td"
 
-def SimplifyLoopControl : Pass<"frisk-simplify-loop-control", "::mlir::func::FuncOp"> {
+def SimplifyLoopControl : Pass<"weft-simplify-loop-control", "::mlir::func::FuncOp"> {
   let summary = "Specialize bounded static loops and fold their control/address expressions";
   let constructor = "mlir::pipeline::createSimplifyLoopControlPass()";
   let description = [{
     Fully unroll small affine/scf loops with proven constant signed bounds,
     then canonicalize guards, selectors and index calculations. By default
-    only pipeline.scheduled or frisk.simplify_loop loops are considered.
+    only pipeline.scheduled or weft.simplify_loop loops are considered.
     This has no attention-specific dimensions or buffer names. Dynamic,
     unsigned, wrapping and over-budget loops are left rolled.
     Run after thread mapping and before physical packing/shared-storage reuse
-    in the Frisk pipeline, so layout inference still sees the rolled carriers.
+    in the Weft pipeline, so layout inference still sees the rolled carriers.
   }];
   let options = [
     Option<"maxTripCount", "max-trip-count", "uint64_t", "8",
@@ -29,21 +29,21 @@ def SimplifyLoopControl : Pass<"frisk-simplify-loop-control", "::mlir::func::Fun
   ];
 }
 
-def PreparePipeline : Pass<"frisk-prepare-pipeline", "::mlir::func::FuncOp"> {
+def PreparePipeline : Pass<"weft-prepare-pipeline", "::mlir::func::FuncOp"> {
   let summary = "Expose bounded marked inner loops before storage and scheduling";
   let constructor = "mlir::pipeline::createPreparePipelinePass()";
   let dependentDialects = [
-    "::mlir::frisk::FriskDialect", "::mlir::affine::AffineDialect",
+    "::mlir::weft::WeftDialect", "::mlir::affine::AffineDialect",
     "::mlir::arith::ArithDialect", "::mlir::scf::SCFDialect"
   ];
 }
 
-def MultiVersionBuffer : Pass<"frisk-multiversion-buffer", "::mlir::func::FuncOp"> {
+def MultiVersionBuffer : Pass<"weft-multiversion-buffer", "::mlir::func::FuncOp"> {
   let summary = "Rotate shared buffer versions while retaining the original loop schedule";
   let constructor = "mlir::pipeline::createMultiVersionBufferPass()";
   let description = [{
-    Process loops carrying frisk.pipeline_opt = N, frisk.buffer_slots = N,
-    or the legacy frisk.pipeline_hint = N. A unit pipeline hint means 2 stages;
+    Process loops carrying weft.pipeline_opt = N, weft.buffer_slots = N,
+    or the legacy weft.pipeline_hint = N. A unit pipeline hint means 2 stages;
     a stage count of 1 leaves automatic pipelining disabled.
     Establish owned buffer families, version accesses and reader release.
     AutoPipeline may subsequently consume these storage contracts.
@@ -60,13 +60,13 @@ def MultiVersionBuffer : Pass<"frisk-multiversion-buffer", "::mlir::func::FuncOp
            "Declare reusable opening-DMA storage across iterations">
   ];
   let dependentDialects = [
-    "::mlir::frisk::FriskDialect", "::mlir::affine::AffineDialect",
+    "::mlir::weft::WeftDialect", "::mlir::affine::AffineDialect",
     "::mlir::arith::ArithDialect", "::mlir::scf::SCFDialect",
     "::mlir::memref::MemRefDialect"
   ];
 }
 
-def AutoPipeline : Pass<"frisk-auto-pipeline", "::mlir::func::FuncOp"> {
+def AutoPipeline : Pass<"weft-auto-pipeline", "::mlir::func::FuncOp"> {
   let summary = "Prefetch global tiles into rotating shared buffers on hinted loops";
   let description = [{
     Consume MultiVersionBuffer's storage contracts and schedule marked loops.
@@ -76,7 +76,7 @@ def AutoPipeline : Pass<"frisk-auto-pipeline", "::mlir::func::FuncOp"> {
     unproven dependencies retain the serial storage result with a remark.
     double-buffer and cross-iteration consume independent storage declarations
     and record only issue/dependency relations for late physical validation.
-    Run frisk-prepare-pipeline explicitly before storage to expose marked loops.
+    Run weft-prepare-pipeline explicitly before storage to expose marked loops.
   }];
   let constructor = "mlir::pipeline::createAutoPipelinePass()";
   let options = [
@@ -88,14 +88,14 @@ def AutoPipeline : Pass<"frisk-auto-pipeline", "::mlir::func::FuncOp"> {
            "Plan next-iteration opening DMA at the final matrix stream">
   ];
   let dependentDialects = [
-    "::mlir::frisk::FriskDialect", "::mlir::affine::AffineDialect",
+    "::mlir::weft::WeftDialect", "::mlir::affine::AffineDialect",
     "::mlir::arith::ArithDialect", "::mlir::scf::SCFDialect",
     "::mlir::memref::MemRefDialect"
   ];
 }
 
-def PipelineSchedule : Pass<"frisk-pipeline-schedule", "::mlir::func::FuncOp"> {
-  let summary = "把带 pipeline.stage/pipeline.order 标注的 frisk 循环排成软件流水线";
+def PipelineSchedule : Pass<"weft-pipeline-schedule", "::mlir::func::FuncOp"> {
+  let summary = "把带 pipeline.stage/pipeline.order 标注的 weft 循环排成软件流水线";
   let description = [{
     参考 tilelang 的 T.Pipelined(stage = [...], order = [...]) 思路，按 FA3 的
     prologue / steady / epilogue 结构，对 func 中唯一一个被标注的 affine.for
@@ -114,7 +114,7 @@ def PipelineSchedule : Pass<"frisk-pipeline-schedule", "::mlir::func::FuncOp"> {
   let constructor = "mlir::pipeline::createPipelineSchedulePass()";
 
   let dependentDialects = [
-    "::mlir::frisk::FriskDialect",
+    "::mlir::weft::WeftDialect",
     "::mlir::affine::AffineDialect",
     "::mlir::arith::ArithDialect",
     "::mlir::scf::SCFDialect",

@@ -16,7 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
-from Frisk.generate_attention_ir import TEMPLATE, generate_ir
+from Weft.generate_attention_ir import TEMPLATE, generate_ir
 from check_attention_llvm_numerics import LLVMWorkgroupModel
 
 
@@ -65,9 +65,9 @@ def check(text, s, bm, d, b, h, causal, *, zero_qk=False):
 def check_store_mask(tool, directory, block_ir, reference_llvm):
     """Data validity can end before physical capacity, independently per IO."""
     store = next(line for line in block_ir.splitlines()
-                 if 'frisk.copy' in line and 'to %arg3 ' in line)
+                 if 'weft.copy' in line and 'to %arg3 ' in line)
     mask = re.search(r' mask (%[\w]+)', store)[1]
-    pattern = rf'({re.escape(mask)} = frisk.mem_mask\([^,]+, [^,]+, )[^,]+(, [^)]+\))'
+    pattern = rf'({re.escape(mask)} = weft.mem_mask\([^,]+, [^,]+, )[^,]+(, [^)]+\))'
     source, count = re.subn(pattern, r'\g<1>%store_limit\2', block_ir)
     assert count == 1
     source = source.replace(f'    {mask} =',
@@ -77,7 +77,7 @@ def check_store_mask(tool, directory, block_ir, reference_llvm):
     inp.write_text(source)
     with log.open('w') as stream:
         result = subprocess.run([str(tool.resolve()), f'--input={inp}',
-            '--input-ir=frisk.block_ir', f'--output={out}', '--math=mmac', '--llvm-opt=0',
+            '--input-ir=weft.block_ir', f'--output={out}', '--math=mmac', '--llvm-opt=0',
             '--threads=128', '--block-warps=2,1', '--wmma-layout=3.2',
             '--fuse-mask-add=0', '--uniform-masks=0'], cwd=directory,
             stdout=stream, stderr=subprocess.STDOUT, timeout=180)
@@ -95,7 +95,7 @@ def check_store_mask(tool, directory, block_ir, reference_llvm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mytest', nargs='?', type=Path,
-                        default=ROOT / 'Frisk/build/src/FriskExe')
+                        default=ROOT / 'Frisk/build/bin/WeftExe')
     parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='attention-tails-') as tmp:
@@ -116,7 +116,7 @@ def main():
                 # Complete tiles may use DMA behind a workgroup-uniform guard;
                 # the tail arm must preserve checked accesses and zero fill.
                 tail = bool(s % bm or s % bn)
-                env = {**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async' if tail else 'legacy'}
+                env = {**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async' if tail else 'legacy'}
                 command = [str(args.mytest.resolve()), f'--input={inp}', f'--output={out}',
                     '--math=mmac', '--llvm-opt=0', '--threads=128', '--block-warps=2,1',
                     '--wmma-layout=3.2', '--fuse-mask-add=0', '--uniform-masks=0']
@@ -127,14 +127,14 @@ def main():
                 assert result.returncode == 0, diagnostics[-6000:]
                 assert not re.search(r'error:|Assertion .*failed|LLVM ERROR', diagnostics)
                 text = out.read_text()
-                block = diagnostics.split('---------- after createConvertFriskToBasePass ---------', 1)[1]
+                block = diagnostics.split('---------- after createConvertWeftToBasePass ---------', 1)[1]
                 block = block[:block.index('\n}\n') + 3]
-                assert block.count('frisk.mem_mask') == (4 if tail else 0), block
-                assert 'frisk.checked_global_io' not in block
+                assert block.count('weft.mem_mask') == (4 if tail else 0), block
+                assert 'weft.checked_global_io' not in block
                 assert block.count(' mask %') == (4 if tail else 0), block
                 assert block.count(' other %') == (3 if tail else 0), block
                 if tail:
-                    assert 'frisk.checked_global_io_lowered' in diagnostics
+                    assert 'weft.checked_global_io_lowered' in diagnostics
                 error = check(text, s, bm, d, b, h, causal)
                 print('PASS LLVM tail bounds, numerics and untouched output:', name, f'max_abs_error={error:.6g}', flush=True)
                 if s in (1, 33, 65):

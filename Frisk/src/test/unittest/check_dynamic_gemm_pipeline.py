@@ -24,7 +24,7 @@ def check(artifacts):
     assert 'pipeline-loops-versioned=1' in log
     assert 'pipeline.slots = 2 : i64' in log
     assert 'pipeline.prefetch_distance = 1 : i64' in log
-    assert 'frisk.dynamic_stride_alignment = 16 : i64' in log
+    assert 'weft.dynamic_stride_alignment = 16 : i64' in log
     assert 'buffer_load_dwordx4' in text
     assert 's_waitcnt vmcnt(0)' in text
     assert 'call void @llvm.amdgcn.global.load.async.lds' not in text

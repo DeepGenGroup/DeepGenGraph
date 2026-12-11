@@ -5,15 +5,15 @@ add_subdirectory(Dialect)
 add_subdirectory(Pipeline) 
 add_subdirectory(test) 
 
-get_property(frisk_libs GLOBAL PROPERTY FRISK_LIBS)
+get_property(weft_libs GLOBAL PROPERTY WEFT_LIBS)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_executable(FriskExe main.cpp)
-llvm_update_compile_flags(FriskExe)
-target_link_libraries(FriskExe PRIVATE
+add_executable(WeftExe main.cpp)
+llvm_update_compile_flags(WeftExe)
+target_link_libraries(WeftExe PRIVATE
     ${dialect_libs}
     ${conversion_libs}
     ${extension_libs}
-    ${frisk_libs}
+    ${weft_libs}
     MLIRRegisterAllDialects
     MLIRRegisterAllExtensions
 
@@ -34,5 +34,5 @@ target_link_libraries(FriskExe PRIVATE
 
     DeepgengraphIR
     DeepgengraphTritonIR
-    FriskIR
+    WeftIR
 )

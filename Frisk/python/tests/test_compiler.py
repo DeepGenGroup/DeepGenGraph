@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from frisk import (CompiledKernel, PipelineConfig, ast_to_graphir, autotune,
+from weft import (CompiledKernel, PipelineConfig, ast_to_graphir, autotune,
                    compile_candidates, parse_and_get_ast)
-from frisk import compiler
+from weft import compiler
 
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/mha_attention_causal_dynshape.py'
 
@@ -54,7 +54,7 @@ class StagedCompilerTests(unittest.TestCase):
             ast_to_graphir(parsed, output_dir=self.directory)
         parsed.ast.body = [ast.copy_location(ast.Pass(), parsed.ast.body[0])]
         compiled = ast_to_graphir(parsed, output_dir=self.directory)
-        self.assertNotIn('friskgraph.gemm', compiled.graph_ir.read_text())
+        self.assertNotIn('weftgraph.gemm', compiled.graph_ir.read_text())
         reopened = CompiledKernel.load(compiled.directory)
         self.assertIsNone(reopened.module)
         self.assertEqual(reopened.metadata, compiled.metadata)
@@ -64,7 +64,7 @@ class StagedCompilerTests(unittest.TestCase):
     def test_pipeline_json_and_rebuild_failure_invalidates_artifacts(self):
         path = self.directory / 'pipeline.json'
         path.write_text(json.dumps({'options': {'math': 'approx', 'qk-tile': 64},
-                                    'environment': {'FRISK_GM_TO_SHM_MODE': 'async'}}))
+                                    'environment': {'WEFT_GM_TO_SHM_MODE': 'async'}}))
         compiled = self.graph()
         with patch.object(compiler, '_invoke', side_effect=self.invoke):
             compiler.graphir_to_llvmir(compiled, compiler=self.tool, pipeline=path)
@@ -72,7 +72,7 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertIn('--qk-tile=64', flags)
         self.assertIn('--math=approx', flags)
         self.assertNotIn('--math=strict', flags)
-        self.assertEqual(env['FRISK_GM_TO_SHM_MODE'], 'async')
+        self.assertEqual(env['WEFT_GM_TO_SHM_MODE'], 'async')
         with patch.object(compiler, '_invoke', side_effect=compiler.KernelBuildError('failed')):
             with self.assertRaises(compiler.KernelBuildError):
                 compiler.graphir_to_llvmir(compiled, compiler=self.tool)
@@ -83,7 +83,7 @@ class StagedCompilerTests(unittest.TestCase):
 
     def test_direct_compile_and_relocated_bundle_resume_without_frontend(self):
         with patch.object(compiler, '_invoke', side_effect=self.invoke), \
-             patch('frisk.runtime._torch', side_effect=AssertionError('compile imported torch')):
+             patch('weft.runtime._torch', side_effect=AssertionError('compile imported torch')):
             llvm = self.kernel[dict(stage='compile', compiler=self.tool, output_dir=self.directory)]()
         self.assertIsInstance(llvm, Path)
         compiled = CompiledKernel.load(llvm.parent)
@@ -104,7 +104,7 @@ class StagedCompilerTests(unittest.TestCase):
             self.assertEqual(reopened.llvm_ir, moved / 'kernel.ll')
             self.commands.clear()
             with patch.object(compiler, '_invoke', side_effect=self.invoke), \
-                 patch.object(compiler, 'graphir_to_llvmir', side_effect=AssertionError('FriskExe')):
+                 patch.object(compiler, 'graphir_to_llvmir', side_effect=AssertionError('WeftExe')):
                 compiler.llvmir_to_binary(reopened, codegen=self.tool)
             self.assertEqual(len(self.commands), 1)
             self.assertEqual(self.commands[0][0][0], 'bash')
@@ -114,11 +114,11 @@ class StagedCompilerTests(unittest.TestCase):
         for options in ({'stage': 'invalid'}, {'stage': 'run'},
                         {'stage': 'compile', 'hsaco': 'ignored.hsaco'}):
             with self.subTest(options=options), self.assertRaises(ValueError), \
-                 patch('frisk.compile_kernel', side_effect=AssertionError('must not compile')):
+                 patch('weft.compile_kernel', side_effect=AssertionError('must not compile')):
                 self.kernel(**options)
         compiled = self.graph()
         compiled.skip_reasons.append('toolchain unavailable')
-        with patch('frisk.compile_kernel', return_value=compiled), \
+        with patch('weft.compile_kernel', return_value=compiled), \
              self.assertRaisesRegex(compiler.KernelBuildError, 'toolchain unavailable'):
             self.kernel(stage='compile-run')
 
@@ -132,7 +132,7 @@ class StagedCompilerTests(unittest.TestCase):
 
     def test_bracket_options_are_independent_and_do_not_compile_until_called(self):
         options = dict(stage='compile', compiler=self.tool, output_dir=self.directory)
-        with patch('frisk.compile_kernel', side_effect=AssertionError('eager compilation')):
+        with patch('weft.compile_kernel', side_effect=AssertionError('eager compilation')):
             invoke = self.kernel[options]
             run = self.kernel[dict(stage='run', hsacopath='missing.hsaco')]
         options['stage'] = 'run'
@@ -166,49 +166,49 @@ class StagedCompilerTests(unittest.TestCase):
         # Import already happened, and even bracket configuration precedes the
         # environment change: resolution must happen when compiling.
         invoke = self.kernel[dict(stage='compile', output_dir=self.directory)]
-        with patch.dict(os.environ, FRISK_EXE_PATH=str(self.tool)), \
+        with patch.dict(os.environ, WEFT_EXE_PATH=str(self.tool)), \
              patch.object(compiler, '_invoke', side_effect=self.invoke):
             invoke()
             self.assertEqual(self.commands[-1][0][0], self.tool)
-            invoke(env={'FRISK_EXE_PATH': str(alternate)})
+            invoke(env={'WEFT_EXE_PATH': str(alternate)})
             self.assertEqual(self.commands[-1][0][0], alternate)
             self.kernel(stage='compile', compiler=alternate, output_dir=self.directory)
             self.assertEqual(self.commands[-1][0][0], alternate)
-        with patch.dict(os.environ, FRISK_EXE_PATH=str(self.directory / 'missing')), \
+        with patch.dict(os.environ, WEFT_EXE_PATH=str(self.directory / 'missing')), \
              patch.object(compiler, '_invoke') as backend:
-            with self.assertRaisesRegex(compiler.KernelBuildError, 'FRISK_EXE_PATH'):
+            with self.assertRaisesRegex(compiler.KernelBuildError, 'WEFT_EXE_PATH'):
                 invoke()
             backend.assert_not_called()  # No silent fallback from an invalid override.
 
     def test_compiler_discovery_prefers_build_bin_then_legacy_then_path(self):
-        preferred = self.directory / 'build/bin/FriskExe'
-        legacy = self.directory / 'build/src/FriskExe'
-        on_path = self.directory / 'tools/FriskExe'
+        preferred = self.directory / 'build/bin/WeftExe'
+        legacy = self.directory / 'build/src/WeftExe'
+        on_path = self.directory / 'tools/WeftExe'
         for path in (preferred, legacy, on_path):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#!/bin/sh\nexit 0\n')
             path.chmod(0o755)
         with patch.object(compiler, 'DEFAULT_COMPILER', preferred), \
              patch.object(compiler, 'LEGACY_COMPILER', legacy):
-            env = {'FRISK_EXE_PATH': '', 'PATH': str(on_path.parent)}
+            env = {'WEFT_EXE_PATH': '', 'PATH': str(on_path.parent)}
             self.assertEqual(compiler._resolve_compiler(env=env), preferred)
             preferred.unlink()
             self.assertEqual(compiler._resolve_compiler(env=env), legacy)
             legacy.unlink()
             self.assertEqual(compiler._resolve_compiler(env=env), on_path)
-        self.assertEqual(compiler._resolve_compiler('~/build/bin/FriskExe'),
-                         Path.home() / 'build/bin/FriskExe')
+        self.assertEqual(compiler._resolve_compiler('~/build/bin/WeftExe'),
+                         Path.home() / 'build/bin/WeftExe')
 
     def test_copied_frontend_compiles_without_a_repository(self):
         python_root = self.directory / 'frontend/python'
-        shutil.copytree(EXAMPLE.parents[1] / 'frisk', python_root / 'frisk',
+        shutil.copytree(EXAMPLE.parents[1] / 'weft', python_root / 'weft',
                         ignore=shutil.ignore_patterns('__pycache__'))
         examples = python_root / 'examples'
         examples.mkdir()
         shutil.copyfile(EXAMPLE, examples / EXAMPLE.name)
         shutil.copyfile(EXAMPLE.with_name('attention.causal.pipeline.json'),
                         examples / 'attention.causal.pipeline.json')
-        backend = self.directory / 'backend/build/bin/FriskExe'
+        backend = self.directory / 'backend/build/bin/WeftExe'
         backend.parent.mkdir(parents=True)
         backend.write_text(
             f'#!{sys.executable}\n'
@@ -221,12 +221,12 @@ class StagedCompilerTests(unittest.TestCase):
         work = self.directory / 'work'
         work.mkdir()
         env = {**os.environ, 'PYTHONPATH': str(python_root),
-               'FRISK_EXE_PATH': str(backend), 'FRISK_CODEGEN_PATH': str(codegen)}
+               'WEFT_EXE_PATH': str(backend), 'WEFT_CODEGEN_PATH': str(codegen)}
         result = subprocess.run(
             [sys.executable, str(examples / EXAMPLE.name), '--stage', 'compile'],
             cwd=work, env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        manifests = list((work / 'frisk-build').glob('*/build.json'))
+        manifests = list((work / 'weft-build').glob('*/build.json'))
         self.assertEqual(len(manifests), 1)
         manifest = json.loads(manifests[0].read_text())
         self.assertEqual(manifest['compiler'], str(backend))
@@ -239,10 +239,10 @@ class StagedCompilerTests(unittest.TestCase):
         compiled = self.graph()
         with patch.object(compiler, '_invoke', side_effect=self.invoke):
             compiler.graphir_to_llvmir(compiled, compiler=self.tool)
-            compiler.llvmir_to_binary(compiled, env={'FRISK_CODEGEN_PATH': str(script)})
+            compiler.llvmir_to_binary(compiled, env={'WEFT_CODEGEN_PATH': str(script)})
             self.assertEqual(self.commands[-1][0][1], script)
             compiler.llvmir_to_binary(compiled, codegen=self.tool,
-                                     env={'FRISK_CODEGEN_PATH': str(script)})
+                                     env={'WEFT_CODEGEN_PATH': str(script)})
             self.assertEqual(self.commands[-1][0][1], self.tool)
 
     def test_optional_toolchain_and_binary_failure(self):

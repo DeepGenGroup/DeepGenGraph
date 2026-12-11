@@ -4,15 +4,15 @@ from pathlib import Path
 import subprocess
 
 TOOL = Path(__file__).resolve().parents[2] / 'build/test/ThreadTilingTest'
-PASS = '--frisk-schedule-async-copies'
+PASS = '--weft-schedule-async-copies'
 
 
 def fixture(fragment=False, boundary='', schedule=''):
     def read(name, buffer):
         if fragment:
-            return (f'%{name} = frisk.load_frag %{buffer}[%zero] {{tile_type = vector<64xf32>}} : '
+            return (f'%{name} = weft.load_frag %{buffer}[%zero] {{tile_type = vector<64xf32>}} : '
                     'memref<64xf32, 3> -> '
-                    '!frisk.fragment<vector<2xf32>, {}>')
+                    '!weft.fragment<vector<2xf32>, {}>')
         return f'%{name} = memref.load %{buffer}[%zero] : memref<64xf32, 3>'
     return f'''module {{
 func.func @test(%src: memref<64xf32, 1>, %x: f32) -> f32
@@ -22,16 +22,16 @@ func.func @test(%src: memref<64xf32, 1>, %x: f32) -> f32
   %b = memref.alloc() : memref<64xf32, 3>
   %e = math.exp2 %x : f32
   {boundary}
-  %t0 = frisk.async_copy_gm_to_shm %src to %a
-    {{frisk.shared_pipeline_plan = array<i64: 0, 2, -1>}} :
-    memref<64xf32, 1>, memref<64xf32, 3> -> !frisk.async_task
-  frisk.wait_buffer_ready %t0 : !frisk.async_task
+  %t0 = weft.async_copy_gm_to_shm %src to %a
+    {{weft.shared_pipeline_plan = array<i64: 0, 2, -1>}} :
+    memref<64xf32, 1>, memref<64xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %t0 : !weft.async_task
   {read('r0', 'a')}
   %sum = arith.addf %e, %x : f32
-  %t1 = frisk.async_copy_gm_to_shm %src to %b
-    {{frisk.shared_pipeline_plan = array<i64: 1, 2, 0>}} :
-    memref<64xf32, 1>, memref<64xf32, 3> -> !frisk.async_task
-  frisk.wait_buffer_ready %t1 : !frisk.async_task
+  %t1 = weft.async_copy_gm_to_shm %src to %b
+    {{weft.shared_pipeline_plan = array<i64: 1, 2, 0>}} :
+    memref<64xf32, 1>, memref<64xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %t1 : !weft.async_task
   {read('r1', 'b')}
   return %sum : f32
 }}
@@ -55,7 +55,7 @@ def main():
         first = result.index('async_copy_gm_to_shm')
         compute = result.index('math.exp2')
         ready = result.index('wait_buffer_ready')
-        reader = result.index('frisk.load_frag' if fragment else 'memref.load')
+        reader = result.index('weft.load_frag' if fragment else 'memref.load')
         second = result.rindex('async_copy_gm_to_shm')
         assert first < compute < ready < reader < result.index('arith.addf') < second, result
         assert run(result) == result, 'head hoisting must be idempotent'

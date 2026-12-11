@@ -1,14 +1,14 @@
 //===- pipeline_schedule_test.cpp -----------------------------------------===//
 //
-// Structural test for the frisk-pipeline-schedule pass.
+// Structural test for the weft-pipeline-schedule pass.
 //
 // Usage:
-//   FriskPipelineTest <input.mlir> [--idempotence] [--bad-annotation]
+//   WeftPipelineTest <input.mlir> [--idempotence] [--bad-annotation]
 //                                    [--sync-check [base.mlir]]
 //
 //===----------------------------------------------------------------------===//
 
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "Pipeline/PipelineSchedule.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -49,7 +49,7 @@ void check(bool condition, const std::string &message) {
 // --- small helpers ---------------------------------------------------------
 
 int64_t slotOf(Value value) {
-  auto alloc = value.getDefiningOp<frisk::AllocBufferOp>();
+  auto alloc = value.getDefiningOp<weft::AllocBufferOp>();
   if (!alloc)
     return -1;
   auto attr = alloc->getAttrOfType<IntegerAttr>("pipeline_slot");
@@ -84,9 +84,9 @@ std::string slotsOf(Value handle) {
          std::to_string(slots.second) + " odd}";
 }
 
-/// The function argument a `frisk.copy` loads from (through a buffer_view).
-Value copySourceArgument(frisk::CopyOp copy) {
-  auto view = copy.getSrcMemRef().getDefiningOp<frisk::BufferViewOp>();
+/// The function argument a `weft.copy` loads from (through a buffer_view).
+Value copySourceArgument(weft::CopyOp copy) {
+  auto view = copy.getSrcMemRef().getDefiningOp<weft::BufferViewOp>();
   return view ? view.getSource() : Value();
 }
 
@@ -153,13 +153,13 @@ std::string firstLineDifference(StringRef lhs, StringRef rhs) {
   return "";
 }
 
-/// Looks for the IR the input was copied from, i.e. `test/test_friskBase*.mlir`
+/// Looks for the IR the input was copied from, i.e. `test/test_weftBase*.mlir`
 /// in one of the ancestors of the input file.  The debug snapshot of the
 /// attention kernel is the current base; the older snapshot is still looked up
 /// so the test keeps working if either of the two is renamed.
 std::string findBaseFile(StringRef inputPath) {
-  static const char *const names[] = {"test_friskBaseDebug.mlir",
-                                      "test_friskBase.mlir"};
+  static const char *const names[] = {"test_weftBaseDebug.mlir",
+                                      "test_weftBase.mlir"};
   llvm::SmallString<256> dir(llvm::sys::path::parent_path(inputPath));
   for (;;) {
     for (const char *name : names) {
@@ -215,19 +215,19 @@ void checkSyncedWithBase(MLIRContext &context, const std::string &path,
 }
 
 /// The gemm that computes QK (its A operand is the scaled Q buffer).
-frisk::GemmOp findQkGemm(Region &region) {
-  frisk::GemmOp result;
-  region.walk([&](frisk::GemmOp gemm) {
-    if (!result && gemm.getA().getDefiningOp<frisk::MulOp>())
+weft::GemmOp findQkGemm(Region &region) {
+  weft::GemmOp result;
+  region.walk([&](weft::GemmOp gemm) {
+    if (!result && gemm.getA().getDefiningOp<weft::MulOp>())
       result = gemm;
   });
   return result;
 }
 
 /// The gemm that computes PV: its A operand is a runtime selected P slot.
-frisk::GemmOp findPvGemm(Region &region) {
-  frisk::GemmOp result;
-  region.walk([&](frisk::GemmOp gemm) {
+weft::GemmOp findPvGemm(Region &region) {
+  weft::GemmOp result;
+  region.walk([&](weft::GemmOp gemm) {
     if (!result && gemm.getA().getDefiningOp<scf::IfOp>())
       result = gemm;
   });
@@ -235,34 +235,34 @@ frisk::GemmOp findPvGemm(Region &region) {
 }
 
 /// The PV gemm of the epilogue: the last PV gemm of the function.
-frisk::GemmOp findEpiloguePvGemm(func::FuncOp func) {
-  frisk::GemmOp result;
-  func.walk([&](frisk::GemmOp gemm) {
+weft::GemmOp findEpiloguePvGemm(func::FuncOp func) {
+  weft::GemmOp result;
+  func.walk([&](weft::GemmOp gemm) {
     if (gemm.getA().getDefiningOp<scf::IfOp>())
       result = gemm;
   });
   return result;
 }
 
-frisk::CopyOp findCopyFrom(Region &region, Value argument) {
-  frisk::CopyOp result;
-  region.walk([&](frisk::CopyOp copy) {
+weft::CopyOp findCopyFrom(Region &region, Value argument) {
+  weft::CopyOp result;
+  region.walk([&](weft::CopyOp copy) {
     if (!result && copySourceArgument(copy) == argument)
       result = copy;
   });
   return result;
 }
 
-/// The copy that lands the softmax result in a buffer slot.  The `frisk.exp2`
+/// The copy that lands the softmax result in a buffer slot.  The `weft.exp2`
 /// result does not reach the slot directly: this IR keeps the f32 softmax in
-/// shared memory first (`%qkme = frisk.copy %qkmeLocal to %qkmeShm`) and takes
+/// shared memory first (`%qkme = weft.copy %qkmeLocal to %qkmeShm`) and takes
 /// the f16 P tile from there, so the search follows the memrefs the exp2 leaves
 /// through and reports the copy that writes one of the selected slots.
-frisk::CopyOp findSlotWriteOfSoftmax(ArrayRef<Operation *> bodyOps) {
-  frisk::CopyOp result;
+weft::CopyOp findSlotWriteOfSoftmax(ArrayRef<Operation *> bodyOps) {
+  weft::CopyOp result;
   SmallVector<Value> worklist;
   for (Operation *op : bodyOps)
-    if (isa<frisk::Exp2Op>(op))
+    if (isa<weft::Exp2Op>(op))
       llvm::append_range(worklist, op->getResults());
   DenseSet<Value> visited;
   while (!worklist.empty()) {
@@ -270,7 +270,7 @@ frisk::CopyOp findSlotWriteOfSoftmax(ArrayRef<Operation *> bodyOps) {
     if (!visited.insert(value).second)
       continue;
     for (Operation *user : value.getUsers()) {
-      if (auto copy = dyn_cast<frisk::CopyOp>(user))
+      if (auto copy = dyn_cast<weft::CopyOp>(user))
         if (!result && copy.getDstMemRef().getDefiningOp<scf::IfOp>())
           result = copy;
       for (Value nested : user->getResults())
@@ -288,7 +288,7 @@ frisk::CopyOp findSlotWriteOfSoftmax(ArrayRef<Operation *> bodyOps) {
 struct InputFacts {
   unsigned loopBarriers = 0; ///< barriers inside the annotated loop
   unsigned tailBarriers = 0; ///< barriers after it, they stay in the epilogue
-  unsigned copies = 0;       ///< `frisk.copy` ops inside the annotated loop
+  unsigned copies = 0;       ///< `weft.copy` ops inside the annotated loop
   int64_t step = 0;          ///< step of the annotated loop
   AffineMap upperBound;      ///< upper bound of the annotated loop
 };
@@ -305,15 +305,15 @@ InputFacts measureInput(func::FuncOp func) {
 
   facts.upperBound = loop.getUpperBoundMap();
   facts.step = loop.getStepAsInt();
-  facts.loopBarriers = countIn<frisk::SyncThreadsInBlockOp>(loop.getRegion());
-  facts.copies = countIn<frisk::CopyOp>(loop.getRegion());
+  facts.loopBarriers = countIn<weft::SyncThreadsInBlockOp>(loop.getRegion());
+  facts.copies = countIn<weft::CopyOp>(loop.getRegion());
   bool afterLoop = false;
   for (Operation &op : func.getBody().front()) {
     if (&op == loop.getOperation()) {
       afterLoop = true;
       continue;
     }
-    if (afterLoop && isa<frisk::SyncThreadsInBlockOp>(&op))
+    if (afterLoop && isa<weft::SyncThreadsInBlockOp>(&op))
       ++facts.tailBarriers;
   }
   return facts;
@@ -332,29 +332,29 @@ void checkPrologue(func::FuncOp func, affine::AffineForOp scheduled,
 
   Value k = func.getArgument(2);
   Value v = func.getArgument(1);
-  SmallVector<frisk::CopyOp> kCopies;
-  SmallVector<frisk::CopyOp> vCopies;
-  SmallVector<frisk::CopyToRegOp> toReg;
+  SmallVector<weft::CopyOp> kCopies;
+  SmallVector<weft::CopyOp> vCopies;
+  SmallVector<weft::CopyToRegOp> toReg;
   for (Operation *op : prologue) {
     // The prologue guards the tiles that may not exist (tile 1 on a single
     // tile problem), so the copies can be nested in an `scf.if`.
     op->walk([&](Operation *nested) {
-      if (auto copy = dyn_cast<frisk::CopyOp>(nested)) {
+      if (auto copy = dyn_cast<weft::CopyOp>(nested)) {
         if (copySourceArgument(copy) == k)
           kCopies.push_back(copy);
         if (copySourceArgument(copy) == v)
           vCopies.push_back(copy);
       }
-      if (auto reg = dyn_cast<frisk::CopyToRegOp>(nested))
+      if (auto reg = dyn_cast<weft::CopyToRegOp>(nested))
         toReg.push_back(reg);
     });
   }
 
-  check(countOf<frisk::SyncThreadsInBlockOp>(prologue) ==
+  check(countOf<weft::SyncThreadsInBlockOp>(prologue) ==
             1 + facts.loopBarriers,
         "prologue has 1 inserted barrier plus the " +
             std::to_string(facts.loopBarriers) + " of its statements");
-  check(countOf<frisk::GemmOp>(prologue) == 1,
+  check(countOf<weft::GemmOp>(prologue) == 1,
         "prologue contains exactly one gemm (QK of tile 0)");
   check(kCopies.size() == 2, "prologue issues 2 K loads (tiles 0 and 1)");
   check(vCopies.size() == 1, "prologue issues 1 V load (tile 0)");
@@ -392,7 +392,7 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
 
   Block &body = *scheduled.getBody();
   SmallVector<Operation *> bodyOps = topLevelOps(body);
-  check(countOf<frisk::SyncThreadsInBlockOp>(bodyOps) == 1 + facts.loopBarriers,
+  check(countOf<weft::SyncThreadsInBlockOp>(bodyOps) == 1 + facts.loopBarriers,
         "steady body has 1 inserted barrier (top of the body) plus the " +
             std::to_string(facts.loopBarriers) + " of its statements");
 
@@ -414,11 +414,11 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
   check(selectors == 1 && selectedSlots == 6,
         "one scf.if selects the 6 slots of a steady step (3 buffers x 2 offsets)");
   check(guards == 1, "steady body guards the stage-0 statement (K load)");
-  check(countOf<frisk::GemmOp>(bodyOps) == 2,
+  check(countOf<weft::GemmOp>(bodyOps) == 2,
         "steady body has QK and PV gemms, each emitted once");
-  check(countOf<frisk::MaskOp>(bodyOps) == 1,
+  check(countOf<weft::MaskOp>(bodyOps) == 1,
         "steady body has the softmax, emitted once");
-  check(countIn<frisk::CopyOp>(scheduled.getRegion()) == facts.copies,
+  check(countIn<weft::CopyOp>(scheduled.getRegion()) == facts.copies,
         "steady body emits each of its " + std::to_string(facts.copies) +
             " copies once");
 
@@ -430,7 +430,7 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
         "steady body has the 4 statements, each emitted once");
   if (kCopy && vCopy && qk && pv) {
     for (auto copy : {kCopy, vCopy}) {
-      auto view = copy.getSrcMemRef().getDefiningOp<frisk::BufferViewOp>();
+      auto view = copy.getSrcMemRef().getDefiningOp<weft::BufferViewOp>();
       check(view && llvm::all_of(view.getIndices(), [](Value index) {
               return affine::isValidDim(index);
             }),
@@ -450,7 +450,7 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
           "PV (offset 0) reads P slot " + slotsOf(pv.getA()));
 
     // The softmax output must land in the other slot than the one PV reads.
-    frisk::CopyOp pCopy = findSlotWriteOfSoftmax(bodyOps);
+    weft::CopyOp pCopy = findSlotWriteOfSoftmax(bodyOps);
     check(pCopy != nullptr, "steady body writes the softmax result into a slot");
     if (pCopy)
       check(selectsSlots(pCopy.getDstMemRef(), 1, 0),
@@ -466,7 +466,7 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
         qkPos = index;
       if (op == pv.getOperation())
         pvPos = index;
-      if (isa<frisk::MaskOp>(op))
+      if (isa<weft::MaskOp>(op))
         maskPos = index;
     }
     check(qkPos < pvPos && pvPos < maskPos,
@@ -476,7 +476,7 @@ void checkSteadyLoop(func::FuncOp func, affine::AffineForOp scheduled,
 
 void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
                    const InputFacts &facts) {
-  frisk::DivOp div;
+  weft::DivOp div;
   bool afterLoop = false;
   for (Operation &op : func.getBody().front()) {
     if (&op == scheduled.getOperation()) {
@@ -484,13 +484,13 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
       continue;
     }
     if (afterLoop)
-      if (auto candidate = dyn_cast<frisk::DivOp>(op))
+      if (auto candidate = dyn_cast<weft::DivOp>(op))
         if (!div) {
           div = candidate;
           break;
         }
   }
-  check(div != nullptr, "the original `frisk.div` tail is still there");
+  check(div != nullptr, "the original `weft.div` tail is still there");
   if (!div)
     return;
 
@@ -499,7 +499,7 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
   for (Operation &op : func.getBody().front()) {
     if (&op == scheduled.getOperation())
       afterLoop = true;
-    if (afterLoop && isa<frisk::SyncThreadsInBlockOp>(&op))
+    if (afterLoop && isa<weft::SyncThreadsInBlockOp>(&op))
       ++barriers;
   }
   check(barriers == 1 + facts.tailBarriers,
@@ -519,7 +519,7 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
     if (!afterLoop)
       continue;
     op.walk([&](Operation *nested) {
-      copiesToReg += isa<frisk::CopyToRegOp>(nested);
+      copiesToReg += isa<weft::CopyToRegOp>(nested);
       if (auto ifOp = dyn_cast<scf::IfOp>(nested)) {
         if (ifOp.getNumResults() == 0)
           return;
@@ -532,7 +532,7 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
   check(selectors == 1 && selectedSlots == 2,
         "one scf.if selects the V and P slot of the peeled tile");
 
-  auto copyToReg = div.getLhs().getDefiningOp<frisk::CopyToRegOp>();
+  auto copyToReg = div.getLhs().getDefiningOp<weft::CopyToRegOp>();
   check(copyToReg != nullptr, "the divide consumes the epilogue result");
   check(div.getRhs() == scheduled.getResult(1),
         "the rowsum of the divide still comes from the scheduled loop");
@@ -549,7 +549,7 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
   if (!copyToReg)
     return;
 
-  auto add = copyToReg.getSrc().getDefiningOp<frisk::AddOp>();
+  auto add = copyToReg.getSrc().getDefiningOp<weft::AddOp>();
   check(add != nullptr && add->getOperand(0) == scheduled.getResult(0),
         "the peeled PV is accumulated into the steady state accumulator");
   if (add)
@@ -559,7 +559,7 @@ void checkEpilogue(func::FuncOp func, affine::AffineForOp scheduled,
 
 void checkSlots(func::FuncOp func) {
   llvm::DenseMap<int64_t, unsigned> histogram;
-  func.walk([&](frisk::AllocBufferOp alloc) {
+  func.walk([&](weft::AllocBufferOp alloc) {
     auto attr = alloc->getAttrOfType<IntegerAttr>("pipeline_slot");
     if (attr)
       ++histogram[attr.getInt()];
@@ -584,7 +584,7 @@ int main(int argc, char **argv) {
   registry.insert<affine::AffineDialect, arith::ArithDialect,
                   func::FuncDialect, gpu::GPUDialect, math::MathDialect,
                   memref::MemRefDialect, scf::SCFDialect, vector::VectorDialect,
-                  frisk::FriskDialect>();
+                  weft::WeftDialect>();
   MLIRContext context(registry);
 
   // `--sync-check` only compares the input with the frozen IR it was copied
@@ -593,7 +593,7 @@ int main(int argc, char **argv) {
   if (mode == "--sync-check") {
     std::string basePath = argc > 3 ? argv[3] : findBaseFile(path);
     if (basePath.empty()) {
-      llvm::errs() << "[FAIL] no test/test_friskBase*.mlir found above " << path
+      llvm::errs() << "[FAIL] no test/test_weftBase*.mlir found above " << path
                    << "; pass the base file explicitly\n";
       return 1;
     }
@@ -658,7 +658,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  llvm::outs() << "\n===== after frisk-pipeline-schedule =====\n";
+  llvm::outs() << "\n===== after weft-pipeline-schedule =====\n";
   module->print(llvm::outs());
   llvm::outs() << "\n";
 

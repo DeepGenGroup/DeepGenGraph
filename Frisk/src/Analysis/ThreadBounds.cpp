@@ -1,8 +1,8 @@
 #include "Analysis/ThreadBounds.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 
-std::optional<mlir::frisk::ThreadIdRange>
-mlir::frisk::getThreadIdRange(Operation *scope, gpu::Dimension dimension) {
+std::optional<mlir::weft::ThreadIdRange>
+mlir::weft::getThreadIdRange(Operation *scope, gpu::Dimension dimension) {
   while (scope && !isa<FunctionOpInterface>(scope))
     scope = scope->getParentOp();
   if (!scope) return std::nullopt;

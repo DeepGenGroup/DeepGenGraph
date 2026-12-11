@@ -6,10 +6,10 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "llvm/TargetParser/Triple.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace thread_schedule;
-constexpr StringLiteral Marker = "frisk.global_prefetch";
+constexpr StringLiteral Marker = "weft.global_prefetch";
 
 Value readBuffer(Operation *op) {
   if (auto load = dyn_cast<memref::LoadOp>(op)) return load.getMemref();
@@ -121,7 +121,7 @@ public:
   ThreadPrefetchGlobalPacketsPass(unsigned words = 8) { maxWords = words; }
   ThreadPrefetchGlobalPacketsPass(const ThreadPrefetchGlobalPacketsPass &other)
       : PassWrapper(other) {}
-  StringRef getArgument() const final { return "frisk-thread-prefetch-global-packets"; }
+  StringRef getArgument() const final { return "weft-thread-prefetch-global-packets"; }
   StringRef getDescription() const final {
     return "Hoist bounded ordinary global packets across exp2 before target lowering";
   }
@@ -148,4 +148,4 @@ private:
 std::unique_ptr<Pass> createThreadPrefetchGlobalPacketsPass(unsigned maxWords) {
   return std::make_unique<ThreadPrefetchGlobalPacketsPass>(maxWords);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

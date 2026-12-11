@@ -1,4 +1,4 @@
-add_frisk_library(DeepgengraphTritonIR
+add_weft_library(DeepgengraphTritonIR
   DeepgengraphTritonOps.cpp
   DeepgengraphTritonTypes.cpp
 

@@ -1,5 +1,5 @@
 // ===========================================================================
-// Pass: SimplifyLoopControl（frisk-simplify-loop-control）   优化汇总.py 第 9 项，fragment 阶段
+// Pass: SimplifyLoopControl（weft-simplify-loop-control）   优化汇总.py 第 9 项，fragment 阶段
 //
 // 作用：
 //   完全展开 trip count 很小的常量循环。展开后 iv 成为常量，rotating buffer 的选择、prefetch
@@ -15,7 +15,7 @@
 // 选项：
 //   maxTripCount    只展开 trip count 不超过它的循环，默认 8。
 //   maxExpandedOps  每个函数的展开总预算，防止代码膨胀，默认 2048。
-//   onlyMarked      只处理带 pipeline.scheduled 或 frisk.simplify_loop 标记的循环，默认 true。
+//   onlyMarked      只处理带 pipeline.scheduled 或 weft.simplify_loop 标记的循环，默认 true。
 // ===========================================================================
 // Specialize small static loops before shared storage planning. Constant induction
 // variables expose rotating-buffer selectors, prefetch guards and addresses
@@ -100,7 +100,7 @@ struct SimplifyLoopControl
       if (relevant(op.getDialectNamespace()))
         op.getCanonicalizationPatterns(patterns, &getContext());
     FrozenRewritePatternSet frozen(std::move(patterns),
-                                  frisk::unsafeVectorCanonicalizations());
+                                  weft::unsafeVectorCanonicalizations());
     return applyPatternsGreedily(getOperation(), frozen);
   }
 
@@ -114,7 +114,7 @@ struct SimplifyLoopControl
       getOperation().walk([&](Operation *op) {
         candidate |= isa<affine::AffineForOp, scf::ForOp>(op) &&
             (op->hasAttr("pipeline.scheduled") ||
-             op->hasAttr("frisk.simplify_loop"));
+             op->hasAttr("weft.simplify_loop"));
       });
       if (!candidate)
         return;
@@ -127,7 +127,7 @@ struct SimplifyLoopControl
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (isa<affine::AffineForOp, scf::ForOp>(op) &&
           (!onlyMarked || op->hasAttr("pipeline.scheduled") ||
-           op->hasAttr("frisk.simplify_loop")))
+           op->hasAttr("weft.simplify_loop")))
         loops.push_back(op);
     });
     // remaining：剩余的展开预算。bodySize 含循环 op 自身，用 count * bodySize 计费。

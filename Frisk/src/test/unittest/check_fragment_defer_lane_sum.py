@@ -11,7 +11,7 @@ from check_defer_lane_sum import Model
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'build/test/ThreadTilingTest'
 LLVM = Path('/data2/xsl/install/bin')
-PASS = '--frisk-fragment-defer-lane-sum='
+PASS = '--weft-fragment-defer-lane-sum='
 
 
 def run(command, source, ok=True):
@@ -31,14 +31,14 @@ def fixture(trips=7, loop='affine', nested=False, running_max=False,
     """Two rows; a four-lane reduction, including noncontiguous lane groups."""
     st = '!r' if typed else 'vector<2x1xf32>'
     lines = [
-        '!x = !frisk.fragment<vector<2x4xf32>, {}>',
-        '!r = !frisk.fragment<vector<2x1xf32>, {}>',
-        '!s = !frisk.fragment<vector<1x1xf32>, {}>',
+        '!x = !weft.fragment<vector<2x4xf32>, {}>',
+        '!r = !weft.fragment<vector<2x1xf32>, {}>',
+        '!s = !weft.fragment<vector<1x1xf32>, {}>',
         f'func.func @statistics() -> f32 attributes {{thread_num = {wave * 2} : i32 {attrs}}} {{',
         '%c0 = arith.constant 0 : index', '%c1 = arith.constant 1 : index',
         f'%end = arith.constant {trips} : index',
         f'%z = arith.constant dense<{initial}> : vector<2x1xf32>',
-        '%zf = frisk.pack_frag %z : vector<2x1xf32> -> !r',
+        '%zf = weft.pack_frag %z : vector<2x1xf32> -> !r',
         '%factor = arith.constant 0.5 : f32',
         '%tid = gpu.thread_id x', '%lane = arith.index_cast %tid : index to i32',
     ]
@@ -51,17 +51,17 @@ def fixture(trips=7, loop='affine', nested=False, running_max=False,
               '%seed = arith.xori %lane, %iter : i32',
               '%value = arith.uitofp %seed : i32 to f32',
               '%values = vector.broadcast %value : f32 to vector<2x4xf32>',
-              '%x = frisk.pack_frag %values : vector<2x4xf32> -> !x']
+              '%x = weft.pack_frag %values : vector<2x4xf32> -> !x']
     topology = (f'dim = 1 : i64, lane_extent = 4 : i64, lane_stride = {stride} : i64, '
                 f'warp_threads = {wave} : i64, reduction_width = 2 : i64, '
                 'output_fragment_shape = array<i64: 1, 1>')
     if running_max:
-        lines += [f'%max = frisk.reduce_frag "max" %x {{{topology}}} : !x -> !r',
-                  '%nextmax = frisk.elementwise_frag "max" %maximum, %max : (!r, !r) -> !r',
-                  '%delta = frisk.elementwise_frag "sub" %maximum, %nextmax : (!r, !r) -> !r',
-                  '%alpha = frisk.elementwise_frag "exp2" %delta : (!r) -> !r']
+        lines += [f'%max = weft.reduce_frag "max" %x {{{topology}}} : !x -> !r',
+                  '%nextmax = weft.elementwise_frag "max" %maximum, %max : (!r, !r) -> !r',
+                  '%delta = weft.elementwise_frag "sub" %maximum, %nextmax : (!r, !r) -> !r',
+                  '%alpha = weft.elementwise_frag "exp2" %delta : (!r) -> !r']
     elif factor == 'state':
-        lines += (['%alpha = frisk.pack_frag %state : vector<2x1xf32> -> !r'] if not typed else [])
+        lines += (['%alpha = weft.pack_frag %state : vector<2x1xf32> -> !r'] if not typed else [])
     else:
         scalar = '%value' if factor == 'lane' else '%factor'
         if factor == 'group':
@@ -71,38 +71,38 @@ def fixture(trips=7, loop='affine', nested=False, running_max=False,
                       '%small = arith.constant 0.015625 : f32',
                       '%groupalpha = arith.mulf %groupf, %small : f32']
             scalar = '%groupalpha'
-        lines += [f'%alpha = frisk.broadcast_frag {scalar} : f32 -> !r']
+        lines += [f'%alpha = weft.broadcast_frag {scalar} : f32 -> !r']
     alpha = '%state' if typed and factor == 'state' else '%alpha'
-    lines += [f'%sum = frisk.reduce_frag "add" %x {{{topology}}} : !x -> !r']
+    lines += [f'%sum = weft.reduce_frag "add" %x {{{topology}}} : !x -> !r']
     if nested:
         assert not typed
-        lines += ['%sumv = frisk.unpack_frag %sum : !r -> vector<2x1xf32>',
-                  '%av = frisk.unpack_frag %alpha : !r -> vector<2x1xf32>',
+        lines += ['%sumv = weft.unpack_frag %sum : !r -> vector<2x1xf32>',
+                  '%av = weft.unpack_frag %alpha : !r -> vector<2x1xf32>',
                   '%back = affine.for %row = 0 to 2 iter_args(%carrier = %z) -> vector<2x1xf32> {',
-                  '%old = frisk.extract_frag %state[%row, %c0] : vector<2x1xf32> -> !s',
-                  '%a = frisk.extract_frag %av[%row, %c0] : vector<2x1xf32> -> !s',
-                  '%s = frisk.extract_frag %sumv[%row, %c0] : vector<2x1xf32> -> !s',
-                  '%scaled = frisk.elementwise_frag "mul" %old, %a : (!s, !s) -> !s',
-                  '%update = frisk.elementwise_frag "add" %scaled, %s : (!s, !s) -> !s',
-                  '%inserted = frisk.insert_frag %update, %carrier[%row, %c0] : !s into vector<2x1xf32>',
+                  '%old = weft.extract_frag %state[%row, %c0] : vector<2x1xf32> -> !s',
+                  '%a = weft.extract_frag %av[%row, %c0] : vector<2x1xf32> -> !s',
+                  '%s = weft.extract_frag %sumv[%row, %c0] : vector<2x1xf32> -> !s',
+                  '%scaled = weft.elementwise_frag "mul" %old, %a : (!s, !s) -> !s',
+                  '%update = weft.elementwise_frag "add" %scaled, %s : (!s, !s) -> !s',
+                  '%inserted = weft.insert_frag %update, %carrier[%row, %c0] : !s into vector<2x1xf32>',
                   'affine.yield %inserted : vector<2x1xf32>',
-                  '} {frisk.fragment_loop}']
+                  '} {weft.fragment_loop}']
     else:
         if not typed:
-            lines += ['%old = frisk.pack_frag %state : vector<2x1xf32> -> !r']
-        lines += [f'%scaled = frisk.elementwise_frag "mul" {"%state" if typed else "%old"}, {alpha} : (!r, !r) -> !r',
-                  '%update = frisk.elementwise_frag "add" %scaled, %sum : (!r, !r) -> !r']
+            lines += ['%old = weft.pack_frag %state : vector<2x1xf32> -> !r']
+        lines += [f'%scaled = weft.elementwise_frag "mul" {"%state" if typed else "%old"}, {alpha} : (!r, !r) -> !r',
+                  '%update = weft.elementwise_frag "add" %scaled, %sum : (!r, !r) -> !r']
         if not typed:
-            lines += ['%back = frisk.unpack_frag %update : !r -> vector<2x1xf32>']
+            lines += ['%back = weft.unpack_frag %update : !r -> vector<2x1xf32>']
     if escape:
         assert not nested and not typed
         value = {'state': '%old', 'sum': '%sum', 'update': '%update'}[escape]
         lines += ['%mem = memref.alloca() : memref<2x1xf32>',
-                  f'frisk.store_frag {value}, %mem[%c0, %c0] {{tile_type = vector<2x1xf32>}} : !r, memref<2x1xf32>']
+                  f'weft.store_frag {value}, %mem[%c0, %c0] {{tile_type = vector<2x1xf32>}} : !r, memref<2x1xf32>']
     lines += [f'{loop}.yield {"%update" if typed else "%back"}'
               f'{", %nextmax" if running_max else ""} : {types}', '}']
     if typed:
-        lines += ['%outv = frisk.unpack_frag %result#0 : !r -> vector<2x1xf32>']
+        lines += ['%outv = weft.unpack_frag %result#0 : !r -> vector<2x1xf32>']
     result = '%outv' if typed else '%result#0'
     lines += [f'%r0 = vector.extract {result}[0, 0] : f32 from vector<2x1xf32>',
               f'%r1 = vector.extract {result}[1, 0] : f32 from vector<2x1xf32>',
@@ -119,7 +119,7 @@ class Execution(Model):
 def lower(source):
     source = source.replace('thread_num =', 'test.thread_num =')
     thread = run([TOOL, '--verify-each', '--convert-fragment-to-thread',
-                  '--lower-frisk-fragments', '--ir-deep-optimize=reorder-after-unroll=false'], source)
+                  '--lower-weft-fragments', '--ir-deep-optimize=reorder-after-unroll=false'], source)
     lowered = run([TOOL, '--test-async-to-llvm'], thread)
     ll = run([LLVM / 'mlir-translate', '--mlir-to-llvmir'], lowered)
     run([LLVM / 'opt', '-passes=default<O3>,verify', '-disable-output'], ll)
@@ -153,14 +153,14 @@ def main():
                 f'%bound = affine.{operation} affine_map<()[s0, s1] -> (s0, s1)>()'
                 f'[{operand}, %end]\n%result:1 = affine.for %iv = 0 to %bound')
             result = transform(source)
-            assert ('frisk.lane_reduce_frag' in result) == accepted, (operation, operand)
+            assert ('weft.lane_reduce_frag' in result) == accepted, (operation, operand)
             assert transform(result) == result
     partial = fixture().replace('thread_num = 128', 'thread_num = 96')
     assert transform(partial) == run([TOOL], partial)
-    loaded = fixture().replace('%alpha = frisk.broadcast_frag %factor',
+    loaded = fixture().replace('%alpha = weft.broadcast_frag %factor',
         '%mem = memref.alloca() : memref<1xf32>\n'
         '%unknown = memref.load %mem[%c0] : memref<1xf32>\n'
-        '%alpha = frisk.broadcast_frag %unknown')
+        '%alpha = weft.broadcast_frag %unknown')
     assert transform(loaded) == run([TOOL], loaded)
     opaque = fixture().replace('%sum =', 'func.call @opaque() : () -> ()\n%sum =')
     opaque = 'func.func private @opaque()\n' + opaque
@@ -169,8 +169,8 @@ def main():
     # deferral in the whole function. Unknown effects inside remain rejected.
     checked_io = '''
     %buffer = memref.alloca() : memref<1x1xf32>
-    %valid = frisk.mem_mask(%tid, %c0, %c1, %c1) : tensor<1x1xi1>
-    frisk.masked_io(%buffer, %valid, %c0, %c0) : (memref<1x1xf32>, tensor<1x1xi1>, index, index) -> () {
+    %valid = weft.mem_mask(%tid, %c0, %c1, %c1) : tensor<1x1xi1>
+    weft.masked_io(%buffer, %valid, %c0, %c0) : (memref<1x1xf32>, tensor<1x1xi1>, index, index) -> () {
       memref.store %factor, %buffer[%c0, %c0] : memref<1x1xf32>
     }
     '''
@@ -179,7 +179,7 @@ def main():
         assert anchor in source
         guarded = source.replace(anchor, checked_io + anchor, 1)
         result = transform(guarded)
-        assert 'frisk.lane_reduce_frag' in result
+        assert 'weft.lane_reduce_frag' in result
         assert transform(result) == result
         bad = guarded.replace('memref.store %factor', 'func.call @opaque() : () -> ()\nmemref.store %factor')
         bad = 'func.func private @opaque()\n' + bad
@@ -188,19 +188,19 @@ def main():
 
     # Unweighted sums and ordinary block barriers do not prevent the rewrite.
     unweighted = fixture().replace(
-        '%scaled = frisk.elementwise_frag "mul" %old, %alpha : (!r, !r) -> !r', '').replace(
+        '%scaled = weft.elementwise_frag "mul" %old, %alpha : (!r, !r) -> !r', '').replace(
         '"add" %scaled, %sum', '"add" %old, %sum')
-    for barrier in ('', 'frisk.sync_threads_in_block', 'gpu.barrier'):
+    for barrier in ('', 'weft.sync_threads_in_block', 'gpu.barrier'):
         result = transform(unweighted.replace('%sum =', barrier + '\n%sum ='))
-        assert 'frisk.lane_reduce_frag' in result
-        assert 'frisk.defer_analysis_origin' not in result
+        assert 'weft.lane_reduce_frag' in result
+        assert 'weft.defer_analysis_origin' not in result
 
     pairs = 0
     for kw in (dict(), dict(nested=True), dict(typed=True), dict(loop='scf'),
                dict(running_max=True), dict(nested=True, running_max=True), dict(factor='group')):
         source = fixture(**kw)
         result = transform(source)
-        assert result.count('frisk.lane_reduce_frag') == 1, (kw, result)
+        assert result.count('weft.lane_reduce_frag') == 1, (kw, result)
         assert re.search(r'reduce_frag "add"[^\n]*lane_extent = 1 ', result)
         assert transform(result) == result
         # The proof copy's specialization must not change the scheduled loops.
@@ -222,14 +222,14 @@ def main():
     for wave, stride in ((32, 1), (64, 16)):
         source = fixture(wave=wave, stride=stride)
         result = transform(source, f'approximate=true wave-size={wave}')
-        assert 'frisk.lane_reduce_frag' in result
+        assert 'weft.lane_reduce_frag' in result
         lowered = run([TOOL, '--verify-each', '--convert-fragment-to-thread'], result)
-        assert 'frisk.lane_reduce_frag' not in lowered
+        assert 'weft.lane_reduce_frag' not in lowered
         assert lowered.count('gpu.shuffle') == 4
     result = run([TOOL, '--verify-each', '--pass-pipeline=builtin.module('
-                  'frisk-fragment-scheduling{defer-lane-sum=true wave-size=64 '
+                  'weft-fragment-scheduling{defer-lane-sum=true wave-size=64 '
                   'heuristic-scheduling=true})'], fixture(nested=True))
-    assert 'frisk.lane_reduce_frag' in result
+    assert 'weft.lane_reduce_frag' in result
     result = transform(fixture())
     invalid = result.replace('lane_extent = 4', 'lane_extent = 3')
     assert 'invalid lane sum topology' in run([TOOL], invalid, ok=False)

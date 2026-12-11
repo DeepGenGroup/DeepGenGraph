@@ -15,13 +15,13 @@ func.func @reduce(%x: f32, %y: f32) -> f32 attributes {thread_num = 64 : i32} {
   %one = arith.constant 1 : i32
   %wave = arith.constant 64 : i32
   %result = affine.for %i = 0 to 8 iter_args(%acc = %zero) -> f32 {
-    %a = arith.addf %x, %y {frisk.try_multichain} : f32
-    %b = arith.addf %a, %y {frisk.try_multichain} : f32
-    %c = arith.addf %b, %y {frisk.try_multichain} : f32
-    %d = arith.addf %c, %y {frisk.try_multichain} : f32
+    %a = arith.addf %x, %y {weft.try_multichain} : f32
+    %b = arith.addf %a, %y {weft.try_multichain} : f32
+    %c = arith.addf %b, %y {weft.try_multichain} : f32
+    %d = arith.addf %c, %y {weft.try_multichain} : f32
     %peer, %valid = gpu.shuffle xor %d, %one, %wave : f32
     %sum = arith.addf %d, %peer : f32
-    %next = arith.addf %acc, %sum {frisk.try_multichain} : f32
+    %next = arith.addf %acc, %sum {weft.try_multichain} : f32
     affine.yield %next : f32
   }
   return %result : f32
@@ -43,35 +43,35 @@ def check(local, lane, ops='add', wave=64, source=SOURCE, *, fastmath=False, int
     local_options = f'chains=2 min-inputs=4 ops={ops}'
     stages = []
     if local != 'off':
-        stages.append('--frisk-thread-local-reduction=' +
+        stages.append('--weft-thread-local-reduction=' +
                       f'approximate={str(local == "approx").lower()} {local_options}')
     if lane != 'off':
-        stages.append('--frisk-thread-defer-lane-sum=' +
+        stages.append('--weft-thread-defer-lane-sum=' +
                       f'approximate={str(lane == "approx").lower()} wave-size={wave}')
     expected = run(*stages, source=source)
     marked = not integer and ops == 'add' and (local == 'approx' or local == 'legal' and fastmath)
-    assert expected.count('frisk.local_reduction') == (8 if marked else 0), expected
+    assert expected.count('weft.local_reduction') == (8 if marked else 0), expected
     deferred = wave == 64 and (lane == 'approx' or lane == 'legal' and integer)
     assert expected.count('gpu.shuffle') == 2
     for body in expected.split('func.func ')[1:]:
         assert ('gpu.shuffle' in body.split('affine.yield')[0]) != deferred, body
     if marked and deferred:
         assert expected != run(*reversed(stages), source=source), 'fixture must distinguish stage order'
-    combined = ('--frisk-thread-reductions=' +
+    combined = ('--weft-thread-reductions=' +
                 f'local-reduce={local} defer-lane-sum={lane} {local_options} wave-size={wave}')
     assert run(combined, source=source) == expected, combined
     return combined
 
 
 if __name__ == '__main__':
-    assert run('--frisk-thread-reductions') == run()
+    assert run('--weft-thread-reductions') == run()
     for local in ('off', 'legal', 'approx'):
         for lane in ('off', 'legal', 'approx'):
             check(local, lane)
     check('approx', 'approx', ops='max')
     check('approx', 'approx', wave=32)
     check('legal', 'legal', fastmath=True,
-          source=SOURCE.replace('{frisk.try_multichain}', 'fastmath<reassoc,nsz> {frisk.try_multichain}'))
+          source=SOURCE.replace('{weft.try_multichain}', 'fastmath<reassoc,nsz> {weft.try_multichain}'))
     check('legal', 'legal', integer=True,
           source=SOURCE.replace('f32', 'i32').replace('0.0', '0').replace('arith.addf', 'arith.addi'))
     enabled = check('approx', 'approx')

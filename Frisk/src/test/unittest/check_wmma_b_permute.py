@@ -24,7 +24,7 @@ def run(directory, name, source, mode, *extra):
     # matrix reads replace that boundary and are executed by the matrix-load
     # and exported LLVM numerical tests; retain the ordinary-read control here.
     p = subprocess.run([str(TOOL), str(src),
-                        '--convert-friskbase-to-thread=matrix-loads=false wmma-layout=' + mode,
+                        '--convert-weftbase-to-thread=matrix-loads=false wmma-layout=' + mode,
                         *extra, '--verify-each', '-o', str(dst)],
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, name + '\n' + p.stderr[-6000:]
@@ -35,14 +35,14 @@ def gemm(m, n, k, threads, chain=True):
     a, b, c = f'memref<{m}x{k}xf16, 3>', f'memref<{k}x{n}xf16, 3>', f'memref<{m}x{n}xf32>'
     p, v, o = f'memref<{m}x{n}xf16, 3>', f'memref<{n}x64xf16, 3>', f'memref<{m}x64xf32>'
     args, results = (f', %v: {v}', f'({c}, {o})') if chain else ('', c)
-    suffix = f'''%p = frisk.cast %c : {c} -> {p}
-      %o_init = frisk.zero : {o}
-      %o = frisk.gemm(%p, %v, %o_init) {{transA = false, transB = false}} : {p}, {v}, {o} -> {o}
+    suffix = f'''%p = weft.cast %c : {c} -> {p}
+      %o_init = weft.zero : {o}
+      %o = weft.gemm(%p, %v, %o_init) {{transA = false, transB = false}} : {p}, {v}, {o} -> {o}
       return %c, %o : {c}, {o}''' if chain else f'return %c : {c}'
     return f'''func.func @gemm(%a: {a}, %b: {b}{args}) -> {results}
       attributes {{thread_num = {threads} : i32}} {{
-      %c_init = frisk.zero : {c}
-      %c = frisk.gemm(%a, %b, %c_init) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}
+      %c_init = weft.zero : {c}
+      %c = weft.gemm(%a, %b, %c_init) {{transA = false, transB = false}} : {a}, {b}, {c} -> {c}
       {suffix}
     }}'''
 
@@ -82,9 +82,9 @@ class Layout:
 
 def execute_mmac(ir, m, n, k, threads):
     lines = ir.splitlines()
-    a_line = next(s for s in lines if 'frisk.to_threadTile %arg0 ' in s)
-    b_line = next(s for s in lines if 'frisk.to_threadTile %arg1 ' in s)
-    c_line = next(s for s in lines if 'frisk.from_threadTile' in s)
+    a_line = next(s for s in lines if 'weft.to_threadTile %arg0 ' in s)
+    b_line = next(s for s in lines if 'weft.to_threadTile %arg1 ' in s)
+    c_line = next(s for s in lines if 'weft.from_threadTile' in s)
     assert 'logical_transform' not in a_line
     assert 'logical_transform' in b_line and 'logical_transform' in c_line
     la, lb, lc = [Layout(s, ir) for s in (a_line, b_line, c_line)]
@@ -123,8 +123,8 @@ def execute_mmac(ir, m, n, k, threads):
 
 def execute_pv(ir, m, k, threads, p):
     lines = ir.splitlines()
-    inputs = [s for s in lines if 'frisk.to_threadTile' in s]
-    outputs = [s for s in lines if 'frisk.from_threadTile' in s]
+    inputs = [s for s in lines if 'weft.to_threadTile' in s]
+    outputs = [s for s in lines if 'weft.from_threadTile' in s]
     producer, lc = Layout(outputs[0], ir), Layout(outputs[-1], ir)
     direct = 'logical_transform' in inputs[-1]
     assert direct == (producer.attrs['block_layout'][1] == 1)
@@ -171,10 +171,10 @@ def main():
             source = gemm(*dims)
             name = '-'.join(map(str, dims))
             ir, log = run(directory, name, source, 'b-permute')
-            assert log.count('frisk.wmma_layout_applied = "b-permute"') == 1
+            assert log.count('weft.wmma_layout_applied = "b-permute"') == 1
             # Terminal C retains its old layout. Its B may share A's K
             # permutation, but must not acquire the producer's N permutation.
-            terminal_c = [s for s in ir.splitlines() if 'frisk.from_threadTile' in s][-1]
+            terminal_c = [s for s in ir.splitlines() if 'weft.from_threadTile' in s][-1]
             assert 'logical_transform' not in terminal_c
             assert 'gpu.shuffle' in ir
             p = execute_mmac(ir, *dims)
@@ -184,8 +184,8 @@ def main():
             # shared-layout annotation on reanalysis. It changes neither shape
             # nor accesses; still compare every operation and nonidentity plan.
             def without_identity_plan(text):
-                return re.sub(r'(memref.alloc\(\) \{)frisk.shared_pack = 1 : i64, '
-                              r'frisk.shared_pack_axis = [01] : i64, frisk.shared_plan, ',
+                return re.sub(r'(memref.alloc\(\) \{)weft.shared_pack = 1 : i64, '
+                              r'weft.shared_pack_axis = [01] : i64, weft.shared_plan, ',
                               r'\1', text)
             assert without_identity_plan(again) == without_identity_plan(ir), 'tiling must be idempotent'
             print('PASS numerical QK + PV / paired K / direct P or wave-layout fallback:', dims)
@@ -208,22 +208,22 @@ def main():
         assert outputs[0] == outputs[1] == outputs[2]
         b_only = '''func.func @b_only(%a: memref<32x16xf16, 3>, %b: memref<16x64xf16, 3>,
             %x: memref<64x32xf16, 3>) -> memref<64x64xf32> attributes {thread_num = 64 : i32} {
-          %g_init = frisk.zero : memref<32x64xf32>
-          %g = frisk.gemm(%a, %b, %g_init) {transA = false, transB = false} : memref<32x16xf16, 3>, memref<16x64xf16, 3>, memref<32x64xf32> -> memref<32x64xf32>
-          %p = frisk.cast %g : memref<32x64xf32> -> memref<32x64xf16, 3>
-          %o_init = frisk.zero : memref<64x64xf32>
-          %o = frisk.gemm(%x, %p, %o_init) {transA = false, transB = false} : memref<64x32xf16, 3>, memref<32x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+          %g_init = weft.zero : memref<32x64xf32>
+          %g = weft.gemm(%a, %b, %g_init) {transA = false, transB = false} : memref<32x16xf16, 3>, memref<16x64xf16, 3>, memref<32x64xf32> -> memref<32x64xf32>
+          %p = weft.cast %g : memref<32x64xf32> -> memref<32x64xf16, 3>
+          %o_init = weft.zero : memref<64x64xf32>
+          %o = weft.gemm(%x, %p, %o_init) {transA = false, transB = false} : memref<64x32xf16, 3>, memref<32x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
           return %o : memref<64x64xf32>
         }'''
         b_ir, b_log = run(directory, 'b-only', b_only, 'b-permute')
-        assert 'logical_transform' not in b_ir and 'frisk.b_permute' not in b_log
+        assert 'logical_transform' not in b_ir and 'weft.b_permute' not in b_log
         # A computed B is a register value too. It cannot adopt a different K
         # ownership merely by changing its read coordinates.
         source = gemm(32, 64, 16, 64)
         vtype = 'memref<64x64xf16, 3>'
-        source = source.replace('%o = frisk.gemm(%p, %v, %o_init)',
-            f'%vv = frisk.add %v, %v : {vtype}, {vtype} -> {vtype}\n'
-            '      %o = frisk.gemm(%p, %vv, %o_init)')
+        source = source.replace('%o = weft.gemm(%p, %v, %o_init)',
+            f'%vv = weft.add %v, %v : {vtype}, {vtype} -> {vtype}\n'
+            '      %o = weft.gemm(%p, %vv, %o_init)')
         computed, _ = run(directory, 'computed-b', source, 'b-permute')
         assert 'memref.alloc' in computed, 'computed B must keep the safe layout conversion'
         # Early QK unrolling exposes an accumulator chain. All partial sums
@@ -231,13 +231,13 @@ def main():
         source = gemm(32, 64, 16, 64)
         ctype = 'memref<32x64xf32>'
         chain = '\n'.join(
-            f'%c{i} = frisk.gemm(%a, %b, ' + ('%c' if i == 1 else f'%c{i-1}') +
+            f'%c{i} = weft.gemm(%a, %b, ' + ('%c' if i == 1 else f'%c{i-1}') +
             f') {{transA = false, transB = false}} : memref<32x16xf16, 3>, memref<16x64xf16, 3>, {ctype} -> {ctype}'
             for i in range(1, 4))
-        source = source.replace('%p = frisk.cast %c :', chain + '\n%p = frisk.cast %c3 :')
+        source = source.replace('%p = weft.cast %c :', chain + '\n%p = weft.cast %c3 :')
         source = source.replace('return %c, %o', 'return %c3, %o')
         chain_ir, chain_log = run(directory, 'accumulator-chain', source, 'b-permute')
-        assert chain_log.count('frisk.wmma_layout_applied = "b-permute"') == 4
+        assert chain_log.count('weft.wmma_layout_applied = "b-permute"') == 4
         assert 'memref.alloc' not in chain_ir, 'expanded accumulator chain staged through LDS'
         print('PASS P-only selection, terminal/unrelated GEMMs unchanged, 3.1/3.2 and 3.3 fallback')
         print('PASS expanded accumulator chain keeps one C permutation without LDS exchange')

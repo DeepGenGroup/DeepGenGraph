@@ -3,7 +3,7 @@
 #include <cstdlib>
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 
 static void check(bool condition, const char *message) {
   if (!condition) {

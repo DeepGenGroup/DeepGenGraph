@@ -4,10 +4,10 @@
 #include "ThreadScheduleUtils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace thread_schedule;
-constexpr StringLiteral Marker = "frisk.softmax_cvt_pack";
+constexpr StringLiteral Marker = "weft.softmax_cvt_pack";
 
 bool match(arith::TruncFOp cast) {
   auto *ctx = cast.getContext();
@@ -36,12 +36,12 @@ public:
   }
   Option<std::string> mode{*this, "mode", llvm::cl::init("off")};
   Option<bool> nativeExp2{*this, "native-exp2", llvm::cl::init(false)};
-  StringRef getArgument() const final { return "frisk-thread-softmax-cvt-pack"; }
+  StringRef getArgument() const final { return "weft-thread-softmax-cvt-pack"; }
   StringRef getDescription() const final {
     return "Select RTZ softmax/PV register conversion in ThreadIR";
   }
   void getDependentDialects(DialectRegistry &r) const final {
-    r.insert<FriskDialect, arith::ArithDialect, math::MathDialect>();
+    r.insert<WeftDialect, arith::ArithDialect, math::MathDialect>();
   }
   void runOnOperation() final {
     if (mode != "off" && mode != "rtz") {
@@ -93,4 +93,4 @@ bool parseSoftmaxCvtPackOption(llvm::StringRef arg, bool &enabled, bool &consume
 std::unique_ptr<Pass> createThreadSoftmaxCvtPackPass(bool enabled, bool nativeExp2) {
   return std::make_unique<ThreadSoftmaxCvtPackPass>(enabled, nativeExp2);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

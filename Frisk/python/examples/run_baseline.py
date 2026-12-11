@@ -1,4 +1,4 @@
-"""Measure FP16 causal MHA, GQA and SWA with identical Frisk and FlashAttention inputs."""
+"""Measure FP16 causal MHA, GQA and SWA with identical Weft and FlashAttention inputs."""
 
 import argparse
 import csv
@@ -106,7 +106,7 @@ def run_case(mode, sequence, kernel, flash_fwd, *, measure, with_sdpa):
                       tuple(kernel["grid"]), tuple(kernel["block"])) as launch:
         launch()
         try:
-            row["frisk_max_abs_error"] = validate(f"{mode}/S={sequence} Frisk", out, reference)
+            row["weft_max_abs_error"] = validate(f"{mode}/S={sequence} Weft", out, reference)
         except AssertionError:
             bad = ~torch.isclose(out.float(), reference, atol=0.01, rtol=0.01)
             by_tile = bad.reshape(BATCH, QUERY_HEADS, -1, BM, DIM).sum(dim=(0, 1, 3, 4))
@@ -125,13 +125,13 @@ def run_case(mode, sequence, kernel, flash_fwd, *, measure, with_sdpa):
             print(f"  invalid elements with uniform logits: {uniform_bad.sum().item()}", flush=True)
             raise
         if measure:
-            flash_out, flash_times, frisk_times = benchmark_attention(flash_forward, launch, WARMUP, REPEAT)
-            final_frisk_error = validate(f"{mode}/S={sequence} Frisk after timing", out, reference)
+            flash_out, flash_times, weft_times = benchmark_attention(flash_forward, launch, WARMUP, REPEAT)
+            final_weft_error = validate(f"{mode}/S={sequence} Weft after timing", out, reference)
             final_flash_error = validate(f"{mode}/S={sequence} FlashAttention after timing", flash_out, reference)
-            row["frisk_max_abs_error"] = max(row["frisk_max_abs_error"], final_frisk_error)
+            row["weft_max_abs_error"] = max(row["weft_max_abs_error"], final_weft_error)
             row["flash_max_abs_error"] = max(row["flash_max_abs_error"], final_flash_error)
-            row["flash"], row["frisk"] = summarize(flash_times), summarize(frisk_times)
-            row["speedup"] = row["flash"]["median_ms"] / row["frisk"]["median_ms"]
+            row["flash"], row["weft"] = summarize(flash_times), summarize(weft_times)
+            row["speedup"] = row["flash"]["median_ms"] / row["weft"]["median_ms"]
             if with_sdpa:
                 row["sdpa"] = benchmark_sdpa(q, k, v, window, launch, reference)
     return row
@@ -139,15 +139,15 @@ def run_case(mode, sequence, kernel, flash_fwd, *, measure, with_sdpa):
 
 def write_csv(path, results):
     fields = ["variant", "sequence", "query_heads", "kv_heads", "window",
-              "frisk_median_ms", "flash_median_ms", "speedup", "frisk_p10_ms", "frisk_p90_ms",
-              "flash_p10_ms", "flash_p90_ms", "frisk_max_abs_error", "flash_max_abs_error",
+              "weft_median_ms", "flash_median_ms", "speedup", "weft_p10_ms", "weft_p90_ms",
+              "flash_p10_ms", "flash_p90_ms", "weft_max_abs_error", "flash_max_abs_error",
               "sdpa_median_ms", "sdpa_backend", "sdpa_status"]
     with path.open("w") as output:
         writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         for row in results:
             csv_row = {key: row[key] for key in fields if key in row}
-            for backend in ("frisk", "flash"):
+            for backend in ("weft", "flash"):
                 for metric in ("median_ms", "p10_ms", "p90_ms"):
                     csv_row[f"{backend}_{metric}"] = row[backend][metric]
             if "sdpa" in row:
@@ -201,8 +201,8 @@ def main():
         report["smoke"].append(row)
         verified_modes.append(mode)
         atomic_json(args.output, report)
-        frisk_error = f", Frisk={row['frisk_max_abs_error']:.6g}" if kernel is not None else ""
-        print(f"PASS {case}: max abs FlashAttention={row['flash_max_abs_error']:.6g}{frisk_error}", flush=True)
+        weft_error = f", Weft={row['weft_max_abs_error']:.6g}" if kernel is not None else ""
+        print(f"PASS {case}: max abs FlashAttention={row['flash_max_abs_error']:.6g}{weft_error}", flush=True)
     if args.flash_smoke or args.smoke_only:
         report["state"] = ("smoke-failed" if report["failures"] else
                            "flash-smoke-passed" if args.flash_smoke else "smoke-passed")
@@ -225,7 +225,7 @@ def main():
                 continue
             report["results"].append(row)
             atomic_json(args.output, report)
-            print(f"PASS {case}: Frisk={row['frisk']['median_ms']:.6f} ms, "
+            print(f"PASS {case}: Weft={row['weft']['median_ms']:.6f} ms, "
                   f"FlashAttention={row['flash']['median_ms']:.6f} ms, {row['speedup']:.3f}x", flush=True)
     write_csv(args.output.with_suffix(".csv"), report["results"])
     report["state"] = "partial" if report["failures"] else "completed"

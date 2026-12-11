@@ -8,10 +8,10 @@ def ThreadLevelIRLegalize: Pass<"thread-ir-legalize", "::mlir::ModuleOp"> {
   let summary = "对threadLevelIR进行合法化变换 准备将其lower to LLVM";
   let description = [{}];
 
-  let constructor = "mlir::frisk::createThreadLevelIRLegalizePass()";
+  let constructor = "mlir::weft::createThreadLevelIRLegalizePass()";
 
   let dependentDialects = [
-    "mlir::frisk::FriskDialect"
+    "mlir::weft::WeftDialect"
   ];
 }
 
@@ -21,7 +21,7 @@ def IRDeepOptimize: Pass<"ir-deep-optimize", "func::FuncOp"> {
                        "Schedule straight-line memory/compute operations after unrolling">];
   let description = [{}];
 
-  let constructor = "mlir::frisk::createIRDeepOptimizePass()";
+  let constructor = "mlir::weft::createIRDeepOptimizePass()";
 
   let dependentDialects = [
     "mlir::affine::AffineDialect", "mlir::arith::ArithDialect",
@@ -31,43 +31,43 @@ def IRDeepOptimize: Pass<"ir-deep-optimize", "func::FuncOp"> {
 
 def BarrierOptimize: Pass<"barrier-optimize", "func::FuncOp"> {
   let summary = "Remove workgroup barriers without cross-thread memory dependencies";
-  let constructor = "mlir::frisk::createBarrierOptimizePass()";
+  let constructor = "mlir::weft::createBarrierOptimizePass()";
 }
 
-def LowerFriskAsyncCopy: Pass<"frisk-lower-async-copy", "::mlir::ModuleOp"> {
+def LowerWeftAsyncCopy: Pass<"weft-lower-async-copy", "::mlir::ModuleOp"> {
   let summary = "Lower block tile copies and buffer readiness for gfx936";
-  let constructor = "mlir::frisk::createLowerFriskAsyncCopyPass()";
+  let constructor = "mlir::weft::createLowerWeftAsyncCopyPass()";
 }
 
-def LowerFriskSchedBarrier: Pass<"frisk-lower-sched-barrier", "::mlir::ModuleOp"> {
-  let summary = "Lower Frisk scheduling boundaries to AMDGPU scheduler intrinsics";
-  let constructor = "mlir::frisk::createLowerFriskSchedBarrierPass()";
-  let dependentDialects = ["mlir::frisk::FriskDialect", "mlir::LLVM::LLVMDialect"];
+def LowerWeftSchedBarrier: Pass<"weft-lower-sched-barrier", "::mlir::ModuleOp"> {
+  let summary = "Lower Weft scheduling boundaries to AMDGPU scheduler intrinsics";
+  let constructor = "mlir::weft::createLowerWeftSchedBarrierPass()";
+  let dependentDialects = ["mlir::weft::WeftDialect", "mlir::LLVM::LLVMDialect"];
 }
 
 def FuseFragmentAccumulator: Pass<"fuse-fragment-accumulator", "func::FuncOp"> {
   let summary = "Fuse a full-tile add into independent MMA fragment updates";
-  let constructor = "mlir::frisk::createFuseFragmentAccumulatorPass()";
+  let constructor = "mlir::weft::createFuseFragmentAccumulatorPass()";
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::vector::VectorDialect"];
 }
 
-def ThreadMaskAddBypass: Pass<"frisk-bypass-mask-adds", "func::FuncOp"> {
+def ThreadMaskAddBypass: Pass<"weft-bypass-mask-adds", "func::FuncOp"> {
   let summary = "Bypass zero-mask additions in thread SSA before LLVM lowering";
-  let constructor = "mlir::frisk::createThreadMaskAddBypassPass()";
+  let constructor = "mlir::weft::createThreadMaskAddBypassPass()";
   let options = [Option<"mode", "mode", "std::string", "\"approx\"",
       "off or approx; approx explicitly permits signed-zero differences in matched mask additions">];
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::vector::VectorDialect", "mlir::scf::SCFDialect"];
 }
 
-def ApproximateThreadMath: Pass<"frisk-approximate-thread-math", "func::FuncOp"> {
+def ApproximateThreadMath: Pass<"weft-approximate-thread-math", "func::FuncOp"> {
   let summary = "Share FP32 reciprocals in thread IR (explicit approximate mode only)";
-  let constructor = "mlir::frisk::createApproximateThreadMathPass()";
+  let constructor = "mlir::weft::createApproximateThreadMathPass()";
   let dependentDialects = ["mlir::arith::ArithDialect"];
 }
 
-def CanonicalizeThreadLDSAddresses : Pass<"frisk-canonicalize-lds-addresses", "func::FuncOp"> {
+def CanonicalizeThreadLDSAddresses : Pass<"weft-canonicalize-lds-addresses", "func::FuncOp"> {
   let summary = "Prove shared load alignment and constant address differences in ThreadIR";
-  let constructor = "mlir::frisk::createCanonicalizeThreadLDSAddressesPass()";
+  let constructor = "mlir::weft::createCanonicalizeThreadLDSAddressesPass()";
 }
 
 #endif // THREADIR_TO_LLVM_CONVERSION_PASSES

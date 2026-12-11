@@ -1,0 +1,103 @@
+"""One-call compilation/execution and source-free loading of offline binaries."""
+from pathlib import Path
+
+from .compiler import CompiledKernel, _check_artifact
+from .runtime import build_launcher
+
+
+def configure_kernel(kernel, options):
+    """Bind bracket options without compiling or changing the kernel definition."""
+    from collections.abc import Mapping
+    from inspect import Parameter, signature
+    if not isinstance(options, Mapping):
+        raise TypeError("kernel[...] expects a mapping, e.g. kernel[dict(stage='compile')]")
+    options = dict(options)
+    allowed = {name for name, param in signature(_invoke_kernel).parameters.items()
+               if param.kind == Parameter.KEYWORD_ONLY}
+    unknown = options.keys() - allowed
+    if unknown:
+        raise TypeError(f"unknown kernel invocation options: {', '.join(map(str, unknown))}")
+
+    return KernelInvocation(kernel, options)
+
+
+class KernelInvocation:
+    """A configured call returning values, retaining its last launch for timing."""
+    def __init__(self, kernel, options):
+        self.kernel, self.options = kernel, options
+        self._last = None
+
+    def __call__(self, *args, **kwargs):
+        self._last = None
+        duplicates = self.options.keys() & kwargs.keys()
+        if duplicates:
+            raise TypeError(f"duplicate invocation options: {', '.join(sorted(duplicates))}")
+        compiled, result = _invoke_kernel(self.kernel, *args, **self.options, **kwargs)
+        if compiled.hsaco is not None:
+            names = {arg.name for arg in compiled.metadata.arguments}
+            self._last = (compiled, args, {k: v for k, v in kwargs.items() if k in names})
+        return result
+
+    def benchmark(self, baseline, *, warmup=10, repeat=50):
+        """Time the last successful call without recompiling or supplying inputs again."""
+        from .runtime import benchmark_attention
+        if self._last is None:
+            raise RuntimeError("benchmark requires a successful compile-run or run call first")
+        compiled, args, kwargs = self._last
+        with compiled.launch(*args, **kwargs) as launch:
+            return benchmark_attention(baseline, launch, warmup=warmup, repeat=repeat)
+
+
+def load_kernel(hsaco, *, metadata=None):
+    """Load an existing HSACO plus metadata.json, without accessing the compiler.
+
+    The returned object is callable with the kernel's positional/keyword ABI
+    arguments. Grid and block are evaluated from metadata on every call.
+    """
+    binary = Path(hsaco).expanduser().resolve()
+    _check_artifact(binary)
+    metadata = build_launcher(metadata if metadata is not None else
+                              binary.parent / "metadata.json").metadata
+    return CompiledKernel(module=None, directory=binary.parent, graph_ir=None,
+                          metadata=metadata, hsaco=binary, completed_stage="hsaco")
+
+
+def run_kernel(kernel, *args, **kwargs):
+    """Return an LLVM Path for compile, or the declared output buffer(s) after execution."""
+    return _invoke_kernel(kernel, *args, **kwargs)[1]
+
+
+def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=None,
+               output_dir=None, compiler=None, codegen=None,
+               timeout=600, opt_level=3, env=None, pipeline=None,
+               llvm_dir=None, rocm_bc=None, gpu_arch=None, **kwargs):
+    """Compile to LLVM, compile and execute, or execute a supplied binary.
+
+    ``compile`` needs no tensors/GPU and returns the LLVM IR path.
+    ``compile-run`` builds HSACO and executes once. ``run`` requires only hsaco:
+    ABI/grid metadata is parsed from the DSL, without lowering the body or
+    invoking a compiler. No metadata file is read. Executing requires HIP.
+    Execution returns buffers declared by @kernel_global(outputs=...).
+    Build controls are reserved keywords; colliding ABI names can be positional.
+    """
+    if stage not in ("compile", "compile-run", "run"):
+        raise ValueError("stage must be compile, compile-run or run")
+    if hsacopath is not None:
+        if hsaco is not None:
+            raise ValueError("specify only one of hsaco and hsacopath")
+        hsaco = hsacopath
+    if stage == "run":
+        if hsaco is None:
+            raise ValueError("stage='run' requires hsaco")
+        compiled = load_kernel(hsaco, metadata=kernel.metadata)
+    else:
+        if hsaco is not None:
+            raise ValueError("hsaco is only supported with stage='run'")
+        from . import compile_kernel
+        compiled = compile_kernel(
+            kernel, stage="llvm" if stage == "compile" else "hsaco",
+            output_dir=output_dir, compiler=compiler, codegen=codegen,
+            timeout=timeout, opt_level=opt_level, env=env, pipeline=pipeline,
+            llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch)
+    result = compiled.llvm_ir if stage == "compile" else compiled(*args, **kwargs)
+    return compiled, result

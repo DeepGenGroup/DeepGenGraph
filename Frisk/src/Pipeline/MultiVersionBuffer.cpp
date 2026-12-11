@@ -5,7 +5,7 @@
 #include "Pipeline/SharedPipelinePlan.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
@@ -32,7 +32,7 @@ namespace {
 static Value sharedSource(Value value) {
   for (unsigned depth = 0; depth < 32; ++depth) {
     Operation *def = value.getDefiningOp();
-    if (auto view = dyn_cast_or_null<frisk::BufferViewOp>(def)) value = view.getSource();
+    if (auto view = dyn_cast_or_null<weft::BufferViewOp>(def)) value = view.getSource();
     else if (auto view = dyn_cast_or_null<ViewLikeOpInterface>(def)) value = view.getViewSource();
     else if (auto cast = dyn_cast_or_null<memref::CastOp>(def)) value = cast.getSource();
     else return value;
@@ -41,7 +41,7 @@ static Value sharedSource(Value value) {
 }
 
 static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream) {
-  using namespace frisk;
+  using namespace weft;
   using pipeline::sharedBufferPlanAttr;
   if (!isInBlockUniformControlFlow(block.getTerminator())) return;
   for (Operation *p = block.getParentOp(); p; p = p->getParentOp())
@@ -138,7 +138,7 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
   SmallVector<Value> sources;
   for (Operation &op : block) {
     if (op.hasAttr(pipeline::sharedBufferPlanAttr)) return;
-    if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
+    if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
       Value source = sharedSource(copy.getSrc());
       if (source && !llvm::is_contained(sources, source)) sources.push_back(source);
     }
@@ -155,7 +155,7 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
 // The opening induction-dependent matrix copy reuses one buffer across
 // iterations. Scheduling must prove that its last reader precedes reissue.
 static void planCrossIterationStorage(func::FuncOp kernel, Operation *loop) {
-  using namespace frisk;
+  using namespace weft;
   using namespace pipeline;
   if (hasAnyScheduleAttr(loop) || hasLoopPipelineHint(loop) ||
       loop->hasAttr(loopBufferSlotsAttr)) return;

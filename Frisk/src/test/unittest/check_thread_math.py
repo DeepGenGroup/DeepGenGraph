@@ -20,7 +20,7 @@ def run(command, source=None):
 
 
 def transform(source):
-    return run([tool, '--verify-each', '--frisk-approximate-thread-math'], source)
+    return run([tool, '--verify-each', '--weft-approximate-thread-math'], source)
 
 
 def fixture(ty='f32', attrs=''):

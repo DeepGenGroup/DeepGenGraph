@@ -90,9 +90,9 @@ def fixture(key_arg=1, sequence=8, name="Attn_p2"):
       func.func @{name}({args}) attributes {{thread_num = 64 : i32}} {{
         %c0 = arith.constant 0 : index
         %c1 = arith.constant 1 : index
-        %view = frisk.buffer_view %arg{key_arg}[1, 2, 1, 1], ranges = [2, 3]
+        %view = weft.buffer_view %arg{key_arg}[1, 2, 1, 1], ranges = [2, 3]
           : {transposed} -> memref<2x3xf16, 1>
-        %nested = frisk.buffer_view %view[0, 1], ranges = [2, 2]
+        %nested = weft.buffer_view %view[0, 1], ranges = [2, 2]
           : memref<2x3xf16, 1> -> memref<2x2xf16, 1>
         %value = memref.load %nested[%c1, %c1] : memref<2x2xf16, 1>
         memref.store %value, %arg3[%c0, %c0, %c0, %c0] : {normal}
@@ -109,25 +109,25 @@ def check_partial_copy(tool):
           attributes {thread_num = 64 : i32} {
         %t = memref.transpose %src (d0,d1) -> (d1,d0)
           : memref<8x16xf16, 1> to memref<16x8xf16, strided<[1,16]>, 1>
-        %v = frisk.buffer_view %t[4, 2], ranges = [8, 4]
+        %v = weft.buffer_view %t[4, 2], ranges = [8, 4]
           : memref<16x8xf16, strided<[1,16]>, 1> -> memref<8x4xf16, 1>
-        frisk.copy %v to %dst [affine_map<() -> (2)>]
+        weft.copy %v to %dst [affine_map<() -> (2)>]
           : memref<8x4xf16, 1>, memref<8x4xf16, 3>
         return
       }
     }"""
     with tempfile.TemporaryDirectory(prefix="column-copy-") as directory:
         output = Path(directory) / "copy.mlir"
-        proc = subprocess.run([tool, "--convert-friskbase-to-thread", "--finalize-thread-tiling",
+        proc = subprocess.run([tool, "--convert-weftbase-to-thread", "--finalize-thread-tiling",
                                "-o", str(output)],
                               input=source, capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, proc.stderr
         ir = output.read_text()
-    assert "memref.transpose" not in ir and "frisk.buffer_view" not in ir
+    assert "memref.transpose" not in ir and "weft.buffer_view" not in ir
     assert re.search(r"vector.load %arg0\[%\w+, %c4\].*vector<8xf16>", ir), ir
     assert "arith.cmpi ult" in ir and "scf.if" in ir
     assert ir.count("memref.store") == 8
-    assert ir.index("frisk.sync_threads_in_block") > ir.index("iterLabel"), ir
+    assert ir.index("weft.sync_threads_in_block") > ir.index("iterLabel"), ir
     print("PASS transposed partial copy: offset slice, vector loads and unconditional barrier")
 
 
@@ -142,7 +142,7 @@ def check_strided_input(tool):
                               input=source, capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, proc.stderr
         ir = proc.stdout
-        assert "memref.transpose" not in ir and "frisk.buffer_view" not in ir
+        assert "memref.transpose" not in ir and "weft.buffer_view" not in ir
         constants = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", ir))
         load = re.search(r"memref.load %arg" + str(key_arg) + r"\[([^]]+)\]", ir)
         coordinates = [int(constants[x.strip()]) for x in load[1].split(",")]
@@ -156,21 +156,21 @@ def check_strided_input(tool):
           func.func @copy_strided(
               %src: memref<16x8xf16, strided<[1, {stride}], offset: {offset}>, 1>,
               %dst: memref<8x4xf16, 3>) attributes {{thread_num = 64 : i32}} {{
-            %v = frisk.buffer_view %src[4, 2], ranges = [8, 4]
+            %v = weft.buffer_view %src[4, 2], ranges = [8, 4]
               : memref<16x8xf16, strided<[1, {stride}], offset: {offset}>, 1> -> memref<8x4xf16, 1>
-            frisk.copy %v to %dst [affine_map<() -> (2)>]
+            weft.copy %v to %dst [affine_map<() -> (2)>]
               : memref<8x4xf16, 1>, memref<8x4xf16, 3>
             return
           }}
         }}"""
         with tempfile.TemporaryDirectory(prefix="strided-copy-") as directory:
             output = Path(directory) / "copy.mlir"
-            proc = subprocess.run([tool, "--convert-friskbase-to-thread", "--finalize-thread-tiling",
+            proc = subprocess.run([tool, "--convert-weftbase-to-thread", "--finalize-thread-tiling",
                                    "-o", str(output)],
                                   input=source, capture_output=True, text=True, timeout=60)
             assert proc.returncode == 0, proc.stderr
             ir = output.read_text()
-        assert "memref.transpose" not in ir and "frisk.buffer_view" not in ir
+        assert "memref.transpose" not in ir and "weft.buffer_view" not in ir
         assert "memref.reinterpret_cast" in ir and "vector<8xf16>" in ir, ir
         assert f"offset: [{offset}]" in ir and f"sizes: [{16 + 7 * stride}]" in ir, ir
         assert "arith.cmpi ult" in ir and "scf.if" in ir
@@ -202,7 +202,7 @@ def main():
         assert "strided<[96, 32, 1, 4]>" in normalized
         assert run(normalized) == normalized, "normalization must be idempotent"
         lowered = run(source, finalize=True)
-        assert "memref.transpose" not in lowered and "frisk.buffer_view" not in lowered
+        assert "memref.transpose" not in lowered and "weft.buffer_view" not in lowered
         # Origin [1,2,1,1] + nested [0,1] + local [1,1] =
         # old BHDS [1,2,2,3], hence physical BHSD [1,2,3,2].
         constants = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", lowered))
@@ -211,7 +211,7 @@ def main():
         assert [int(constants[x.strip()]) for x in load[1].split(",")] == [1, 2, 3, 2], lowered
 
     other = run(fixture(name="other"))
-    assert "memref.transpose" not in other and "frisk.k_layout_bhsd" not in other
+    assert "memref.transpose" not in other and "weft.k_layout_bhsd" not in other
     run(fixture(sequence=4), error="S == D is ambiguous")
     assert "memref.transpose" in run(fixture(sequence=4), "key-arg=1")
     for key_arg in (1, 2):
@@ -222,9 +222,9 @@ def main():
         assert f'memref.transpose %arg{key_arg}' in run(source)
     run(fixture(), "key-arg=0", error="key-arg must be 1 or 2")
     run(fixture(), "key-arg=2", error="expected contiguous BHDS K")
-    direct = fixture().replace("%view = frisk.buffer_view", """
+    direct = fixture().replace("%view = weft.buffer_view", """
         %bad = memref.load %arg1[%c0, %c0, %c0, %c0] : memref<2x3x4x8xf16, 1>
-        %view = frisk.buffer_view""")
+        %view = weft.buffer_view""")
     run(direct, error="supports buffer_view users only")
     print("PASS K layout: both ABIs, nested view addressing, idempotence and rejection checks")
     check_partial_copy(tool)

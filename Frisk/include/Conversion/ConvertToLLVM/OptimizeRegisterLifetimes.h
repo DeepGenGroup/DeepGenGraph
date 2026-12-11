@@ -3,7 +3,7 @@
 
 #include "llvm/IR/PassManager.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 /// AMDGPU register-pressure scheduling without floating-point reassociation.
 /// Simplify bounded workitem expressions, retain a small budget of costly bases,
 /// recompute remaining address DAGs near uses, and materialize narrow math
@@ -15,5 +15,5 @@ public:
   llvm::PreservedAnalyses run(llvm::Function &function,
                               llvm::FunctionAnalysisManager &analyses);
 };
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

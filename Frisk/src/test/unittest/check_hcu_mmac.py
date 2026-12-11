@@ -3,11 +3,11 @@
 
 Usage: check_hcu_mmac.py [ThreadTilingTest] [LLVM bin dir]
 This verifies host IR export/optimization; DTK codegen and gfx936 execution
-are separate checks. Enable with module attributes {frisk.use_hcu_mmac = true}.
+are separate checks. Enable with module attributes {weft.use_hcu_mmac = true}.
 """
 import re
 
-from check_frisk_async_copy import LLVM, TOOL, command, lower
+from check_weft_async_copy import LLVM, TOOL, command, lower
 
 
 HALF = 'llvm.hcu.mmac.f32.16x16x16.f16'
@@ -23,14 +23,14 @@ VARIANTS = [
 def fixture(variant=VARIANTS[0], ab=None, cd='1x4xf32', enabled='true'):
     mnemonic, _, shape, _, _ = variant
     ab = ab or '1x' + shape
-    return f'''module attributes {{frisk.use_hcu_mmac = {enabled}}} {{
+    return f'''module attributes {{weft.use_hcu_mmac = {enabled}}} {{
   func.func @mma(%a: vector<{ab}>, %b: vector<{ab}>, %c: vector<{cd}>,
                  %out: memref<4xf32, 1>) attributes {{thread_num = 64 : i32}} {{
     %z = arith.constant 0 : index
-    %x = frisk.warp_mma_rr %a, %b, %c {{
+    %x = weft.warp_mma_rr %a, %b, %c {{
       inst_name = "{mnemonic} $0, $1, $2, $3", inst_constraints = "=v,v,v,0"
     }} : vector<{ab}>, vector<{ab}>, vector<{cd}> -> vector<{cd}>
-    %y = frisk.warp_mma_rr %b, %a, %x {{
+    %y = weft.warp_mma_rr %b, %a, %x {{
       inst_name = "{mnemonic} $0, $1, $2, $3", inst_constraints = "=v,v,v,0"
     }} : vector<{ab}>, vector<{ab}>, vector<{cd}> -> vector<{cd}>
     %flat = vector.shape_cast %y : vector<{cd}> to vector<4xf32>
@@ -42,7 +42,7 @@ def fixture(variant=VARIANTS[0], ab=None, cd='1x4xf32', enabled='true'):
 
 def verify(source):
     mlir = lower(source, '--thread-ir-legalize', '--test-async-to-llvm')
-    assert 'frisk.warp_mma_rr' not in mlir and 'unrealized_conversion_cast' not in mlir
+    assert 'weft.warp_mma_rr' not in mlir and 'unrealized_conversion_cast' not in mlir
     ir = command([LLVM / 'mlir-translate', '--mlir-to-llvmir'], mlir)
     command([LLVM / 'opt', '-passes=verify', '-disable-output'], ir)
     return ir
@@ -111,7 +111,7 @@ def main():
     for enabled in ('false', None):
         source = fixture(enabled='false')
         if enabled is None:
-            source = source.replace(' attributes {frisk.use_hcu_mmac = false}', '')
+            source = source.replace(' attributes {weft.use_hcu_mmac = false}', '')
         ir = verify(source)
         assert 'v_mmac_f32_16x16x16_f16' in ir and 's_nop' not in ir
         assert '@' + HALF not in ir
@@ -124,8 +124,8 @@ def main():
 
     for source, message in [
         (fixture(ab='2xf16'), 'fragment types do not match HCU MMAC ABI'),
-        (fixture().replace('frisk.use_hcu_mmac = true',
-                           'frisk.use_hcu_mmac = "yes"'), 'must be a boolean'),
+        (fixture().replace('weft.use_hcu_mmac = true',
+                           'weft.use_hcu_mmac = "yes"'), 'must be a boolean'),
         (fixture().replace('inst_name =', 'bad_name ='),
          'requires string inst_name and inst_constraints'),
         (fixture().replace('  func.func @mma',

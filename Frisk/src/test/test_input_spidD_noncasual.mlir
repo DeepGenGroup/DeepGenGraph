@@ -70,7 +70,7 @@ module {
             %partialQK = deepgengraph.precise_dot_op %qScaled, %kTile, acc = f32 : (tensor<128x32xf16>, tensor<32x128xf16>) -> tensor<128x128xf32>
             %nextQK = deepgengraph.add %accQK, %partialQK : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
             scf.yield %nextQK : tensor<128x128xf32>
-          } {frisk.simplify_loop}
+          } {weft.simplify_loop}
           %nextM = deepgengraph.reduce(%qk, init = %accM), dim = 1, op = MAX, keep_dim = true : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>
           %shifted = deepgengraph.sub %qk, %nextM : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
           %maxDelta = deepgengraph.sub %accM, %nextM : (tensor<128x1xf32>, tensor<128x1xf32>) -> tensor<128x1xf32>

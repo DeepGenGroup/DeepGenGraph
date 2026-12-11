@@ -2,7 +2,7 @@
 #ifndef DEEPGENGRAPH_LOOP_BUFFER_PLAN_INTERNAL_H
 #define DEEPGENGRAPH_LOOP_BUFFER_PLAN_INTERNAL_H
 #include "Pipeline/LoopBufferPlan.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "llvm/ADT/DenseSet.h"
 namespace mlir::pipeline::detail {
@@ -12,7 +12,7 @@ inline constexpr StringLiteral storageReleaseAttr = "pipeline.storage_release";
 struct Transfer {
   Operation *op;
   Value source, buffer;
-  frisk::AllocBufferOp alloc;
+  weft::AllocBufferOp alloc;
   SmallVector<Value> handles;
   SmallVector<Value> slots;
 };

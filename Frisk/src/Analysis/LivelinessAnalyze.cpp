@@ -15,7 +15,7 @@
 //   交接       两块 buffer 共用同一段字节时，后者写之前前者的所有读者都要读完，需要 barrier。
 // ===========================================================================
 #include "Analysis/LivelinessAnalyze.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -35,11 +35,11 @@
 #include <optional>
 #include <utility>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 
 // poolAttr：标记复用后的大 pool alloc。分析遇到它会跳过，所以 reuseSharedMemory 重复调用是安全的。
-constexpr StringLiteral poolAttr = "frisk.shm_pool";
+constexpr StringLiteral poolAttr = "weft.shm_pool";
 constexpr uint64_t maxBytes = std::numeric_limits<int64_t>::max();
 
 bool isShared(MemRefType type) {
@@ -730,7 +730,7 @@ unsigned synchronizeSharedMemoryLoopBackedges(func::FuncOp kernel) {
     // therefore do not participate in reuse (e.g. rotated pipeline slots).
     // Readiness waits publish new data; they do not release old readers.
     bool asyncCopy = false;
-    loop->walk([&](frisk::AsyncCopyGmToShmOp) { asyncCopy = true; });
+    loop->walk([&](weft::AsyncCopyGmToShmOp) { asyncCopy = true; });
     if (asyncCopy) {
       Operation *tail = body->getTerminator()->getPrevNode();
       if (!tail || !isBarrier(tail)) {
@@ -913,4 +913,4 @@ bool materializeShmReuse(func::FuncOp kernel, const ShmLivenessResult &liveness,
   return true;
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

@@ -56,7 +56,7 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path,
                         help="also copy successful LLVM output here; default: WORK_DIR/kernel.ll")
     parser.add_argument("--mytest", type=Path,
-                        default=ROOT / "build/src/FriskExe")
+                        default=ROOT / "build/bin/WeftExe")
     parser.add_argument("--work-dir", type=Path,
                         help="new directory for artifacts/logs; default: generated_ir/cpsat_runs/run-*")
     parser.add_argument("--provenance", type=Path,
@@ -111,7 +111,7 @@ def main(argv=None):
             env.update(provenance["environment"])
         if any(arg.startswith("--cpsat-") for arg in mytest_args):
             raise ValueError("--cpsat-* flags are managed by this script; use --loop for loop selection")
-        env.setdefault("FRISK_GM_TO_SHM_MODE", "async")
+        env.setdefault("WEFT_GM_TO_SHM_MODE", "async")
         solver_args = []
         for option in ("mode", "time-limit", "max-stages", "max-slots", "lds-budget",
                        "dma-capacity", "workers", "seed", "shm-check", "costs",

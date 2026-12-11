@@ -3,7 +3,7 @@
 #define DEEPGENGRAPH_CONVERSION_MASKADDBYPASS_H
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
-namespace mlir::frisk::mask_add_bypass {
+namespace mlir::weft::mask_add_bypass {
 inline bool isProtected(func::FuncOp function) {
   for (StringRef name : {"strictfp", "llvm.strictfp", "optnone", "llvm.optnone",
                          "optimize_none", "llvm.optimize_none",
@@ -23,5 +23,5 @@ inline bool isProtected(func::FuncOp function) {
   return false;
 }
 
-} // namespace mlir::frisk::mask_add_bypass
+} // namespace mlir::weft::mask_add_bypass
 #endif

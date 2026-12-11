@@ -10,7 +10,7 @@
 #include "Conversion/ConvertToLLVM/SoftmaxCvtPack.h"
 #include "Conversion/ConvertToLLVM/ThreadScheduling.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 std::unique_ptr<Pass> createGPUToROCDLOrNVVMPass(Target target, unsigned indexBitwidth,
                                               bool nativeExp2 = false);
@@ -23,9 +23,9 @@ std::unique_ptr<mlir::Pass>  createVectorOpLoopUnrollPass();
 std::unique_ptr<mlir::Pass> createIRDeepOptimizePass();
 std::unique_ptr<mlir::Pass> createBarrierOptimizePass();
 std::unique_ptr<mlir::Pass> createCoalesceWaitsAndBarriersPass();
-std::unique_ptr<mlir::Pass> createLowerFriskAsyncCopyPass(bool useAsyncCopy = true);
+std::unique_ptr<mlir::Pass> createLowerWeftAsyncCopyPass(bool useAsyncCopy = true);
 // Keep scheduling boundaries explicit until the final target lowering.
-std::unique_ptr<mlir::Pass> createLowerFriskSchedBarrierPass(Target target = Target::ROCm);
+std::unique_ptr<mlir::Pass> createLowerWeftSchedBarrierPass(Target target = Target::ROCm);
 std::unique_ptr<mlir::Pass> createFuseFragmentAccumulatorPass();
 std::unique_ptr<mlir::Pass> createApproximateThreadMathPass();
 std::unique_ptr<mlir::Pass> createThreadMaskAddBypassPass();
@@ -66,11 +66,11 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context);
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInitialCSE);
 bool secondLowering(mlir::ModuleOp& mod, mlir::MLIRContext* context, Target target,
                     bool coalesceWaits = true, bool nativeExp2 = false);
-std::string translate(mlir::ModuleOp& mod, mlir::frisk::Target target) ;
+std::string translate(mlir::ModuleOp& mod, mlir::weft::Target target) ;
 
 #define GEN_PASS_REGISTRATION
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif

@@ -7,7 +7,7 @@
 #include <functional>
 #include <limits>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace thread_schedule;
 // Preserve read-ahead distance in MMA ordinals and the memory epoch. Reduction
@@ -186,13 +186,13 @@ void finalizeFragmentSchedule(func::FuncOp f, Stats &stats) {
     if (isa<LLVM::InlineAsmOp>(op)) {
       // Preserve the ordering contract when register MMAs become pure during
       // LLVM export. Otherwise O3 can move the MMA out of its guard bracket.
-      op->setAttr("frisk.register_mma", UnitAttr::get(op->getContext()));
-      op->setAttr("frisk.scheduled_mma", UnitAttr::get(op->getContext()));
+      op->setAttr("weft.register_mma", UnitAttr::get(op->getContext()));
+      op->setAttr("weft.scheduled_mma", UnitAttr::get(op->getContext()));
     }
     // Fragment anchors cover both ordinary and reduction lookahead. Their
     // shared marker does not distinguish these after unrolling, so retain VALU.
-    guardMemoryAndMMA(op, "frisk.lds_prefetch.fragment", ReductionAllowMask);
-    guardMemoryAndMMA(op->getNextNode(), "frisk.lds_prefetch.fragment", ReductionAllowMask);
+    guardMemoryAndMMA(op, "weft.lds_prefetch.fragment", ReductionAllowMask);
+    guardMemoryAndMMA(op->getNextNode(), "weft.lds_prefetch.fragment", ReductionAllowMask);
     op->removeAttr(FragmentLDSAnchor);
     ++stats.anchors;
   }
@@ -269,7 +269,7 @@ void schedule(Ops region, unsigned distance, StringRef marker, Stats &stats) {
   }
   // Iterate in original MMA order for deterministic guard insertion.
   for (Operation *op : mmas) if (anchors.contains(op)) {
-    uint32_t mask = marker == "frisk.lds_prefetch.reduction"
+    uint32_t mask = marker == "weft.lds_prefetch.reduction"
                         ? ReductionAllowMask : PrefetchAllowMask;
     guardMemoryAndMMA(op, marker, mask);
     guardMemoryAndMMA(op->getNextNode(), marker, mask);
@@ -290,10 +290,10 @@ public:
   Pass::Option<unsigned> distance{*this, "distance", llvm::cl::init(0)};
   Pass::Option<std::string> window{*this, "window", llvm::cl::init("register"),
       llvm::cl::desc("address/register/reduction: legacy prefetch; fragment: pair and protect the FragmentIR schedule")};
-  StringRef getArgument() const final { return "frisk-thread-prefetch-paired-lds"; }
+  StringRef getArgument() const final { return "weft-thread-prefetch-paired-lds"; }
   StringRef getDescription() const final { return "Pair and prefetch LDS operands across proven ThreadIR register windows"; }
   void getDependentDialects(DialectRegistry &r) const final {
-    r.insert<FriskDialect, LLVM::LLVMDialect>();
+    r.insert<WeftDialect, LLVM::LLVMDialect>();
   }
   void runOnOperation() final {
     auto module = this->getOperation();
@@ -304,7 +304,7 @@ public:
     }
     if (!distance && window != "fragment") return;
     if (failed(checkGuard(module))) return this->signalPassFailure();
-    std::string marker = "frisk.lds_prefetch." + window.getValue();
+    std::string marker = "weft.lds_prefetch." + window.getValue();
     bool conflict = false;
     module.walk([&](func::FuncOp f) {
       if (auto old = f->getAttrOfType<StringAttr>(marker))
@@ -371,4 +371,4 @@ public:
 std::unique_ptr<Pass> createThreadPrefetchPairedLDSPass(const PairedLDSPrefetchOptions &options) {
   return std::make_unique<ThreadPrefetchPairedLDSPass>(options);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

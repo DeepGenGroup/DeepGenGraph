@@ -12,10 +12,10 @@ class Module;
 }
 namespace mlir { class DialectRegistry; }
 
-namespace mlir::frisk {
+namespace mlir::weft {
 /// Translate validated register-MMA and convert_pack lifetime-anchor contracts
 /// on LLVM inline asm at export time. Lifetime anchors retain sideeffect.
-void registerFriskLLVMTranslation(mlir::DialectRegistry &registry);
+void registerWeftLLVMTranslation(mlir::DialectRegistry &registry);
 /// Emit LLVM 24 floating-point literals in LLVM 22 syntax without changing
 /// their bit patterns. Preserve LLVM 22 memory effects, flags and attributes.
 void legalizeLLVMTextForLLVM22(std::string &text);
@@ -28,7 +28,7 @@ void legalizeLLVMTextForLegacyLLVM(std::string &text);
 /// Validate legacy register MMA, remove its sideeffect and restore convergent,
 /// memory(none), nounwind and willreturn. Also annotate empty tied-register
 /// lifetime anchors, retaining their sideeffect. Compatibility for LLVM-only
-/// input or external translators without the Frisk export hook. Idempotent;
+/// input or external translators without the Weft export hook. Idempotent;
 /// registered MLIR export already prepares both MMA and lifetime anchors.
 void prepareLLVMExportContracts(llvm::Module &module);
 /// Compatibility alias for prepareLLVMExportContracts.
@@ -119,6 +119,6 @@ void reuseLDSFragments(llvm::Module &module, unsigned maxWords = 8);
 /// optimization from rebuilding descriptor selects with hidden LDS references.
 /// Call after optimization and before exporting LLVM IR to the legacy backend.
 void prepareSharedMemoryForLegacyLLVM(llvm::Module &module);
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif

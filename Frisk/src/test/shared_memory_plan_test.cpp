@@ -6,7 +6,7 @@
 #include <cstdlib>
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 static void check(bool value, const char *message) {
   if (!value) { llvm::errs() << "FAIL: " << message << '\n'; std::exit(1); }
 }
@@ -15,12 +15,12 @@ static constexpr const char *fixture = R"mlir(
 module {
   func.func @generic(%source: memref<32x64xf16, 1>, %choose: i1)
       attributes {thread_num = 64 : i32} {
-    %a = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<32x64xf16, 3>
-    %b = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<32x64xf16, 3>
+    %a = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<32x64xf16, 3>
+    %b = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<32x64xf16, 3>
     %selected = arith.select %choose, %a, %b : memref<32x64xf16, 3>
-    %task = frisk.async_copy_gm_to_shm %source to %selected {alignment = 16 : i64} : memref<32x64xf16, 1>, memref<32x64xf16, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task : !frisk.async_task
-    %value = frisk.mul %selected, %selected : memref<32x64xf16, 3>, memref<32x64xf16, 3> -> memref<32x64xf16>
+    %task = weft.async_copy_gm_to_shm %source to %selected {alignment = 16 : i64} : memref<32x64xf16, 1>, memref<32x64xf16, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task : !weft.async_task
+    %value = weft.mul %selected, %selected : memref<32x64xf16, 3>, memref<32x64xf16, 3> -> memref<32x64xf16>
     return
   }
 }
@@ -45,7 +45,7 @@ static LowerInfoMap makeLayouts(func::FuncOp function) {
 
 int main() {
   DialectRegistry registry;
-  registry.insert<FriskDialect, func::FuncDialect, arith::ArithDialect,
+  registry.insert<WeftDialect, func::FuncDialect, arith::ArithDialect,
                   affine::AffineDialect, memref::MemRefDialect, scf::SCFDialect, gpu::GPUDialect>();
   MLIRContext context(registry);
   auto module = parseSourceString<ModuleOp>(fixture, &context);
@@ -96,16 +96,16 @@ int main() {
   }
   // Analysis is read-only and repeatable.
   for (auto *alloc : groups[0].allocations)
-    check(!alloc->hasAttr("frisk.shared_pack"), "analysis does not publish speculative attributes");
+    check(!alloc->hasAttr("weft.shared_pack"), "analysis does not publish speculative attributes");
   auto again = planSharedMemory(function, layouts, *hw, options);
   check(again.groups[0].selected == plan.groups[0].selected, "deterministic selection");
 
   // Explicit composed XOR is independent of tensor names and argument order.
   OpBuilder builder(&context);
   for (auto *alloc : groups[0].allocations) {
-    alloc->setAttr("frisk.shared_pack", builder.getI64IntegerAttr(8));
-    alloc->setAttr("frisk.shared_pack_axis", builder.getI64IntegerAttr(1));
-    alloc->setAttr("frisk.shared_swizzles", builder.getDenseI64ArrayAttr({8,6,9,3}));
+    alloc->setAttr("weft.shared_pack", builder.getI64IntegerAttr(8));
+    alloc->setAttr("weft.shared_pack_axis", builder.getI64IntegerAttr(1));
+    alloc->setAttr("weft.shared_swizzles", builder.getDenseI64ArrayAttr({8,6,9,3}));
   }
   auto composed = planSharedMemory(function, layouts, *hw, options);
   check(!composed.groups[0].candidates.empty(), "composed swizzle is representable");
@@ -116,11 +116,11 @@ int main() {
   // Its enabled alternative can use 4B; a forced 8B request must fail atomically.
   AsyncCopyGmToShmOp copy;
   function.walk([&](AsyncCopyGmToShmOp op) { copy = op; });
-  copy->setAttr("frisk.dma_bytes", builder.getI64IntegerAttr(8));
+  copy->setAttr("weft.dma_bytes", builder.getI64IntegerAttr(8));
   auto forced = planSharedMemory(function, layouts, *hw, options);
   check(!forced.groups[0].selected, "unsupported forced exporter is not silently narrowed");
   check(failed(forced.publish(layouts)), "unexportable explicit request rejects publication");
-  for (auto *alloc : groups[0].allocations) check(!alloc->hasAttr("frisk.shared_plan"), "failed plan publishes nothing");
+  for (auto *alloc : groups[0].allocations) check(!alloc->hasAttr("weft.shared_plan"), "failed plan publishes nothing");
 
   auto bufferExporter = options;
   bufferExporter.exportableDMABytes = {4, 8, 16};
@@ -128,8 +128,8 @@ int main() {
   check(enabled8.groups[0].selected.has_value(), "buffer exporter accepts explicit composed 8B DMA");
   auto &dma8 = enabled8.groups[0].candidates[*enabled8.groups[0].selected].copies[0];
   check(dma8.bytesPerLane == 8 && succeeded(enabled8.publish(layouts)), "publish 8B copy plan");
-  check(copy->getAttrOfType<AffineMapAttr>("frisk.dma_destination_map").getValue() == dma8.destination &&
-        copy->getAttrOfType<AffineMapAttr>("frisk.dma_source_map").getValue() == dma8.sourceCoordinates,
+  check(copy->getAttrOfType<AffineMapAttr>("weft.dma_destination_map").getValue() == dma8.destination &&
+        copy->getAttrOfType<AffineMapAttr>("weft.dma_source_map").getValue() == dma8.sourceCoordinates,
         "IR emission receives the exact analyzed ownership and source maps");
 
   // A new unknown access invalidates the entire alias group, including direct users.
@@ -150,7 +150,7 @@ int main() {
   auto publishPlan = planSharedMemory(publishFn, publishLayouts, *hw, options);
   check(succeeded(publishPlan.publish(publishLayouts)), "publish all proven aliases and copy plans");
   for (auto *alloc : publishPlan.groups[0].group.allocations)
-    check(alloc->hasAttr("frisk.shared_plan"), "every alternative receives the final layout");
+    check(alloc->hasAttr("weft.shared_plan"), "every alternative receives the final layout");
   auto scalar = parseSourceString<ModuleOp>(R"mlir(
     module {
       func.func @scalar() attributes {thread_num = 64 : i32} {
@@ -183,7 +183,7 @@ int main() {
   auto tailModule = parseSourceString<ModuleOp>(tailText, &context);
   check(bool(tailModule), "parse whole-wave tail fixture");
   auto tailFn = *tailModule->getOps<func::FuncOp>().begin();
-  tailFn.walk([&](AsyncCopyGmToShmOp op) { op->setAttr("frisk.dma_bytes", builder.getI64IntegerAttr(8)); });
+  tailFn.walk([&](AsyncCopyGmToShmOp op) { op->setAttr("weft.dma_bytes", builder.getI64IntegerAttr(8)); });
   auto tailLayouts = makeLayouts(tailFn);
   auto bufferExportWithTail = options;
   bufferExportWithTail.exportableDMABytes = {4, 8, 16}; // Actual buffer-asm capability.

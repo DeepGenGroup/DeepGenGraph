@@ -1,6 +1,6 @@
 // Standalone bridge for testing Base IR without rerunning the frontend.
 #include "Pipeline/ScheduleJSON.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "Dialect/Deepgengraph/IR/DeepgengraphDialect.h"
 #include "mlir/InitAllDialects.h"
 #include "mlir/Parser/Parser.h"
@@ -9,10 +9,10 @@
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);
-  registry.insert<mlir::frisk::FriskDialect, mlir::deepgengraph::DeepgengraphDialect>();
+  registry.insert<mlir::weft::WeftDialect, mlir::deepgengraph::DeepgengraphDialect>();
   mlir::MLIRContext context(registry);
   mlir::pipeline::ScheduleJSONOptions options;
-  if (argc < 2) { llvm::errs() << "usage: FriskScheduleJSONTest input.mlir --export=file [--import=file] [--baseline=file] [--loop=function:id] [--ir=file]\n"; return 1; }
+  if (argc < 2) { llvm::errs() << "usage: WeftScheduleJSONTest input.mlir --export=file [--import=file] [--baseline=file] [--loop=function:id] [--ir=file]\n"; return 1; }
   for (int i = 2; i < argc; ++i) {
     llvm::StringRef arg(argv[i]);
     if (arg.consume_front("--export=")) options.exportPath = arg.str();

@@ -1,8 +1,8 @@
 #include "Analysis/LowerInfo.h"
 #include "Analysis/WmmaLayout.h"
 #include "Analysis/HardwareSpecification.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
-#include "Dialect/Frisk/Utils/Utils.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
+#include "Dialect/Weft/Utils/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 template<typename T>
 void show_vector(llvm::SmallVector<T, 2> vec, const std::string& name) {
@@ -305,7 +305,7 @@ void LowerInfoMap::addLowerInfo(mlir::Operation *op, LowerInfo info, bool isConf
 }
 
 // 应该在 rewriter.replace 替换旧值之前执行本函数
-void LowerInfoMap::updateLowerInfoForLayoutConvertOp(frisk::ConvertLayoutOp op, LowerInfo _newInfo){
+void LowerInfoMap::updateLowerInfoForLayoutConvertOp(weft::ConvertLayoutOp op, LowerInfo _newInfo){
   mlir::Value newSSA = op->getResult(0);
   mlir::Value oldSSA = op->getOperand(0);
   auto oldInfo = getLowerInfo(oldSSA, op.getOperation());
@@ -431,10 +431,10 @@ void LowerInfoMap::conflictResolve() {
         coordXY_t max_tod_sz = {0,0};
         for(int i=0;i<bufferInfoCandidates.size();++i){
           int ignoreDim = -1;
-          if(mlir::isa<frisk::ReduceOp>(bufferInfoCandidates[i].op)){
+          if(mlir::isa<weft::ReduceOp>(bufferInfoCandidates[i].op)){
             // 当buffer作为 reduceOp的 out buffer时，可忽略 reducedim 的layout数值
             if(bufferInfoCandidates[i].pos >= LowerInfo::BufPos::Out){
-              auto realType = mlir::dyn_cast<frisk::ReduceOp>(bufferInfoCandidates[i].op);
+              auto realType = mlir::dyn_cast<weft::ReduceOp>(bufferInfoCandidates[i].op);
               ignoreDim = realType.getDim();
             }
           }
@@ -485,7 +485,7 @@ void LowerInfoMap::conflictResolve() {
     auto buffer = ent.getFirst();
     auto &lowerInfos = ent.getSecond();
     for(auto& info : lowerInfos){
-      // infoMap.insert(const std::pair<std::pair<mlir::Value, mlir::Operation *>, mlir::frisk::LowerInfo> &KV)
+      // infoMap.insert(const std::pair<std::pair<mlir::Value, mlir::Operation *>, mlir::weft::LowerInfo> &KV)
       infoMap.insert({{info.buffer, info.op}, info});
     }
   }
@@ -608,7 +608,7 @@ static LowerInfo *getNearestInferedInfoEither(LowerInfoMap &infoMap,
   return infoMap.getNearestInferedInfo(iterArg, currOp, !preferBefore);
 }
 
-static bool isFriskArithmeticOp(Operation *op) {
+static bool isWeftArithmeticOp(Operation *op) {
   // Matrix reads change physical lane addressing, but preserve the logical
   // WMMA distribution already proven by the selection pass.
   if (auto read = dyn_cast<ReadMatrixFromShmOp>(op))
@@ -664,7 +664,7 @@ LowerInfoAnalysis::collectNeedInferOps(mlir::Operation *kernelOp) {
   _kernelOp.walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
     if (isa<CopyOp, BlockOp, GemmOp, ReduceOp, FillOp>(op) ||
         isLayoutControlOp(op) ||
-        isFriskArithmeticOp(op)) {
+        isWeftArithmeticOp(op)) {
       need_infer_ops.push_back(op);
     }
   });
@@ -727,18 +727,18 @@ LowerInfoAnalysis::GemmProblem LowerInfoAnalysis::getGemmProblem(GemmOp gemmOp) 
 MMAInstInfo* LowerInfoAnalysis::selectGemmInst(LowerInfoAnalysis::GemmProblem problem, HWSpecification* hw){
   MMAInstInfo* ret = nullptr;
   int max_m = 0, max_n = 0, max_k = 0;
-  auto _GetFriskDTypeFromBuffer = [](Type ty){
+  auto _GetWeftDTypeFromBuffer = [](Type ty){
     auto ety = mlir::cast<ShapedType>(ty).getElementType();
     if(ety.isF16()){
-      return FriskDType::f16;
+      return WeftDType::f16;
     }
     if(ety.isF32()){
-      return FriskDType::f32;
+      return WeftDType::f32;
     }
   };
-  auto aTy = _GetFriskDTypeFromBuffer(problem.aType);
-  auto bTy = _GetFriskDTypeFromBuffer(problem.bType);
-  auto cTy = _GetFriskDTypeFromBuffer(problem.cType);
+  auto aTy = _GetWeftDTypeFromBuffer(problem.aType);
+  auto bTy = _GetWeftDTypeFromBuffer(problem.bType);
+  auto cTy = _GetWeftDTypeFromBuffer(problem.cType);
   for(auto& inst : hw->gemmInfo.validInsts){
     // 如果 inst 的 mnk在其中最大，且mnk小于 bm bn bk, 且dtype符合 problem的elementType, 则选择该inst
     if(inst.desc_c.elementType == cTy && inst.desc_a.elementType == aTy && inst.desc_b.elementType == bTy){
@@ -762,13 +762,13 @@ bool LowerInfoAnalysis::getDirectGemmBlockLayout(
 ) {
   // Explicit wave placement must agree for both QK and its dependent PV.
   auto kernel = anchor->getParentOfType<func::FuncOp>();
-  if (kernel && kernel->hasAttr("frisk.block_warps")) {
-    auto layout = kernel->getAttrOfType<DenseI64ArrayAttr>("frisk.block_warps");
+  if (kernel && kernel->hasAttr("weft.block_warps")) {
+    auto layout = kernel->getAttrOfType<DenseI64ArrayAttr>("weft.block_warps");
     if (hw->getKind() != HW_KIND_DCU || !layout || layout.size() != 2 ||
         layout[0] <= 0 || layout[1] <= 0 ||
         thread_num % hw->getWarpsize() != 0 ||
         layout[0] * layout[1] != thread_num / hw->getWarpsize()) {
-      anchor->emitError("frisk.block_warps must match the DCU block wave count");
+      anchor->emitError("weft.block_warps must match the DCU block wave count");
       return false;
     }
     block_layout = {layout[0], layout[1]};
@@ -800,19 +800,19 @@ coordXY_t LowerInfoAnalysis::getNewBufferSenamtic(coordXY_t semantic){
   return {LowerInfoAnalysis::gemmCount * semantic[0],LowerInfoAnalysis::gemmCount* semantic[1]};
 }
 
-// Pick the GEMM C layout requested by the frisk.*b_permute attributes. A shape
+// Pick the GEMM C layout requested by the weft.*b_permute attributes. A shape
 // neither permutation can express keeps the contiguous C shuffle.
 static void applyWmmaCLayoutMethod(LowerInfo &info, Operation *gemm, OpBuilder &b) {
-  bool permute = gemm->hasAttr("frisk.b_permute");
-  bool innerPermute = gemm->hasAttr("frisk.inner_inst_b_permute");
+  bool permute = gemm->hasAttr("weft.b_permute");
+  bool innerPermute = gemm->hasAttr("weft.inner_inst_b_permute");
   if (permute && makeWmmaBPermutedC(info)) {
-    gemm->setAttr("frisk.wmma_layout_applied", b.getStringAttr("b-permute"));
+    gemm->setAttr("weft.wmma_layout_applied", b.getStringAttr("b-permute"));
   } else if (innerPermute && makeWmmaInnerInstBPermutedC(info)) {
-    gemm->setAttr("frisk.wmma_layout_applied", b.getStringAttr("inner-inst-b-permute"));
-  } else if (gemm->hasAttr("frisk.contiguous_c")) {
+    gemm->setAttr("weft.wmma_layout_applied", b.getStringAttr("inner-inst-b-permute"));
+  } else if (gemm->hasAttr("weft.contiguous_c")) {
     makeWmmaCContiguous(info);
     if (permute || innerPermute)
-      gemm->setAttr("frisk.wmma_layout_applied", b.getStringAttr("shuffle-fallback"));
+      gemm->setAttr("weft.wmma_layout_applied", b.getStringAttr("shuffle-fallback"));
   }
 }
 
@@ -1237,7 +1237,7 @@ void LowerInfoMap::resolveGemmLayouts(Operation *root) {
     LowerInfo computation = *result;
     // B permutation changes logical columns, not the hardware register
     // descriptor. Preserve its logicalTransform on both C and the acc seed.
-    if (gemm->hasAttr("frisk.contiguous_c") && !result->logicalTransform)
+    if (gemm->hasAttr("weft.contiguous_c") && !result->logicalTransform)
       computation.base_layout = result->mmaInst->desc_c;
     computation.convertFrom = nullptr;
     gemmLayouts.try_emplace(gemm, GemmLayouts{computation, *result});
@@ -1385,8 +1385,8 @@ bool LowerInfoAnalysis::inferReduceOp(Operation *op, LowerInfoMap &buf_info_maps
   // 检查srcInfo
   auto srcType = mlir::cast<MemRefType>(src.getType());
   auto dstType = mlir::cast<MemRefType>(dst.getType());
-  assert(srcType.getMemorySpaceAsInt() == int(friskMs::Shared));
-  assert(dstType.getMemorySpaceAsInt() == int(friskMs::Shared));
+  assert(srcType.getMemorySpaceAsInt() == int(weftMs::Shared));
+  assert(dstType.getMemorySpaceAsInt() == int(weftMs::Shared));
   auto shape = srcType.getShape();
   auto required_src = shape[0] * shape[1] / LowerInfoAnalysis::block_threads;
   
@@ -1512,7 +1512,7 @@ bool LowerInfoAnalysis::inferOtherSimpleOp(
 bool LowerInfoAnalysis::inferArithmeticOp(Operation *op,
                                           LowerInfoMap &buf_info_maps,
                                           bool preferBefore) {
-  if (!isFriskArithmeticOp(op)) {
+  if (!isWeftArithmeticOp(op)) {
     return false;
   }
 
@@ -1615,7 +1615,7 @@ bool LowerInfoAnalysis::inferRelyOp(Operation *op, LowerInfoMap &buf_info_maps,
   for (const auto &opd : op->getOperands()) {
     addMemrefToCheck(opd);
   }
-  if (isFriskArithmeticOp(op) || isa<CopyOp, affine::AffineForOp>(op)) {
+  if (isWeftArithmeticOp(op) || isa<CopyOp, affine::AffineForOp>(op)) {
     for (Value result : op->getResults()) {
       addMemrefToCheck(result);
     }
@@ -1692,7 +1692,7 @@ bool LowerInfoAnalysis::inferRelyOp(Operation *op, LowerInfoMap &buf_info_maps,
     return inferRelyGemmOp(op, buf_info_maps, hw, preferBefore);
   if (isa<ReduceOp>(op))
     return inferReduceOp(op, buf_info_maps, preferBefore);
-  if (isFriskArithmeticOp(op))
+  if (isWeftArithmeticOp(op))
     return inferArithmeticOp(op, buf_info_maps, preferBefore);
 
   op->emitError("unsupported operation in LowerInfo inference");
@@ -1734,7 +1734,7 @@ LowerInfoMap* LowerInfoAnalysis::run(mlir::Operation* kernelOp, const std::strin
   SmallVector<int> gemmOpIds {};
   for(int i=0;i<opOrderVec.size();++i){
     auto op = opOrderVec[i];
-    if(op != nullptr && mlir::isa<frisk::GemmOp>(op)){
+    if(op != nullptr && mlir::isa<weft::GemmOp>(op)){
       gemmOpIds.push_back(i);
     }
   }
@@ -1751,7 +1751,7 @@ LowerInfoMap* LowerInfoAnalysis::run(mlir::Operation* kernelOp, const std::strin
     return op != nullptr &&
            (isa<CopyOp, BlockOp, GemmOp, ReduceOp>(op) ||
             isLayoutControlOp(op) ||
-            isFriskArithmeticOp(op));
+            isWeftArithmeticOp(op));
   };
   auto tryInferAt = [&](int opId, bool collectConflict, bool preferBefore) -> bool {
     if (opId <= 0 || opId >= static_cast<int>(opOrderVec.size())) {

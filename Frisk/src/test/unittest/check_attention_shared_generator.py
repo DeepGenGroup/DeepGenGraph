@@ -138,9 +138,9 @@ class SharedAttentionGeneratorTests(unittest.TestCase):
                         self.assertIn("%qScaled = deepgengraph.mul %qTile, %scale : (tensor<32x64xf16>, tensor<1xf16>)", kernel)
                         self.assertNotIn("block_advance", kernel)
                         if bk is None:
-                            self.assertNotIn("frisk.attention_tiles", kernel)
+                            self.assertNotIn("weft.attention_tiles", kernel)
                         else:
-                            self.assertIn(f"frisk.attention_tiles = array<i64: {bk}, {bk}>", kernel)
+                            self.assertIn(f"weft.attention_tiles = array<i64: {bk}, {bk}>", kernel)
 
     def test_hint_rejects_non_hardware_tiles(self):
         for bk in (0, -16, 8, 24, 80):
@@ -150,7 +150,7 @@ class SharedAttentionGeneratorTests(unittest.TestCase):
     def test_hint_changes_no_tensor_computation(self):
         outputs = [generate_ir(TEMPLATE.read_text(), 32, 16, bk, s=64, d=64)[0]
                    for bk in (None, 16, 32, 64)]
-        strip_hint = lambda ir: re.sub(r"frisk.attention_tiles = array<i64: \d+, \d+>, ", "", ir)
+        strip_hint = lambda ir: re.sub(r"weft.attention_tiles = array<i64: \d+, \d+>, ", "", ir)
         self.assertEqual(len(set(map(strip_hint, outputs))), 1)
 
     def test_generated_tensor_cpu_attention(self):
@@ -172,7 +172,7 @@ class SharedAttentionGeneratorTests(unittest.TestCase):
                         output = np.full_like(q, np.nan)
                         for batch, head, block in ((0, 0, 0), (1, 2, (s - 1) // bm)):
                             execute_tensor(nodes, {"%bz": batch, "%by": head, "%bx": block,
-                                "checked_io": "frisk.checked_global_io" in ir,
+                                "checked_io": "weft.checked_global_io" in ir,
                                 "%argQ": q, "%argK": k, "%argV": v, "%argO": output})
                             start, end = block * bm, min((block + 1) * bm, s)
                             key_end = end if causal else s
@@ -192,7 +192,7 @@ class SharedAttentionGeneratorTests(unittest.TestCase):
             result = subprocess.run(command, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(Path(result.stdout.strip()), path)
-            self.assertIn("frisk.attention_tiles = array<i64: 16, 16>", path.read_text())
+            self.assertIn("weft.attention_tiles = array<i64: 16, 16>", path.read_text())
             tool = ROOT / "3rd/build/test/ThreadTilingTest"
             if tool.is_file():
                 result = subprocess.run([str(tool), str(path), "--verify-each"],

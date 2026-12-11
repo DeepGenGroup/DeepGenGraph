@@ -35,7 +35,7 @@ func.func @{name}(%a: memref<8xf32>, %base: index) -> f32 {{
     %element = vector.extract %v[0] : f32 from vector<1xf32>
     %sum = arith.addf %acc, %element : f32
     affine.yield %sum : f32
-  }} {{frisk.fragment_loop}}
+  }} {{weft.fragment_loop}}
   return %out : f32
 }}
 '''
@@ -48,12 +48,12 @@ FUSED = r'''func.func @fused(%a: memref<8xf32>, %base: index) -> f32 {
     %x = memref.load %a[%i] : memref<8xf32>
     %r = vector.insert %x, %v[%i] : f32 into vector<4xf32>
     affine.yield %r : vector<4xf32>
-  } {frisk.fragment_loop}
+  } {weft.fragment_loop}
   %sum = affine.for %i = 0 to 4 iter_args(%acc = %zero) -> f32 {
     %x = vector.extract %tile[%i] : f32 from vector<4xf32>
     %r = arith.addf %acc, %x : f32
     affine.yield %r : f32
-  } {frisk.fragment_loop}
+  } {weft.fragment_loop}
   return %sum : f32
 }
 '''
@@ -153,12 +153,12 @@ def main():
         for name, (text, should_pipeline, answer) in cases.items():
             src, dst = directory / f'{name}.mlir', directory / f'{name}.out.mlir'
             src.write_text(text)
-            run([TOOL, src, '--frisk-frag-ir-reorder', '--verify-each', '-o', dst])
+            run([TOOL, src, '--weft-frag-ir-reorder', '--verify-each', '-o', dst])
             ir = dst.read_text()
-            assert not re.search(r'(?<!!)frisk\.fragment(?:\s|_yield\b)', ir)
-            assert ('frisk.pipelined' in ir) == should_pipeline, (name, ir)
+            assert not re.search(r'(?<!!)weft\.fragment(?:\s|_yield\b)', ir)
+            assert ('weft.pipelined' in ir) == should_pipeline, (name, ir)
             if name == 'fused':
-                assert 'frisk.fused' in ir, ir
+                assert 'weft.fused' in ir, ir
             if should_pipeline:
                 assert '"prologue"' in ir and '"prefetch"' in ir
                 assert ir.index('"prefetch"') < ir.index('arith.addf')
@@ -167,7 +167,7 @@ def main():
                 assert ir.count('memref.load') == 2, ir
                 assert ir.count('arith.addf') == 2, ir
             twice = directory / f'{name}.twice.mlir'
-            run([TOOL, dst, '--frisk-frag-ir-reorder', '-o', twice])
+            run([TOOL, dst, '--weft-frag-ir-reorder', '-o', twice])
             assert ir == twice.read_text(), (name, 'non-idempotent schedule')
             if answer is not None:
                 cpu.append(text)
@@ -196,31 +196,31 @@ def main():
         source.write_text('\n'.join(cpu) + main_ir)
         for mode in ['baseline', 'scheduled']:
             plain, low, ll = [directory / (mode + suffix) for suffix in ['.mlir', '.llvm.mlir', '.ll']]
-            passes = ['--frisk-frag-ir-reorder'] if mode == 'scheduled' else []
-            run([TOOL, source, *passes, '--lower-frisk-fragments', '-o', plain])
-            assert 'frisk.fragment ' not in plain.read_text()
+            passes = ['--weft-frag-ir-reorder'] if mode == 'scheduled' else []
+            run([TOOL, source, *passes, '--lower-weft-fragments', '-o', plain])
+            assert 'weft.fragment ' not in plain.read_text()
             run([LLVM/'mlir-opt', plain, '--lower-affine', '--convert-scf-to-cf',
                  '--convert-vector-to-llvm', '--finalize-memref-to-llvm', '--convert-arith-to-llvm',
                  '--convert-func-to-llvm', '--convert-cf-to-llvm', '--reconcile-unrealized-casts', '-o', low])
             run([LLVM/'mlir-translate', '--mlir-to-llvmir', low, '-o', ll])
             run([LLVM/'lli', ll])
             print('PASS CPU', mode)
-        base = HERE / 'test_friskBaseDebug.mlir'
+        base = HERE / 'test_weftBaseDebug.mlir'
         tile, finalized, scheduled, late = [directory / (x+'.mlir') for x in ['tile','final','scheduled','late']]
-        run([TOOL, base, '--convert-friskbase-to-thread', '-o', tile])
+        run([TOOL, base, '--convert-weftbase-to-thread', '-o', tile])
         run([TOOL, tile, '--finalize-thread-tiling', '-o', finalized])
         for file in [tile, finalized]:
             text = file.read_text()
-            assert text.count('frisk.warp_mma_rr') == 2, file
+            assert text.count('weft.warp_mma_rr') == 2, file
             assert text.count('iterLabel = "gemm_k"') == 2, file
             assert text.count('iterLabel = "gemm_mn"') == 2, file
-            assert 'frisk.shm_pool' not in text, 'reuse must wait for scheduling'
-        run([TOOL, finalized, '--frisk-frag-ir-reorder', '-o', scheduled])
+            assert 'weft.shm_pool' not in text, 'reuse must wait for scheduling'
+        run([TOOL, finalized, '--weft-frag-ir-reorder', '-o', scheduled])
         text = scheduled.read_text()
-        assert 'frisk.pipelined' in text and 'frisk.fused' in text
+        assert 'weft.pipelined' in text and 'weft.fused' in text
         assert text.count('"prefetch"') >= 2, 'GEMM operands should be pipelined'
-        run([TOOL, scheduled, '--lower-frisk-fragments', '-o', late])
-        assert not re.search(r'frisk\.fragment(?:\s|_yield\b)', late.read_text()), 'no fragment region operations may be emitted'
+        run([TOOL, scheduled, '--lower-weft-fragments', '-o', late])
+        assert not re.search(r'weft\.fragment(?:\s|_yield\b)', late.read_text()), 'no fragment region operations may be emitted'
         print('PASS attention: preserved MN/K, scheduled prefetch, late lowering')
         if SCHEDULE_ONLY:
             return
@@ -233,11 +233,11 @@ def main():
         assert result.returncode == 0, result.stdout[-8000:]
         log = result.stdout
         scheduled_ir = log.split('---------- after createFinalizeThreadTilingPass ---------', 1)[1].split(
-            '---- after lower-frisk-fragments -----', 1)[0]
-        assert 'frisk.pipelined' in scheduled_ir and '"prefetch"' in scheduled_ir
+            '---- after lower-weft-fragments -----', 1)[0]
+        assert 'weft.pipelined' in scheduled_ir and '"prefetch"' in scheduled_ir
         optimized = log.split('---- after createIRDeepOptimizePass -----', 1)[1].split(
             '---- after affine-scalrep -----', 1)[0]
-        assert not re.search(r'frisk\.fragment(?:\s|_yield\b)', optimized)
+        assert not re.search(r'weft\.fragment(?:\s|_yield\b)', optimized)
         for line in optimized.splitlines():
             if re.search(r'vector\.(insert|extract)\s', line):
                 assert '%' not in line.split('[', 1)[1].split(']', 1)[0], line

@@ -95,7 +95,7 @@ class CrossBNK0(unittest.TestCase):
         off = self.export(text, '0'); on = self.export(text)
         self.assertIn('Cross BN K0: skipped', on.stderr)
         self.assertEqual(instructions(off.stdout), instructions(on.stdout))
-        self.assertNotIn('"frisk.cross_bn_k0"=', on.stdout)
+        self.assertNotIn('"weft.cross_bn_k0"=', on.stdout)
 
     def test_generic_and_renamed(self):
         for threads, packets, width, tiles in [(64,1,8,1), (128,2,8,7), (256,1,16,19), (64,4,16,3)]:
@@ -103,7 +103,7 @@ class CrossBNK0(unittest.TestCase):
                 text = fixture(threads, packets, width, tiles)
                 result = self.export(text)
                 self.assertIn(f'packets={packets}, slot-bytes={threads*packets*width}, overlap-mmac=1, sum-anchors=1', result.stderr)
-                self.assertIn('"frisk.cross_bn_k0"="sum-anchor-v1"', result.stdout)
+                self.assertIn('"weft.cross_bn_k0"="sum-anchor-v1"', result.stdout)
                 self.assertEqual(result.stdout.count('call void @llvm.amdgcn.s.barrier'), text.count('call void @llvm.amdgcn.s.barrier'))
                 self.assertEqual(result.stdout.count('s_waitcnt vmcnt(0)'), text.count('s_waitcnt vmcnt(0)'))
                 self.assertIn(f'icmp ult i32 %next, {tiles}', result.stdout)
@@ -121,7 +121,7 @@ class CrossBNK0(unittest.TestCase):
 
     def test_shared_plan_only_anchors_sums(self):
         source = fixture().replace('!reqd_work_group_size !0 {', '#1 !reqd_work_group_size !0 {')
-        source += '\nattributes #1 = { "frisk.cross_bn_k0"="shared-plan-v1" }\n'
+        source += '\nattributes #1 = { "weft.cross_bn_k0"="shared-plan-v1" }\n'
         first = self.export(source)
         self.assertIn('Cross BN K0 sum anchors: 1', first.stderr)
         self.assertNotIn('k0.prime', first.stdout)

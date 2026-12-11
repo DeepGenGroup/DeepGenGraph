@@ -5,7 +5,7 @@
 #include "Pipeline/SharedPipelinePlan.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
@@ -30,7 +30,7 @@ using namespace mlir;
 namespace {
 // Consume storage declarations without allocating or assigning slots.
 static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
-  using namespace frisk;
+  using namespace weft;
   using namespace pipeline;
   for (Operation *owner = block.getParentOp(); owner; owner = owner->getParentOp())
     if (hasAnyScheduleAttr(owner)) return;
@@ -103,7 +103,7 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
 // cannot cross a write, synchronization or another scheduled task. In this IR
 // elementwise ops may still return memrefs denoting fresh computed tiles.
 static bool readOnlyTileConditional(Operation *op) {
-  using namespace frisk;
+  using namespace weft;
   using namespace pipeline;
   if (!isa<scf::IfOp>(op)) return false;
   for (Region &region : op->getRegions())
@@ -138,7 +138,7 @@ static bool readOnlyTileConditional(Operation *op) {
 }
 
 static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
-  using namespace frisk;
+  using namespace weft;
   using namespace pipeline;
   Block *body;
   Value iv;

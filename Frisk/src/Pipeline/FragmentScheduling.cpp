@@ -1,12 +1,12 @@
 #include "Pipeline/FragmentScheduling.h"
-#include "Conversion/FriskToBase/Passes.h"
+#include "Conversion/WeftToBase/Passes.h"
 #include "Conversion/VectorCanonicalization.h"
 #include "Pipeline/PipelineSchedule.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 struct FragmentSchedulingPipelineOptions
     : PassPipelineOptions<FragmentSchedulingPipelineOptions> {
@@ -34,7 +34,7 @@ void buildFragmentSchedulingPipeline(
   if (options.deferLaneSum)
     pm.addNestedPass<func::FuncOp>(createFragmentDeferLaneSumPass(true, options.waveSize));
   if (options.heuristicScheduling)
-    pm.addNestedPass<func::FuncOp>(createFriskFragIRReorderPass());
+    pm.addNestedPass<func::FuncOp>(createWeftFragIRReorderPass());
   pm.addPass(createVectorSafeCanonicalizerPass());
   pm.addPass(createCSEPass());
   if (options.simplifyLoopControl) {
@@ -55,7 +55,7 @@ void buildFragmentSchedulingPipeline(
 
 void registerFragmentSchedulingPipeline() {
   static PassPipelineRegistration<FragmentSchedulingPipelineOptions> registration(
-      "frisk-fragment-scheduling",
+      "weft-fragment-scheduling",
       "Schedule fragment loops and DMA around loop specialization and invariant retention",
       [](OpPassManager &pm, const FragmentSchedulingPipelineOptions &options) {
         buildFragmentSchedulingPipeline(pm, {options.heuristicScheduling,
@@ -69,4 +69,4 @@ void registerFragmentSchedulingPipeline() {
   (void)registration;
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

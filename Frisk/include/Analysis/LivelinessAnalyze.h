@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 /// Storage liveness, not SSA descriptor liveness. Positions refer to operations
 /// in the function entry block for diagnostics. Interference additionally
@@ -83,7 +83,7 @@ struct ShmReuseStats {
 /// carriers, including loop backedges and exit drains. Unknown/escaping uses or
 /// tasks without a guaranteed completion are excluded. Multi-
 /// block functions and accesses inside unsupported regions are also excluded.
-/// For full physical coverage, run after FinalizeThreadTiling: outstanding Frisk bridges
+/// For full physical coverage, run after FinalizeThreadTiling: outstanding Weft bridges
 /// defer physical accesses and are intentionally treated as unsupported uses.
 /// Analysis/plan contain IR handles and must be recomputed after modifying IR.
 ShmLivenessResult analyzeShmLiveness(func::FuncOp kernel);
@@ -121,6 +121,6 @@ bool isInBlockUniformControlFlow(Operation *op);
 /// scratch allocations or fix storage before physical scheduling.
 bool reuseSharedMemory(func::FuncOp kernel, ShmReuseStats *stats = nullptr);
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif // DEEPGENGRAPH_ANALYSIS_LIVELINESSANALYZE_H

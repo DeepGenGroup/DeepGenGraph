@@ -40,7 +40,7 @@ no:
     prepared = run('--export-contracts-only', source)
     assert 'asm sideeffect' not in body(prepared, 'mma')
     assert 'asm sideeffect "", "=v,0"' in body(prepared, 'anchor')
-    assert '!frisk.register_lifetimes' in body(prepared, 'anchor')
+    assert '!weft.register_lifetimes' in body(prepared, 'anchor')
     groups = dict(re.findall(r'attributes #(\d+) = \{([^}]*)\}', prepared))
     for name in ('mma', 'anchor'):
         group = re.search(r'\) #(\d+)', body(prepared, name))[1]
@@ -56,7 +56,7 @@ no:
 
     cleaned = run('--cleanup-llvm-only', source)
     assert 'asm sideeffect' in body(cleaned, 'mma')
-    assert '!frisk.register_lifetimes' not in cleaned
+    assert '!weft.register_lifetimes' not in cleaned
     assert 'memory(none)' not in cleaned
     assert 'add i32' not in cleaned and 'br i1 true' not in cleaned
     assert 'ret i32 %x' in cleaned

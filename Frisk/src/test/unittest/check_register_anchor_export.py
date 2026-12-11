@@ -17,7 +17,7 @@ def main():
         return p.stdout if ok else p.stderr
 
     def export(source, ok=True):
-        return run(binary / 'FriskSemanticsTest', source, '-', '--llvm', ok=ok)
+        return run(binary / 'WeftSemanticsTest', source, '-', '--llvm', ok=ok)
 
     def canonical(source):
         text = run(llvm / 'opt', source, '-S', '-passes=verify', '-o', '-', '-')
@@ -27,7 +27,7 @@ def main():
 
     def fixture(typ):
         return f'''module {{ llvm.func @anchor(%x: {typ}) -> {typ} {{
-          %r = llvm.inline_asm has_side_effects convergent {{frisk.register_anchor}}
+          %r = llvm.inline_asm has_side_effects convergent {{weft.register_anchor}}
             "", "=v,0" %x : ({typ}) -> {typ}
           llvm.return %r : {typ}
         }} }}'''
@@ -42,14 +42,14 @@ def main():
             for attr in ('memory(none)', 'nounwind', 'willreturn', 'convergent'):
                 assert attr in groups[group], (line, groups[group])
             assert 'speculatable' not in groups[group]
-            assert '!frisk.register_lifetimes' in line
+            assert '!weft.register_lifetimes' in line
 
     for typ in ('vector<4xf32>', 'vector<4xf16>'):
         source = fixture(typ)
         direct = export(source)
         check_anchors(direct, 1)
-        unmarked = export(source.replace(' {frisk.register_anchor}', ''))
-        assert '!frisk.register_lifetimes' not in unmarked
+        unmarked = export(source.replace(' {weft.register_anchor}', ''))
+        assert '!weft.register_lifetimes' not in unmarked
         assert 'memory(none)' not in unmarked
         prepared = run(binary / 'LegacyLLVMExportTest', unmarked, '--export-contracts-only', '-')
         assert canonical(direct) == canonical(prepared)
@@ -69,22 +69,22 @@ def main():
             source.replace('vector<4xf32>', 'vector<8xf32>'),
             source.replace('vector<4xf32>', 'f32')):
         error = export(invalid, ok=False)
-        assert 'frisk.register_anchor' in error and 'contract' in error, error
-    bad_marker = source.replace('{frisk.register_anchor}', '{frisk.register_anchor = "bad"}')
+        assert 'weft.register_anchor' in error and 'contract' in error, error
+    bad_marker = source.replace('{weft.register_anchor}', '{weft.register_anchor = "bad"}')
     assert 'unit marker' in export(bad_marker, ok=False)
 
     # Real convert_pack producer: both boundaries receive the marker and the
     # plain LLVM export already equals the old export + fallback composition.
     pack = '''module { func.func @pack(%x: vector<4xf32>) -> vector<4xf16> {
-      %r = frisk.convert_pack %x {rounding = "rtz"} : vector<4xf32> -> vector<4xf16>
+      %r = weft.convert_pack %x {rounding = "rtz"} : vector<4xf32> -> vector<4xf16>
       return %r : vector<4xf16>
     }}'''
     lowered = run(binary / 'ThreadTilingTest', pack, '--test-async-to-llvm', '--verify-each')
-    assert lowered.count('frisk.register_anchor') == 2, lowered
+    assert lowered.count('weft.register_anchor') == 2, lowered
     assert lowered.count('llvm.inline_asm has_side_effects') == 2, lowered
     direct = export(lowered)
     check_anchors(direct, 2)
-    old = export(lowered.replace('frisk.register_anchor', 'test.unmarked_anchor'))
+    old = export(lowered.replace('weft.register_anchor', 'test.unmarked_anchor'))
     prepared = run(binary / 'LegacyLLVMExportTest', old, '--export-contracts-only', '-')
     assert canonical(direct) == canonical(prepared)
     assert direct.count('asm "v_cvt_pkrtz_f16_f32') == 2

@@ -1,4 +1,4 @@
-add_subdirectory(Frisk)
-add_subdirectory(FriskGraph)
+add_subdirectory(Weft)
+add_subdirectory(WeftGraph)
 add_subdirectory(Deepgengraph)
 add_subdirectory(DeepgengraphTriton)

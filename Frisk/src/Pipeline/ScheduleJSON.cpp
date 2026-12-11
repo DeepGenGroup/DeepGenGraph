@@ -3,8 +3,8 @@
 #include "Pipeline/PipelineSchedule.h"
 #include "Analysis/RegisterPressure.h"
 #include "mlir/Analysis/Liveness.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
-#include "Dialect/Frisk/IR/FriskTraits.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
+#include "Dialect/Weft/IR/WeftTraits.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
@@ -73,9 +73,9 @@ struct Problem {
 Value root(Value value) {
   for (unsigned n = 0; n < 64; ++n) {
     auto *def = value.getDefiningOp();
-    if (auto copy = dyn_cast_or_null<frisk::CopyOp>(def))
+    if (auto copy = dyn_cast_or_null<weft::CopyOp>(def))
       value = copy.getDstMemRef();
-    else if (isa_and_nonnull<frisk::BufferViewOp>(def))
+    else if (isa_and_nonnull<weft::BufferViewOp>(def))
       value = def->getOperand(0);
     else if (auto view = dyn_cast_or_null<ViewLikeOpInterface>(def))
       value = view.getViewSource();
@@ -112,8 +112,8 @@ int64_t elementBytes(Value value) {
 bool shaped(Value value) { return isa<ShapedType>(value.getType()); }
 bool fresh(Value value) {
   auto *def = value.getDefiningOp();
-  return def && (isa<frisk::AllocBufferOp, memref::AllocOp>(def) ||
-                def->hasTrait<frisk::ComputedTile>());
+  return def && (isa<weft::AllocBufferOp, memref::AllocOp>(def) ||
+                def->hasTrait<weft::ComputedTile>());
 }
 bool mayAlias(Value a, Value b) {
   a = root(a); b = root(b);
@@ -141,33 +141,33 @@ void access(Node &node, Value value, bool write) {
 // is diagnostic only; it is not used to justify reordering their internals.
 void classify(Node &node) {
   Operation *op = node.op;
-  if (auto load = dyn_cast<frisk::LoadFragOp>(op)) {
+  if (auto load = dyn_cast<weft::LoadFragOp>(op)) {
     node.kind = space(load.getSource()) == 3 ? "shm_reg" : "copy";
     access(node, load.getSource(), false);
-    node.readBytes = bytes(cast<frisk::FragmentType>(load.getType()).getRegisterType());
-  } else if (auto store = dyn_cast<frisk::StoreFragOp>(op)) {
+    node.readBytes = bytes(cast<weft::FragmentType>(load.getType()).getRegisterType());
+  } else if (auto store = dyn_cast<weft::StoreFragOp>(op)) {
     node.kind = "copy";
     access(node, store.getDestination(), true);
-    node.writeBytes = bytes(cast<frisk::FragmentType>(store.getValue().getType()).getRegisterType());
-  } else if (isa<frisk::GemmFragOp, frisk::ReduceFragOp, frisk::LaneReduceFragOp>(op)) {
-    node.kind = isa<frisk::GemmFragOp>(op) ? "wmma" : "reduce";
+    node.writeBytes = bytes(cast<weft::FragmentType>(store.getValue().getType()).getRegisterType());
+  } else if (isa<weft::GemmFragOp, weft::ReduceFragOp, weft::LaneReduceFragOp>(op)) {
+    node.kind = isa<weft::GemmFragOp>(op) ? "wmma" : "reduce";
     node.compute = 1; // Register SSA dependencies are collected independently.
-  } else if (auto layout = dyn_cast<frisk::ConvertLayoutFragOp>(op);
+  } else if (auto layout = dyn_cast<weft::ConvertLayoutFragOp>(op);
              layout && layout.getShufflePlan()) {
     node.kind = "alu"; node.compute = 1;
-  } else if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(op)) {
+  } else if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
     node.kind = "dma";
     access(node, copy.getSrc(), false); access(node, copy.getDst(), true);
-  } else if (auto copy = dyn_cast<frisk::CopyOp>(op)) {
+  } else if (auto copy = dyn_cast<weft::CopyOp>(op)) {
     access(node, copy.getSrcMemRef(), false); access(node, copy.getDstMemRef(), true);
     node.kind = space(copy.getSrcMemRef()) == 1 && space(copy.getDstMemRef()) == 3
                     ? "copy_gm_shm" : space(copy.getSrcMemRef()) == 3 &&
                       space(copy.getDstMemRef()) == 0 ? "shm_reg" : "copy";
-  } else if (isa<frisk::WaitBufferReadyOp>(op)) {
+  } else if (isa<weft::WaitBufferReadyOp>(op)) {
     node.kind = "wait";
-  } else if (isa<frisk::AllocBufferOp, memref::AllocOp>(op)) {
+  } else if (isa<weft::AllocBufferOp, memref::AllocOp>(op)) {
     node.kind = "alloc"; node.anchor = false;
-  } else if (isa<frisk::ReadMatrixFromShmOp, frisk::CopyToRegOp>(op)) {
+  } else if (isa<weft::ReadMatrixFromShmOp, weft::CopyToRegOp>(op)) {
     node.kind = space(op->getOperand(0)) == 3 ? "shm_reg" : "copy";
     access(node, op->getOperand(0), false);
     for (Value v : op->getResults()) access(node, v, true);
@@ -183,21 +183,21 @@ void classify(Node &node) {
   } else if (auto store = dyn_cast<affine::AffineStoreOp>(op)) {
     node.kind = "copy"; access(node, store.getMemref(), true);
     node.writeBytes = elementBytes(store.getMemref());
-  } else if (isa<frisk::BufferViewOp, ViewLikeOpInterface, memref::CastOp>(op)) {
+  } else if (isa<weft::BufferViewOp, ViewLikeOpInterface, memref::CastOp>(op)) {
     node.kind = "address"; node.anchor = false;
-  } else if (isPure(op) && !op->getNumRegions() && !op->hasTrait<frisk::ComputedTile>()) {
+  } else if (isPure(op) && !op->getNumRegions() && !op->hasTrait<weft::ComputedTile>()) {
     bool address = llvm::all_of(op->getResultTypes(), [](Type t) { return t.isIndex(); });
     node.kind = address ? "address" : "alu"; node.anchor = false;
     for (Value v : op->getOperands()) access(node, v, false);
     for (Value v : op->getResults()) access(node, v, true);
     if (!address) node.compute = op->getNumResults() && shaped(op->getResult(0))
         ? elements(op->getResult(0).getType()) : 1;
-  } else if (op->hasTrait<frisk::ComputedTile>()) {
+  } else if (op->hasTrait<weft::ComputedTile>()) {
     for (Value v : op->getOperands()) access(node, v, false);
     for (Value v : op->getResults()) access(node, v, true);
-    if (isa<frisk::GemmOp>(op)) {
+    if (isa<weft::GemmOp>(op)) {
       node.kind = "wmma";
-      auto gemm = cast<frisk::GemmOp>(op);
+      auto gemm = cast<weft::GemmOp>(op);
       auto a = dyn_cast<ShapedType>(gemm.getA().getType());
       auto c = dyn_cast<ShapedType>(gemm.getC().getType());
       if (a && c && a.hasStaticShape() && c.hasStaticShape() && a.getRank() == 2) {
@@ -207,7 +207,7 @@ void classify(Node &node) {
                            ? -1 : product;
       } else node.compute = -1;
     } else node.compute = op->getNumResults() ? elements(op->getResult(0).getType()) : 1;
-  } else if (auto reduce = dyn_cast<frisk::ReduceOp>(op)) {
+  } else if (auto reduce = dyn_cast<weft::ReduceOp>(op)) {
     node.kind = "reduce";
     access(node, reduce.getSrc(), false); access(node, reduce.getDst(), true);
     node.compute = elements(reduce.getSrc().getType());
@@ -245,7 +245,7 @@ LogicalResult selectLoop(ModuleOp module, StringRef selector, Problem &p) {
       std::string id = (function.getSymName() + ":" + Twine(ordinal++)).str();
       bool work = false;
       loop.walk([&](Operation *op) {
-        work |= isa<frisk::GemmOp, frisk::GemmFragOp, frisk::AsyncCopyGmToShmOp, frisk::CopyOp>(op);
+        work |= isa<weft::GemmOp, weft::GemmFragOp, weft::AsyncCopyGmToShmOp, weft::CopyOp>(op);
       });
       if (!work && selector != id && !loop->hasAttr("cpsat.mainloop")) return;
       candidates.push_back({loop, id, loop->hasAttr("cpsat.mainloop")});
@@ -281,10 +281,10 @@ unsigned normalizeTailCarriers(Loop loop) {
   for (auto [index, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
     auto type = dyn_cast<VectorType>(arg.getType());
     if (!type || yield->getOperand(index) != arg) continue;
-    frisk::CopyOp writer;
+    weft::CopyOp writer;
     bool safe = true;
     for (Operation *user : arg.getUsers()) {
-      auto copy = dyn_cast<frisk::CopyOp>(user);
+      auto copy = dyn_cast<weft::CopyOp>(user);
       if (!copy || copy.getDstMemRef() != arg) continue;
       if (writer || user->getBlock() != loop.getBody()) { safe = false; break; }
       writer = copy;
@@ -304,14 +304,14 @@ unsigned normalizeTailCarriers(Loop loop) {
       if (!top || !top->isBeforeInBlock(writer)) safe = false;
       // Only known readers of a vector value; opaque mutation/escape is not
       // covered by this conversion's full-write proof.
-      auto copy = dyn_cast<frisk::CopyOp>(user);
-      if (!isPure(user) && !user->hasTrait<frisk::ComputedTile>() &&
+      auto copy = dyn_cast<weft::CopyOp>(user);
+      if (!isPure(user) && !user->hasTrait<weft::ComputedTile>() &&
           !(copy && copy.getSrcMemRef() == arg && copy.getDstMemRef() != arg))
         safe = false;
     }
     if (!safe) continue;
     OpBuilder builder(writer);
-    Value next = builder.create<frisk::CopyToRegOp>(writer.getLoc(), type,
+    Value next = builder.create<weft::CopyToRegOp>(writer.getLoc(), type,
                                                    writer.getSrcMemRef());
     for (OpOperand &operand : yield->getOpOperands())
       if (operand.get() == arg) operand.set(next);
@@ -324,9 +324,9 @@ unsigned normalizeTailCarriers(Loop loop) {
 // Expose content dependencies before assigning solver identities. An extract
 // from a fully assembled tile must not depend on unrelated inserted slices.
 // This is SSA normalization, not scheduling: no computational op is moved.
-struct FoldSchedulingExtract : OpRewritePattern<frisk::ExtractFragOp> {
+struct FoldSchedulingExtract : OpRewritePattern<weft::ExtractFragOp> {
   using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(frisk::ExtractFragOp op,
+  LogicalResult matchAndRewrite(weft::ExtractFragOp op,
                                 PatternRewriter &rewriter) const override {
     auto coordinates = [](ValueRange values) -> std::optional<SmallVector<int64_t>> {
       SmallVector<int64_t> result;
@@ -339,13 +339,13 @@ struct FoldSchedulingExtract : OpRewritePattern<frisk::ExtractFragOp> {
     };
     auto at = coordinates(op.getIndices());
     if (!at) return failure();
-    auto type = cast<frisk::FragmentType>(op.getType());
+    auto type = cast<weft::FragmentType>(op.getType());
     auto shape = type.getRegisterType().getShape();
     Value source = op.getSource();
-    while (auto insert = source.getDefiningOp<frisk::InsertFragOp>()) {
+    while (auto insert = source.getDefiningOp<weft::InsertFragOp>()) {
       auto where = coordinates(insert.getIndices());
       if (!where) break;
-      auto inserted = cast<frisk::FragmentType>(insert.getValue().getType());
+      auto inserted = cast<weft::FragmentType>(insert.getValue().getType());
       auto other = inserted.getRegisterType().getShape();
       bool disjoint = false, contained = true;
       SmallVector<int64_t> offsets;
@@ -362,7 +362,7 @@ struct FoldSchedulingExtract : OpRewritePattern<frisk::ExtractFragOp> {
         }
         // Insert/extract have register-coordinate semantics. Reproduce those
         // semantics explicitly, including a change of fragment role/layout.
-        Value payload = rewriter.create<frisk::UnpackFragOp>(
+        Value payload = rewriter.create<weft::UnpackFragOp>(
             op.getLoc(), inserted.getRegisterType(), insert.getValue());
         if (shape != other) {
           SmallVector<Value> scalars;
@@ -379,7 +379,7 @@ struct FoldSchedulingExtract : OpRewritePattern<frisk::ExtractFragOp> {
           payload = rewriter.create<vector::FromElementsOp>(op.getLoc(), flat, scalars);
           payload = rewriter.create<vector::ShapeCastOp>(op.getLoc(), type.getRegisterType(), payload);
         }
-        rewriter.replaceOpWithNewOp<frisk::PackFragOp>(op, type, payload);
+        rewriter.replaceOpWithNewOp<weft::PackFragOp>(op, type, payload);
         return success();
       }
       if (!disjoint) break; // Partial overlap/different layouts need a real slice.
@@ -391,20 +391,20 @@ struct FoldSchedulingExtract : OpRewritePattern<frisk::ExtractFragOp> {
   }
 };
 
-struct FoldSchedulingUnpack : OpRewritePattern<frisk::UnpackFragOp> {
+struct FoldSchedulingUnpack : OpRewritePattern<weft::UnpackFragOp> {
   using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(frisk::UnpackFragOp op,
+  LogicalResult matchAndRewrite(weft::UnpackFragOp op,
                                 PatternRewriter &rewriter) const override {
-    auto pack = op.getSource().getDefiningOp<frisk::PackFragOp>();
+    auto pack = op.getSource().getDefiningOp<weft::PackFragOp>();
     if (!pack) return failure();
     rewriter.replaceOp(op, pack.getSource());
     return success();
   }
 };
 
-struct FoldSchedulingIdentityCast : OpRewritePattern<frisk::ElementwiseFragOp> {
+struct FoldSchedulingIdentityCast : OpRewritePattern<weft::ElementwiseFragOp> {
   using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(frisk::ElementwiseFragOp op,
+  LogicalResult matchAndRewrite(weft::ElementwiseFragOp op,
                                 PatternRewriter &rewriter) const override {
     if (op.getKind() != "cast" || op.getInputs().size() != 1 ||
         op.getInputs()[0].getType() != op.getType()) return failure();
@@ -451,7 +451,7 @@ LogicalResult prepareSchedulingLoop(ModuleOp module,
     // A hidden destination-style update cannot be treated as an SSA recurrence
     // by generic affine unrolling. Leave unsupported loops atomic.
     bool hiddenWrite = false;
-    loop.walk([&](frisk::CopyOp copy) {
+    loop.walk([&](weft::CopyOp copy) {
       hiddenWrite |= llvm::is_contained(loop.getRegionIterArgs(), copy.getDstMemRef());
     });
     if (hiddenWrite) {
@@ -521,13 +521,13 @@ LogicalResult analyze(ModuleOp module, StringRef selector, Problem &p, bool frag
   DenseMap<Operation *, unsigned> ids;
   for (Operation &op : p.loop.getBody()->without_terminator()) {
     if (fragmentIR)
-      if (auto layout = dyn_cast<frisk::ConvertLayoutFragOp>(op);
+      if (auto layout = dyn_cast<weft::ConvertLayoutFragOp>(op);
           layout && !layout.getShufflePlan())
         return op.emitError("Fragment CP-SAT needs explicit LDS scratch for non-shuffle layout conversion");
     ids[&op] = p.nodes.size();
     p.nodes.push_back(Node{&op}); classify(p.nodes.back());
     if (p.nodes.back().opaque) rejectPipeline("opaque/nested operations are supported only in intra mode");
-    if (auto copy = dyn_cast<frisk::CopyOp>(op))
+    if (auto copy = dyn_cast<weft::CopyOp>(op))
       if (llvm::is_contained(p.loop.getRegionIterArgs(), copy.getDstMemRef()))
         p.ssaCarriers = false;
   }
@@ -535,11 +535,11 @@ LogicalResult analyze(ModuleOp module, StringRef selector, Problem &p, bool frag
   if (!p.ssaCarriers && p.loop.getNumIterOperands() != 1)
     rejectPipeline("pipeline v1 supports only one destination-style loop carrier");
   for (auto &node : p.nodes) {
-    if (auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(node.op)) {
+    if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(node.op)) {
       if (!copy.getToken().hasOneUse())
         return copy.emitError("CP-SAT requires exactly one local wait for each DMA token");
       Operation *user = *copy.getToken().getUsers().begin();
-      if (!isa<frisk::WaitBufferReadyOp>(user) || !ids.count(user))
+      if (!isa<weft::WaitBufferReadyOp>(user) || !ids.count(user))
         return copy.emitError("CP-SAT requires a direct local wait for each DMA token");
     }
   }
@@ -565,17 +565,17 @@ LogicalResult analyze(ModuleOp module, StringRef selector, Problem &p, bool frag
   for (auto &b : p.buffers) {
     if (b.writers.size() != 1) continue;
     unsigned writer = b.writers.front();
-    auto copy = dyn_cast<frisk::AsyncCopyGmToShmOp>(p.nodes[writer].op);
+    auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(p.nodes[writer].op);
     Operation *alloc = b.value.getDefiningOp();
-    if (!copy || !isa_and_nonnull<frisk::AllocBufferOp, memref::AllocOp>(alloc) ||
+    if (!copy || !isa_and_nonnull<weft::AllocBufferOp, memref::AllocOp>(alloc) ||
         alloc->getNumOperands() || b.bytes <= 0 || b.space != 3 || copy.getDst() != b.value ||
         elements(copy.getSrc().getType()) != elements(b.value.getType()) ||
         !copy.getToken().hasOneUse()) continue;
-    auto wait = dyn_cast<frisk::WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
+    auto wait = dyn_cast<weft::WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
     if (!wait || !ids.count(wait)) continue;
     bool owned = true;
     for (Operation *user : b.value.getUsers()) {
-      if (!ids.count(user) || isa<frisk::BufferViewOp, frisk::CopyOp>(user)) owned = false;
+      if (!ids.count(user) || isa<weft::BufferViewOp, weft::CopyOp>(user)) owned = false;
       if (ids.count(user) && user != copy && user != wait &&
           !wait->isBeforeInBlock(user)) owned = false;
     }
@@ -595,13 +595,13 @@ LogicalResult analyze(ModuleOp module, StringRef selector, Problem &p, bool frag
         Operation *def = value.getDefiningOp();
         if (!def || !ids.count(def) || ids.lookup(def) == i) continue;
         bool same = true;
-        if (isa<frisk::AsyncCopyGmToShmOp>(def)) same = false;
-        if (isa<frisk::AllocBufferOp, memref::AllocOp>(def)) same = false;
+        if (isa<weft::AsyncCopyGmToShmOp>(def)) same = false;
+        if (isa<weft::AllocBufferOp, memref::AllocOp>(def)) same = false;
         addEdge(ids.lookup(def), i, same, "ssa");
       }
     });
-    if (auto wait = dyn_cast<frisk::WaitBufferReadyOp>(node.op)) {
-      auto copy = wait.getToken().getDefiningOp<frisk::AsyncCopyGmToShmOp>();
+    if (auto wait = dyn_cast<weft::WaitBufferReadyOp>(node.op)) {
+      auto copy = wait.getToken().getDefiningOp<weft::AsyncCopyGmToShmOp>();
       if (!copy || !ids.count(copy)) {
         node.opaque = true; // A nonlocal wait is a fence even in intra mode.
         rejectPipeline("wait token is not a local DMA");
@@ -669,13 +669,13 @@ LogicalResult analyze(ModuleOp module, StringRef selector, Problem &p, bool frag
     unsigned writer = b.writers.front();
     auto *def = b.value.getDefiningOp();
     bool fullWrite = b.rotatable ||
-        (def == p.nodes[writer].op && def->hasTrait<frisk::ComputedTile>());
+        (def == p.nodes[writer].op && def->hasTrait<weft::ComputedTile>());
     if (!fullWrite) continue;
     bool local = true;
     for (unsigned user : b.users)
       if (user < writer || p.nodes[user].opaque) local = false;
     for (Operation *user : b.value.getUsers())
-      if (!ids.count(user) || isa<frisk::BufferViewOp, ViewLikeOpInterface,
+      if (!ids.count(user) || isa<weft::BufferViewOp, ViewLikeOpInterface,
                                  memref::CastOp, arith::SelectOp>(user)) local = false;
     if (local) {
       b.iterationLocal = true;
@@ -702,14 +702,14 @@ bool zeroIssue(Operation *op) {
   // Only representation changes with static selectors. Dynamic extraction
   // may lower to lane selection instructions and must retain its cost.
   auto constant = [](Value v) { return matchPattern(v, m_Constant()); };
-  if (auto extract = dyn_cast<frisk::ExtractFragOp>(op))
+  if (auto extract = dyn_cast<weft::ExtractFragOp>(op))
     return llvm::all_of(extract.getIndices(), constant);
-  if (auto insert = dyn_cast<frisk::InsertFragOp>(op))
+  if (auto insert = dyn_cast<weft::InsertFragOp>(op))
     return llvm::all_of(insert.getIndices(), constant);
   if (auto extract = dyn_cast<vector::ExtractOp>(op))
     return extract.getDynamicPosition().empty();
-  return isa<frisk::PackFragOp, frisk::UnpackFragOp, vector::BitCastOp,
-             vector::ShapeCastOp, vector::FromElementsOp, frisk::BufferViewOp,
+  return isa<weft::PackFragOp, weft::UnpackFragOp, vector::BitCastOp,
+             vector::ShapeCastOp, vector::FromElementsOp, weft::BufferViewOp,
              memref::AllocOp, memref::SubViewOp, memref::CastOp,
              memref::TransposeOp, arith::ConstantOp>(op);
 }
@@ -720,7 +720,7 @@ JObject registerLifetimes(Problem &p) {
   p.loop.getContext()->getOrLoadDialect<LLVM::LLVMDialect>();
   auto function = p.loop->getParentOfType<func::FuncOp>();
   Liveness liveness(function);
-  auto pressure = frisk::analyzeRegisterPressure(function, liveness);
+  auto pressure = weft::analyzeRegisterPressure(function, liveness);
   DenseMap<Operation *, unsigned> ids;
   for (auto [i, node] : llvm::enumerate(p.nodes)) ids[node.op] = i;
   struct Atom { int64_t producer; std::set<std::pair<int64_t, int64_t>> users; };
@@ -760,7 +760,7 @@ JObject registerLifetimes(Problem &p) {
     // Do not assume two independently converted f16 values share one VGPR.
     // LDS/matrix payloads already arrive packed and keep 32-bit accounting.
     uint64_t unit = 32;
-    if (def && isa<frisk::ElementwiseFragOp, arith::TruncFOp>(def)) {
+    if (def && isa<weft::ElementwiseFragOp, arith::TruncFOp>(def)) {
       uint64_t bits = pressure.elementBits.lookup(origin);
       if (bits && bits < 32) unit = bits;
     }
@@ -811,22 +811,22 @@ JObject serialize(Problem &p) {
     for (auto a : n.accesses)
       (a.write ? writes : reads).push_back(int64_t(p.bufferIDs.lookup(root(a.value))));
     int64_t issueUnits = 1;
-    if (auto elementwise = dyn_cast<frisk::ElementwiseFragOp>(n.op)) {
-      auto type = cast<frisk::FragmentType>(elementwise.getType()).getRegisterType();
+    if (auto elementwise = dyn_cast<weft::ElementwiseFragOp>(n.op)) {
+      auto type = cast<weft::FragmentType>(elementwise.getType()).getRegisterType();
       issueUnits = type.getNumElements();
       // Packed f32 add/mul use two lanes per instruction. Transcendentals
       // and narrowing stay scalar unless a target packing proof is present.
       if (type.getElementType().isF32() &&
           (elementwise.getKind() == "add" || elementwise.getKind() == "mul" ||
            elementwise.getKind() == "sub")) issueUnits = (issueUnits + 1) / 2;
-    } else if (auto reduce = dyn_cast<frisk::ReduceFragOp>(n.op)) {
-      auto src = cast<frisk::FragmentType>(reduce.getSource().getType()).getRegisterType();
-      auto dst = cast<frisk::FragmentType>(reduce.getType()).getRegisterType();
+    } else if (auto reduce = dyn_cast<weft::ReduceFragOp>(n.op)) {
+      auto src = cast<weft::FragmentType>(reduce.getSource().getType()).getRegisterType();
+      auto dst = cast<weft::FragmentType>(reduce.getType()).getRegisterType();
       issueUnits = std::max<int64_t>(1, src.getNumElements() - dst.getNumElements());
       // Each butterfly level issues a shuffle and a combine per output word.
       for (int64_t lanes = reduce.getLaneExtent(); lanes > 1; lanes >>= 1)
         issueUnits += 2 * dst.getNumElements();
-    } else if (auto lane = dyn_cast<frisk::LaneReduceFragOp>(n.op)) {
+    } else if (auto lane = dyn_cast<weft::LaneReduceFragOp>(n.op)) {
       issueUnits = 0;
       for (int64_t lanes = lane.getLaneExtent(); lanes > 1; lanes >>= 1)
         issueUnits += 2 * lane.getType().getRegisterType().getNumElements();
@@ -856,9 +856,9 @@ JObject serialize(Problem &p) {
   int64_t directDMA = 0, directWait = 0, nestedDMA = 0, nestedWait = 0, syncCopies = 0;
   p.loop.walk([&](Operation *op) {
     bool direct = op->getBlock() == p.loop.getBody();
-    if (isa<frisk::AsyncCopyGmToShmOp>(op)) (direct ? directDMA : nestedDMA)++;
-    if (isa<frisk::WaitBufferReadyOp>(op)) (direct ? directWait : nestedWait)++;
-    if (auto copy = dyn_cast<frisk::CopyOp>(op))
+    if (isa<weft::AsyncCopyGmToShmOp>(op)) (direct ? directDMA : nestedDMA)++;
+    if (isa<weft::WaitBufferReadyOp>(op)) (direct ? directWait : nestedWait)++;
+    if (auto copy = dyn_cast<weft::CopyOp>(op))
       syncCopies += space(copy.getSrcMemRef()) == 1 && space(copy.getDstMemRef()) == 3;
   });
   bool physicalStorage = p.fragmentIR && llvm::all_of(p.buffers, [](const Buffer &b) {
@@ -866,7 +866,7 @@ JObject serialize(Problem &p) {
   });
   JObject result{{"schema", "deepgengraph.cpsat.problem"}, {"version", schemaVersion},
       {"storage_contract", physicalStorage ? "periodic-offsets-v1" : "conservative-v1"},
-      {"fingerprint", p.fingerprint}, {"phase", p.fragmentIR ? "frisk-fragment-after-layout" : "frisk-base-before-pipeline-schedule"},
+      {"fingerprint", p.fingerprint}, {"phase", p.fragmentIR ? "weft-fragment-after-layout" : "weft-base-before-pipeline-schedule"},
       {"dma_summary", JObject{{"direct_issues", directDMA}, {"direct_waits", directWait},
           {"nested_issues", nestedDMA}, {"nested_waits", nestedWait}, {"synchronous_gm_shm", syncCopies}}},
       {"loop", std::move(loop)}, {"candidates", std::move(p.candidates)},

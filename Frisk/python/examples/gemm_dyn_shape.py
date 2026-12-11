@@ -17,21 +17,21 @@ GPU 上与 torch.mm 对比，输出正确性、计时及 TFLOPS。
 
 from pathlib import Path
 
-import frisk.language as fr
-from frisk import kernel_global
-from frisk.language import _BlockIdx
+import weft.language as wl
+from weft import kernel_global
+from weft.language import _BlockIdx
 
 
-M, N, K = fr.dim("m"), fr.dim("n"), fr.dim("k")
+M, N, K = wl.dim("m"), wl.dim("n"), wl.dim("k")
 BM, BN, BK = 128, 128, 32
-AType = fr.global_mem((M, K), fr.f16, strides=(K, 1))
-BType = fr.global_mem((K, N), fr.f16, strides=(N, 1))
-CType = fr.global_mem((M, N), fr.f16, strides=(N, 1))
+AType = wl.global_mem((M, K), wl.f16, strides=(K, 1))
+BType = wl.global_mem((K, N), wl.f16, strides=(N, 1))
+CType = wl.global_mem((M, N), wl.f16, strides=(N, 1))
 
 
 def _gemm_pipeline(base):
     """Adapt the attention preset without changing its file or the backend."""
-    from frisk import PipelineConfig
+    from weft import PipelineConfig
 
     config = PipelineConfig.load(base).to_dict()
     config["options"].update({
@@ -48,41 +48,41 @@ def _gemm_pipeline(base):
         "workgroup-group-size": 0,
     })
     config["environment"].update({
-        "FRISK_GM_TO_SHM_MODE": "legacy",
+        "WEFT_GM_TO_SHM_MODE": "legacy",
         # Arbitrary runtime K/N strides do not guarantee 16-byte row alignment.
-        "FRISK_GM_TO_SHM_ALIGNMENT": "0",
+        "WEFT_GM_TO_SHM_ALIGNMENT": "0",
     })
     return PipelineConfig.load(config)
 
 
 @kernel_global(
-    grid=(fr.cdiv(M, BM), fr.cdiv(N, BN), 1),
+    grid=(wl.cdiv(M, BM), wl.cdiv(N, BN), 1),
     block=(256, 1, 1),
     block_warps=(4, 1),
     pipeline=_gemm_pipeline(Path(__file__).with_name("attention.noncausal.pipeline.json")),
     outputs=("C",),
 )
-def Gemm(A: AType, B: BType, C: CType, m: fr.index, n: fr.index, k: fr.index):
+def Gemm(A: AType, B: BType, C: CType, m: wl.index, n: wl.index, k: wl.index):
     m0 = _BlockIdx().x * BM
     n0 = _BlockIdx().y * BN
-    zero_half = fr.constant(0.0, fr.f16)
-    acc_init = fr.zeros((BM, BN), fr.f32)
+    zero_half = wl.constant(0.0, wl.f16)
+    acc_init = wl.zeros((BM, BN), wl.f32)
     # Passes peel K's tail and guard the full-tile, aligned A/B pipeline.
     # full_k = k // BK * BK
     # tail_k = k - full_k
-    with fr.affine_for(0, k, step=BK, iter_args=(acc_init,),
-                       attrs={"frisk.pipeline_opt": 2}) as loop:
+    with wl.affine_for(0, k, step=BK, iter_args=(acc_init,),
+                       attrs={"weft.pipeline_opt": 2}) as loop:
         k0 = loop.iv
         acc, = loop.iter_args
-        a_mask = fr.mem_mask(starts=(m0, k0), limits=(m, k), shape=(BM, BK))
-        b_mask = fr.mem_mask(starts=(k0, n0), limits=(k, n), shape=(BK, BN))
-        a = fr.load(A, starts=(m0, k0), shape=(BM, BK), mask=a_mask, other=zero_half)
-        b = fr.load(B, starts=(k0, n0), shape=(BK, BN), mask=b_mask, other=zero_half)
-        product = fr.gemm(a, b, acc, transA=False, transB=False)
-        fr.yield_(product)
+        a_mask = wl.mem_mask(starts=(m0, k0), limits=(m, k), shape=(BM, BK))
+        b_mask = wl.mem_mask(starts=(k0, n0), limits=(k, n), shape=(BK, BN))
+        a = wl.load(A, starts=(m0, k0), shape=(BM, BK), mask=a_mask, other=zero_half)
+        b = wl.load(B, starts=(k0, n0), shape=(BK, BN), mask=b_mask, other=zero_half)
+        product = wl.gemm(a, b, acc, transA=False, transB=False)
+        wl.yield_(product)
     result, = loop.results
-    c_mask = fr.mem_mask(starts=(m0, n0), limits=(m, n), shape=(BM, BN))
-    fr.store(C, fr.cast(result, fr.f16), starts=(m0, n0), mask=c_mask)
+    c_mask = wl.mem_mask(starts=(m0, n0), limits=(m, n), shape=(BM, BN))
+    wl.store(C, wl.cast(result, wl.f16), starts=(m0, n0), mask=c_mask)
 
 
 def run(argv=None):
@@ -90,7 +90,7 @@ def run(argv=None):
     import argparse
     import math
 
-    parser = argparse.ArgumentParser(description="Compile and benchmark dynamic-shape Frisk GEMM")
+    parser = argparse.ArgumentParser(description="Compile and benchmark dynamic-shape Weft GEMM")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
     parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
     parser.add_argument("--m", type=int, default=4096)
@@ -105,8 +105,8 @@ def run(argv=None):
     parser.add_argument("--rtol", type=float, default=1e-2)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--opt-level", type=int, choices=range(4), default=3)
-    parser.add_argument("--compiler", help="FriskExe path; overrides FRISK_EXE_PATH")
-    parser.add_argument("--codegen", help="HSACO script; overrides FRISK_CODEGEN_PATH")
+    parser.add_argument("--compiler", help="WeftExe path; overrides WEFT_EXE_PATH")
+    parser.add_argument("--codegen", help="HSACO script; overrides WEFT_CODEGEN_PATH")
     parser.add_argument("--llvm-dir", help="DTK/ROCm LLVM bin directory; otherwise inherits LLVM_DIR")
     parser.add_argument("--rocm-bc", help="Device bitcode directory; otherwise inherits ROCM_BC")
     parser.add_argument("--gpu-arch", help="LLVM GPU target, e.g. gfx936; inherits GPU_ARCH")
@@ -144,7 +144,7 @@ def run(argv=None):
         return result
 
     import torch
-    from frisk._attention_runner import timing_summary
+    from weft._attention_runner import timing_summary
 
     if args.device >= torch.cuda.device_count():
         raise ValueError(f"GPU device {args.device} is unavailable")

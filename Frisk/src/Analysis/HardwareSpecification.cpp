@@ -1,6 +1,6 @@
 #include "Analysis/HardwareSpecification.h"
-#include "Dialect/Frisk/IR/FriskEnums.h"
-#include "Dialect/Frisk/Utils/Utils.h"
+#include "Dialect/Weft/IR/WeftEnums.h"
+#include "Dialect/Weft/Utils/Utils.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Builders.h"
@@ -13,7 +13,7 @@
 #include <sstream>
 #include <vector>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 std::vector<mlir::affine::AffineForOp> createNestedAffineFor(
     mlir::OpBuilder &builder,
@@ -150,7 +150,7 @@ std::optional<BankConflictPhases> HWSpecification::getBankConflictPhases(
 }
 
 HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mlir::MLIRContext* ctx){
-    using mlir::frisk::friskMs;
+    using mlir::weft::weftMs;
     // Capabilities are target-specific; the first queried target must not win
     // for every later query in the same process.
     static std::map<std::pair<std::string, std::string>,
@@ -197,7 +197,7 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
             LinearLayout2DDesc& _b = info.desc_b;
             LinearLayout2DDesc& _c = info.desc_c;
             // BW 1000
-            auto get_inst = [](int m, int n, int k, mlir::frisk::FriskDType abTy, mlir::frisk::FriskDType cTy)-> MMAInstInfo {
+            auto get_inst = [](int m, int n, int k, mlir::weft::WeftDType abTy, mlir::weft::WeftDType cTy)-> MMAInstInfo {
               MMAInstInfo info{};
               // info.name = "__builtin_amdgcn_mmac_f32_16x16x4f32"
               info.asm_str = "v_mmac_";
@@ -207,7 +207,7 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
               info.m = m;
               info.n = n;
               info.k = k;
-              ss << mlir::frisk::FriskDTypeToString(cTy) << "_" << m << "x" << n << "x" << k << "_"<< mlir::frisk::FriskDTypeToString(abTy);
+              ss << mlir::weft::WeftDTypeToString(cTy) << "_" << m << "x" << n << "x" << k << "_"<< mlir::weft::WeftDTypeToString(abTy);
               // WarpMmaRROp supplies {A, B, C}; keep this order consistent
               // with desc_a/desc_b/desc_c. Swapping A/B scrambles nonuniform PV.
               ss << " $0, $1, $2, $3";
@@ -221,7 +221,7 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
               LinearLayout2DDesc& _b = info.desc_b;
               LinearLayout2DDesc& _c = info.desc_c;
               for (auto *desc : {&_a, &_b, &_c}) {
-                desc->memspace = friskMs::Local;
+                desc->memspace = weftMs::Local;
                 desc->wg_layout = {1, 1};
                 desc->wg_layout_order = {0, 1};
               }
@@ -242,19 +242,19 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
               return info;
             };
             // v_mmac_16x16x8_f32
-            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 8, mlir::frisk::FriskDType::f32, mlir::frisk::FriskDType::f32));
+            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 8, mlir::weft::WeftDType::f32, mlir::weft::WeftDType::f32));
             // v_mmac_f32_16x16x16_f16
-            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 16, mlir::frisk::FriskDType::f16, mlir::frisk::FriskDType::f32));
+            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 16, mlir::weft::WeftDType::f16, mlir::weft::WeftDType::f32));
             // v_mmac_i32_16x16x32_i8
             // v_mmac_16x16x4_f32
-            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 4, mlir::frisk::FriskDType::f32, mlir::frisk::FriskDType::f32));
+            s->gemmInfo.validInsts.push_back(get_inst(16, 16, 4, mlir::weft::WeftDType::f32, mlir::weft::WeftDType::f32));
             // v_mmac_16x16x4_f32
             // v_mfma_f32_16x16x4f32
 
             // --------- ldMatrix 相关指令
             // DS_READ_M32x8_B32
             {
-                WarpMatrtixCopyShmToRegInfo DS_READ_M32x8_B32{mlir::frisk::FriskDType::f32};
+                WarpMatrtixCopyShmToRegInfo DS_READ_M32x8_B32{mlir::weft::WeftDType::f32};
                 DS_READ_M32x8_B32.shape = {8,32};
                 DS_READ_M32x8_B32.m = 32;
                 DS_READ_M32x8_B32.n = 8;
@@ -275,7 +275,7 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
             }
             //  DS_READ_M32x16_B16
             {
-                WarpMatrtixCopyShmToRegInfo DS_READ_M32x16_B16{mlir::frisk::FriskDType::f16};
+                WarpMatrtixCopyShmToRegInfo DS_READ_M32x16_B16{mlir::weft::WeftDType::f16};
                 DS_READ_M32x16_B16.shape = {16,32};
                 DS_READ_M32x16_B16.m = 32;
                 DS_READ_M32x16_B16.n = 16;
@@ -296,7 +296,7 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
             }
             //  DS_READ_M32x16_B16_ALT
             {
-                WarpMatrtixCopyShmToRegInfo DS_READ_M32x16_B16_ALT{mlir::frisk::FriskDType::f16};
+                WarpMatrtixCopyShmToRegInfo DS_READ_M32x16_B16_ALT{mlir::weft::WeftDType::f16};
                 DS_READ_M32x16_B16_ALT.shape = {16,32};
                 DS_READ_M32x16_B16_ALT.m = 32;
                 DS_READ_M32x16_B16_ALT.n = 16;

@@ -24,7 +24,7 @@ def run(path, work):
     assert proc.returncode == 0, proc.stdout[-6000:]
     assert not re.search(r"error:|Assertion .*failed|LLVM ERROR", proc.stdout), proc.stdout[-6000:]
     ir = proc.stdout.split(STAGE, 1)[1].strip()
-    assert not re.search(r"frisk\.(?:to_threadTile|from_threadTile|buffer_view|cast)\b", ir), ir
+    assert not re.search(r"weft\.(?:to_threadTile|from_threadTile|buffer_view|cast)\b", ir), ir
     assert "unrealized_conversion_cast" not in ir, ir
     return ir
 
@@ -97,7 +97,7 @@ def main():
             "copy_to_reg": ("""
 func.func @copy_to_reg(%src: memref<32x32xf16, 3>, %i: index) -> vector<1x4xf32>
     attributes {thread_num = 64 : i32} {
-  %v = frisk.copy_to_reg %src at (%i) [affine_map<(d0) -> (d0, 4)>]
+  %v = weft.copy_to_reg %src at (%i) [affine_map<(d0) -> (d0, 4)>]
        : memref<32x32xf16, 3> -> vector<1x4xf32>
   return %v : vector<1x4xf32>
 }
@@ -105,19 +105,19 @@ func.func @copy_to_reg(%src: memref<32x32xf16, 3>, %i: index) -> vector<1x4xf32>
             "numeric_casts": ("""
 func.func @casts(%v: vector<2x4xf32>, %i: i32) -> (vector<2x4xf16>, f32)
     attributes {thread_num = 64 : i32} {
-  %a = frisk.cast %v : vector<2x4xf32> -> vector<2x4xf16>
-  %b = frisk.cast %i : i32 -> f32
+  %a = weft.cast %v : vector<2x4xf32> -> vector<2x4xf16>
+  %b = weft.cast %i : i32 -> f32
   return %a, %b : vector<2x4xf16>, f32
 }
 """, ["arith.truncf", "arith.sitofp"]),
             "nested_view": ("""
 func.func @views(%src: memref<4x8x16xf32, 1>, %i: index) -> vector<1x4xf32>
     attributes {thread_num = 64 : i32} {
-  %v = frisk.buffer_view %src[1, %i, 2], ranges = [4, 8]
+  %v = weft.buffer_view %src[1, %i, 2], ranges = [4, 8]
        : memref<4x8x16xf32, 1> -> memref<4x8xf32, 1>
-  %s = frisk.buffer_view %v[1, 1], ranges = [1, 4]
+  %s = weft.buffer_view %v[1, 1], ranges = [1, 4]
        : memref<4x8xf32, 1> -> memref<1x4xf32, 1>
-  %r = frisk.to_threadTile %s : memref<1x4xf32, 1> -> vector<1x4xf32>
+  %r = weft.to_threadTile %s : memref<1x4xf32, 1> -> vector<1x4xf32>
   return %r : vector<1x4xf32>
 }
 """, ["memref.subview", "strided<[16, 1]", "memref.load"]),

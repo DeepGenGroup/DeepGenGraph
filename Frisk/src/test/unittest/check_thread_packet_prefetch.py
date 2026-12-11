@@ -10,7 +10,7 @@ import tempfile
 from check_thread_fragment_schedules import graph
 
 ROOT = Path(__file__).resolve().parents[2]
-PASS = '--frisk-thread-prefetch-global-packets'
+PASS = '--weft-thread-prefetch-global-packets'
 
 
 def fixture(count=5, width=4, kind='vector', boundary='', attrs='', exp_type='f32'):
@@ -80,14 +80,14 @@ def main():
     for exp_type in ('f16', 'f64', 'vector<4xf16>'):
         check(fixture(exp_type=exp_type), 0)
     check(fixture(boundary='memref.store %half, %sm[%zero] : memref<256xf16, 3>'), 4)
-    lds = '%lds = frisk.lds_load %sm[%zero] {alignment = 8 : i64, byte_offset = 0 : i64} : memref<256xf16, 3> -> vector<4xf16>'
+    lds = '%lds = weft.lds_load %sm[%zero] {alignment = 8 : i64, byte_offset = 0 : i64} : memref<256xf16, 3> -> vector<4xf16>'
     check(fixture(boundary=lds), 4)
-    check(fixture(boundary=lds.replace('alignment =', 'frisk.lds_pair = 0 : i64, alignment =')), 0)
+    check(fixture(boundary=lds.replace('alignment =', 'weft.lds_pair = 0 : i64, alignment =')), 0)
     check(fixture(boundary='%s, %valid = gpu.shuffle xor %one, %one, %one : i32'),
           4, check_graph=False)
 
-    for boundary in ('gpu.barrier', 'frisk.sync_threads_in_block', 'func.call @unknown() : () -> ()',
-                     'frisk.sched_barrier {mask = 0 : i32}',
+    for boundary in ('gpu.barrier', 'weft.sync_threads_in_block', 'func.call @unknown() : () -> ()',
+                     'weft.sched_barrier {mask = 0 : i32}',
                      'memref.store %half, %p[%zero] : memref<256xf16, 1>',
                      'scf.if %cond { scf.yield }',
                      '%a = memref.atomic_rmw addf %half, %p[%zero] : (f16, memref<256xf16, 1>) -> f16'):
@@ -99,9 +99,9 @@ def main():
     no_exp = run(fixture().replace('math.exp2', 'math.sqrt'))
     assert graph(run(no_exp, PASS)) == graph(no_exp)
 
-    dma = '%task = frisk.async_copy_gm_to_shm %p to %sm : memref<256xf16, 1>, memref<256xf16, 3> -> !frisk.async_task'
+    dma = '%task = weft.async_copy_gm_to_shm %p to %sm : memref<256xf16, 1>, memref<256xf16, 3> -> !weft.async_task'
     check(fixture(boundary=dma), 0)
-    wait = fixture(boundary='frisk.wait_buffer_ready %task : !frisk.async_task')
+    wait = fixture(boundary='weft.wait_buffer_ready %task : !weft.async_task')
     check(wait.replace('%e = math.exp2', dma + '\n%e = math.exp2'), 0)
 
     # Addresses depending on exp2 or a later load cannot be speculated. A valid
@@ -154,14 +154,14 @@ def main():
     lowered = run(scheduled, '--test-async-to-llvm=native-exp2=true')
     exported = command([args.llvm_bin / 'mlir-translate', '--mlir-to-llvmir'], lowered)
     command([args.llvm_bin / 'opt', '-passes=verify', '-disable-output'], exported)
-    assert '"frisk.global_prefetch"="8"' in exported, exported
+    assert '"weft.global_prefetch"="8"' in exported, exported
     exp_call = r'call float @llvm\.(?:amdgcn\.)?exp2\.f32'
     assert re.search(exp_call, exported), exported
     prefix = re.split(exp_call, exported)[0]
     assert len(re.findall(r' = load <4 x half>', prefix)) == 4, exported
     legacy = command([args.legacy_tool, '--prefetch-global-packets', '-'], exported)
     assert len(re.findall(r' = load <4 x half>', re.split(exp_call, legacy)[0])) == 4
-    unmarked = exported.replace('"frisk.global_prefetch"="8"', '"test.prefetch_removed"="8"')
+    unmarked = exported.replace('"weft.global_prefetch"="8"', '"test.prefetch_removed"="8"')
     legacy = command([args.legacy_tool, '--prefetch-global-packets', '-'], unmarked)
     assert len(re.findall(r' = load <4 x half>', re.split(exp_call, legacy)[0])) == 5
     print(f'PASS {cases} ThreadIR global packet prefetch cases, LLVM export and legacy replay')
@@ -177,15 +177,15 @@ def main():
                 log = command([args.driver.resolve(), ROOT / 'test/test_input.mlir', '0', output,
                                '--math=approx', '--llvm-opt=0', '--dump-llvm-passes=1',
                                '--dma-export=split32', *options], '', cwd=work,
-                              env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'legacy'})
+                              env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'legacy'})
                 marker = '---- after thread prefetchGlobalPackets -----'
                 assert (marker in log) == (name == 'enabled'), name
                 assert 'after llvm prefetchGlobalPackets' not in log, name
                 if name == 'enabled':
                     assert log.index(marker) < log.index('---- secondLowering done -----')
-                    assert '"frisk.global_prefetch"="8"' in output.read_text()
+                    assert '"weft.global_prefetch"="8"' in output.read_text()
                 else:
-                    assert '"frisk.global_prefetch"' not in output.read_text()
+                    assert '"weft.global_prefetch"' not in output.read_text()
                 command([args.llvm_bin / 'llvm-as', output, '-o', work / (name + '.bc')], '')
                 print(f'PASS MyTest {name}: ThreadIR stage and LLVM verification')
 

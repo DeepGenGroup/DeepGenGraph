@@ -60,7 +60,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
-namespace mlir::frisk{
+namespace mlir::weft{
 using namespace llvm;
 
 // SLP packs all/any predicates into tiny integers. On wave64 this turns
@@ -261,7 +261,7 @@ void prepareLLVMExportContracts(llvm::Module &module) {
         // accumulator constraints. NOP padding does not add an observable
         // effect. Match HCU's IntrConvergent/IntrNoMem/IntrWillReturn contract,
         // while keeping the hardware spacing inside the same asm expression.
-        bool scheduled = call->getMetadata("frisk.scheduled_mma") != nullptr;
+        bool scheduled = call->getMetadata("weft.scheduled_mma") != nullptr;
         if (assembly->hasSideEffects() != scheduled)
           call->setCalledOperand(llvm::InlineAsm::get(
               assembly->getFunctionType(), assembly->getAsmString(),
@@ -826,7 +826,7 @@ void prepareSharedMemoryForLegacyLLVM(llvm::Module &module) {
     } else {
       auto *phi = cast<PHINode>(join);
       // An invoke result is only available on its normal edge; splitting that
-      // edge needs an EH-aware transform. Frisk emits ordinary branch edges.
+      // edge needs an EH-aware transform. Weft emits ordinary branch edges.
       if (!llvm::all_of(phi->blocks(), [](BasicBlock *block) {
             return isa<UncondBrInst, CondBrInst, SwitchInst>(block->getTerminator());
           }))
@@ -1044,7 +1044,7 @@ std::string translateMLIRToLLVMIR(mlir::ModuleOp module, Target target, const in
   registerLLVMDialectTranslation(registry);
   registerNVVMDialectTranslation(registry);
   registerROCDLDialectTranslation(registry);
-  registerFriskLLVMTranslation(registry);
+  registerWeftLLVMTranslation(registry);
   module.getContext()->appendDialectRegistry(registry);
 
   llvm::LLVMContext llvmContext;
@@ -1061,7 +1061,7 @@ std::string translateMLIRToLLVMIR(mlir::ModuleOp module, Target target, const in
 //       return nullptr;
 //   }
 
-  // Frisk translation has already completed MMA and lifetime-anchor contracts.
+  // Weft translation has already completed MMA and lifetime-anchor contracts.
   auto optPipeline = makeOptimizingPipeline(/*optLevel=*/3, /*targetMachine=*/nullptr);
   if (auto err = optPipeline(llvmModule.get())) {
     llvm::errs() << "Failed to optimize LLVM IR " << err << "\n";
@@ -1075,13 +1075,13 @@ std::string translateMLIRToLLVMIR(mlir::ModuleOp module, Target target, const in
 }
 
 
-std::string translate(mlir::ModuleOp& mod, mlir::frisk::Target target) {
+std::string translate(mlir::ModuleOp& mod, mlir::weft::Target target) {
 #if 1
-  if (target == mlir::frisk::Target::ROCm) {
+  if (target == mlir::weft::Target::ROCm) {
     const int wavesPerEU = 0;
     return translateMLIRToLLVMIR(mod, target, wavesPerEU);
   }
-  if(target == mlir::frisk::Target::CUDA){
+  if(target == mlir::weft::Target::CUDA){
     return translateMLIRToLLVMIR(mod, target, /*wavesPerEU=*/0);
   }
   return "-";
@@ -1121,4 +1121,4 @@ std::string translate(mlir::ModuleOp& mod, mlir::frisk::Target target) {
 
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

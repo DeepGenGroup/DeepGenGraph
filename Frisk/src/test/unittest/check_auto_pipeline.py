@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent.parent / "build/test/ThreadTilingTest"
 LLVM = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/data2/xsl/install/bin")
-PASS = "--frisk-auto-pipeline"
+PASS = "--weft-auto-pipeline"
 
 
 def run(args, source=None, ok=True):
@@ -29,15 +29,15 @@ def fixture(hint="2 : i64", name="probe", asynchronous=True):
     dst = "memref<1xf32, 3>"
     loads = ""
     for suffix in ("a", "b"):
-        loads += f"""    %{suffix} = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> {dst}
+        loads += f"""    %{suffix} = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> {dst}
     %v{suffix} = memref.subview %src{suffix}[%offset] [1] [1] : {src} to {view}
 """
         if asynchronous:
-            loads += f"""    %task_{suffix} = frisk.async_copy_gm_to_shm %v{suffix} to %{suffix} : {view}, {dst} -> !frisk.async_task
-    frisk.wait_buffer_ready %task_{suffix} : !frisk.async_task
+            loads += f"""    %task_{suffix} = weft.async_copy_gm_to_shm %v{suffix} to %{suffix} : {view}, {dst} -> !weft.async_task
+    weft.wait_buffer_ready %task_{suffix} : !weft.async_task
 """
         else:
-            loads += f"""    %h{suffix} = frisk.copy %v{suffix} to %{suffix} [affine_map<() -> (1)>] : {view}, {dst} -> {dst}
+            loads += f"""    %h{suffix} = weft.copy %v{suffix} to %{suffix} [affine_map<() -> (1)>] : {view}, {dst} -> {dst}
 """
     return f"""func.func @{name}(%srca: {src}, %srcb: {src}, %lb: index, %ub: index) -> (f32, f32) {{
   %c0 = arith.constant 0 : index
@@ -53,7 +53,7 @@ def fixture(hint="2 : i64", name="probe", asynchronous=True):
     %next = arith.addf %p, %q : f32
     %sum_next = arith.addf %sum, %y : f32
     affine.yield %next, %sum_next : f32, f32
-  }}{'' if hint is None else ' {frisk.pipeline_hint' + ('' if hint == 'unit' else ' = ' + hint) + '}'}
+  }}{'' if hint is None else ' {weft.pipeline_hint' + ('' if hint == 'unit' else ' = ' + hint) + '}'}
   return %r#0, %r#1 : f32, f32
 }}
 """
@@ -64,7 +64,7 @@ def cpu_ir(text):
     # Unique runtime task IDs make an off-by-one queue or same-buffer rebinding
     # observable in the recurrences, even on machines without a GPU.
     text = re.sub(r", [13]>", ">", text)
-    text = re.sub(r'frisk\.alloc_buffer \{[^}]*\} -> (memref<[^\n]+>)',
+    text = re.sub(r'weft\.alloc_buffer \{[^}]*\} -> (memref<[^\n]+>)',
                   r'memref.alloc() : \1', text)
 
     def issue(m):
@@ -77,14 +77,14 @@ def cpu_ir(text):
     {token} = func.call @task_issue({name}_value, {name}_addr) : (f32, i64) -> i64"""
 
     text = re.sub(
-        r"(%[\w#]+) = frisk\.async_copy_gm_to_shm (%[\w#]+) to (%[\w#]+)(?: \{[^}]*\})? : (memref<.*>), (memref<.*>) -> !frisk.async_task",
+        r"(%[\w#]+) = weft\.async_copy_gm_to_shm (%[\w#]+) to (%[\w#]+)(?: \{[^}]*\})? : (memref<.*>), (memref<.*>) -> !weft.async_task",
         issue, text)
-    text = re.sub(r"frisk\.async_task_completed : !frisk.async_task",
+    text = re.sub(r"weft\.async_task_completed : !weft.async_task",
                   "arith.constant 0 : i64", text)
-    text = re.sub(r"frisk\.wait_buffer_ready (%[\w#]+) : !frisk.async_task",
+    text = re.sub(r"weft\.wait_buffer_ready (%[\w#]+) : !weft.async_task",
                   r"func.call @task_wait(\1) : (i64) -> ()", text)
-    text = re.sub(r"^.*frisk\.sync_threads_in_block.*\n", "", text, flags=re.M)
-    text = text.replace("!frisk.async_task", "i64")
+    text = re.sub(r"^.*weft\.sync_threads_in_block.*\n", "", text, flags=re.M)
+    text = text.replace("!weft.async_task", "i64")
     return text.replace('module {', 'module {\n'
         'func.func private @task_issue(f32, i64) -> i64\n'
         'func.func private @task_wait(i64)\n', 1)
@@ -177,21 +177,21 @@ def main():
         work = Path(directory)
         for hint, stages in [("unit", 2), ("2 : i64", 2), ("3 : i64", 3), ("4 : i64", 4)]:
             source = fixture(hint) + fixture(None, "reference") + main_ir()
-            out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source)
+            out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], source)
             assert "skipped" not in err, err
             assert out.count("pipeline.scheduled") == 1
             assert f"pipeline.num_stages = {stages} : i64" in out
             # N slots per input plus two untouched reference allocations.
-            assert out.count("frisk.alloc_buffer") == 2 * stages + 2
-            assert run([TOOL, "--frisk-multiversion-buffer", PASS], out)[0] == out, "not idempotent"
+            assert out.count("weft.alloc_buffer") == 2 * stages + 2
+            assert run([TOOL, "--weft-multiversion-buffer", PASS], out)[0] == out, "not idempotent"
             execute_cpu(out, work, f"stages{stages}-{hint == 'unit'}")
             print(f"PASS stages={stages}: guards, negative/nonzero/extreme bounds, step=3, short loops, ring wraps, two recurrences")
 
         # Both synchronous copy handles and explicit async transfers are accepted.
-        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], fixture(asynchronous=False))
+        out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], fixture(asynchronous=False))
         assert "pipeline.scheduled" in out and "skipped" not in err
-        assert "frisk.copy " not in out
-        multi, _ = run([TOOL, "--frisk-multiversion-buffer", PASS], fixture() + fixture("3 : i64", "other"))
+        assert "weft.copy " not in out
+        multi, _ = run([TOOL, "--weft-multiversion-buffer", PASS], fixture() + fixture("3 : i64", "other"))
         assert multi.count("pipeline.scheduled") == 2
         no_carriers = fixture().replace(" -> (f32, f32)", "", 1)
         no_carriers = no_carriers.replace("%r:2 = affine.for", "affine.for")
@@ -201,11 +201,11 @@ def main():
         no_carriers = no_carriers.replace("affine.yield %next, %sum_next : f32, f32",
                                           "affine.yield")
         no_carriers = no_carriers.replace("return %r#0, %r#1 : f32, f32", "return")
-        out, _ = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], no_carriers)
+        out, _ = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], no_carriers)
         assert "pipeline.scheduled" in out
         print("PASS synchronous result aliases, multiple hinted loops, no iter_args, idempotence")
 
-        mask = """    %mask = frisk.mask starts = [%i, %c0], sizes = [1, 1], type = f32 {
+        mask = """    %mask = weft.mask starts = [%i, %c0], sizes = [1, 1], type = f32 {
     ^bb0(%row: index, %col: index):
       %future = arith.cmpi ult, %row, %col : index
       %value = scf.if %future -> (f32) {
@@ -213,29 +213,29 @@ def main():
       } else {
         scf.yield %three : f32
       }
-      frisk.mask_yield %value : f32
+      weft.mask_yield %value : f32
     } : (index, index) -> memref<1x1xf32>
 """
         masked = fixture().replace("    %p = arith.mulf", mask + "    %p = arith.mulf")
-        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], masked)
+        out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], masked)
         assert "pipeline.scheduled" in out and "skipped" not in err, err
-        assert out.count("frisk.mask starts") == 1, "mask must stay in the consumer loop"
+        assert out.count("weft.mask starts") == 1, "mask must stay in the consumer loop"
         effectful_mask = masked.replace(
             "        scf.yield %zero : f32",
             "        memref.store %zero, %srca[%c0] : memref<64xf32, 1>\n"
             "        scf.yield %zero : f32")
-        out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], effectful_mask)
+        out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], effectful_mask)
         assert "automatic pipeline skipped" in err, err
         assert out == run([TOOL], effectful_mask)[0]
         print("PASS pure causal mask accepted, nested effectful mask rejected unchanged")
 
         plain = fixture(None)
-        assert run([TOOL], plain)[0] == run([TOOL, "--frisk-multiversion-buffer", PASS], plain)[0]
+        assert run([TOOL], plain)[0] == run([TOOL, "--weft-multiversion-buffer", PASS], plain)[0]
         disabled = fixture("1 : i64")
-        assert run([TOOL], disabled)[0] == run([TOOL, "--frisk-multiversion-buffer", PASS], disabled)[0]
+        assert run([TOOL], disabled)[0] == run([TOOL, "--weft-multiversion-buffer", PASS], disabled)[0]
         for hint in ["0 : i64", "-2 : i64", '"two"', "2.0 : f32"]:
-            _, err = run([TOOL, "--frisk-multiversion-buffer", PASS], fixture(hint), ok=False)
-            assert "frisk.pipeline_hint" in err
+            _, err = run([TOOL, "--weft-multiversion-buffer", PASS], fixture(hint), ok=False)
+            assert "weft.pipeline_hint" in err
 
         bad = {
             "global-write": fixture().replace(
@@ -245,10 +245,10 @@ def main():
                 "    %x = memref.load",
                 "    %alias = memref.cast %a : memref<1xf32, 3> to memref<?xf32, 3>\n    %x = memref.load"),
             "missing-wait": fixture().replace(
-                "    frisk.wait_buffer_ready %task_a : !frisk.async_task\n", ""),
+                "    weft.wait_buffer_ready %task_a : !weft.async_task\n", ""),
             "early-consumer": fixture().replace(
-                "    frisk.wait_buffer_ready %task_a : !frisk.async_task",
-                "    %early = memref.load %a[%c0] : memref<1xf32, 3>\n    frisk.wait_buffer_ready %task_a : !frisk.async_task"),
+                "    weft.wait_buffer_ready %task_a : !weft.async_task",
+                "    %early = memref.load %a[%c0] : memref<1xf32, 3>\n    weft.wait_buffer_ready %task_a : !weft.async_task"),
             "opaque-call": "func.func private @opaque()\n" + fixture().replace(
                 "    %p = arith.mulf", "    func.call @opaque() : () -> ()\n    %p = arith.mulf"),
             "recurrence-address": fixture().replace(
@@ -259,13 +259,13 @@ def main():
                 "  %tid = gpu.thread_id x\n  %r:2 = affine.for %i = %tid"),
             "too-many-stages": fixture("65 : i64"),
             "explicit-schedule": fixture().replace(
-                "{frisk.pipeline_hint = 2 : i64}",
-                "{frisk.pipeline_hint = 2 : i64, pipeline.stage = array<i64: 0>}"),
+                "{weft.pipeline_hint = 2 : i64}",
+                "{weft.pipeline_hint = 2 : i64, pipeline.stage = array<i64: 0>}"),
         }
         for name, source in bad.items():
-            out, err = run([TOOL, "--frisk-multiversion-buffer", PASS, "--verify-each"], source)
+            out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], source)
             assert "automatic pipeline skipped" in err, (name, err)
-            expected = run([TOOL, "--frisk-multiversion-buffer"], source)[0]
+            expected = run([TOOL, "--weft-multiversion-buffer"], source)[0]
             assert out == expected, name
             print("PASS unchanged rejection:", name)
         print("PASS unmarked/disabled no-op and invalid attribute diagnostics")

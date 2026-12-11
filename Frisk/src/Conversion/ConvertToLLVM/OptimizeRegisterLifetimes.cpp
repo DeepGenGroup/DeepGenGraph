@@ -12,7 +12,7 @@
 //   simplifyThreadExpressions -> InstCombine -> OptimizeRegisterLifetimesPass
 //   （math + address）-> DCE -> compactIntegerComparisons
 //
-// marker：函数属性 frisk.register_lifetimes，防止重复运行。
+// marker：函数属性 weft.register_lifetimes，防止重复运行。
 // ===========================================================================
 #include "Conversion/ConvertToLLVM/OptimizeRegisterLifetimes.h"
 #include "Conversion/ConvertToLLVM/AsyncDMA.h"
@@ -42,7 +42,7 @@
 #include "llvm/Transforms/Scalar/Reassociate.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 constexpr llvm::StringLiteral marker = detail::RegisterLifetimesMarker;
 
@@ -364,7 +364,7 @@ bool hasVectorInput(llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &se
 //   每条比较: select(equal, low(l) <unsigned pred> low(r), different)
 // 这样 i64 操作数不用一直占两个 VGPR。按字典序分解，负数和回绕也成立。
 unsigned compactIntegerComparisons(llvm::Function &function) {
-  constexpr llvm::StringLiteral comparisonMarker = "frisk.register_comparisons";
+  constexpr llvm::StringLiteral comparisonMarker = "weft.register_comparisons";
   if (function.hasFnAttribute(comparisonMarker)) return 0;
   unsigned changed = 0, materializationID = 0;
   for (llvm::BasicBlock &block : function) {
@@ -494,7 +494,7 @@ unsigned scheduleMathConsumers(llvm::Function &function) {
       // ThreadIR has already interleaved softmax producers and FP32 sums with
       // PV. Preserve that order; still materialize conversion boundaries for
       // the existing packing and register-pressure contracts.
-      if (!function.hasFnAttribute("frisk.softmax_fragments") &&
+      if (!function.hasFnAttribute("weft.softmax_fragments") &&
           latest && latest->getNextNode() != inst)
         inst->moveBefore(block, std::next(latest->getIterator()));
       auto *narrow = llvm::dyn_cast<llvm::FPTruncInst>(inst);
@@ -674,7 +674,7 @@ public:
     // or loaded data. Memory accesses and convergent calls stay in place.
     llvm::DenseMap<llvm::BasicBlock *, llvm::BasicBlock *> joins;
     llvm::SmallPtrSet<llvm::BasicBlock *, 8> heads;
-    bool plannedK = function.hasFnAttribute("frisk.cross_bn_k0");
+    bool plannedK = function.hasFnAttribute("weft.cross_bn_k0");
     auto asyncIssue = [](llvm::CallBase *call) {
       if (!call || call->hasOperandBundles() || !call->getType()->isVoidTy()) return false;
       // The issue marker closes the group without waiting or changing EXEC.
@@ -835,4 +835,4 @@ void optimizeRegisterLifetimes(llvm::Module &module, bool preserveSchedule) {
     }
   }
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

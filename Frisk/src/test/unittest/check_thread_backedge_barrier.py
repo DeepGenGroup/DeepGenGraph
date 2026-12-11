@@ -7,7 +7,7 @@ import unittest
 from check_shared_cross_iteration import fixture as planned_fixture, run as plan, simulate
 
 TOOL = Path(__file__).resolve().parents[1] / 'build/test/ThreadTilingTest'
-PASS = '--frisk-thread-elide-backedge-barrier'
+PASS = '--weft-thread-elide-backedge-barrier'
 
 
 def run(source, *flags):
@@ -26,24 +26,24 @@ def fixture(loop='affine', prefix='', tail='', exit_prefix='', head=True,
               'scf.for %iv = %zero to %bound step %step')
     return f'''module {{
 func.func @kernel(%shm: memref<64xi32, 3>, %gm: memref<64xi32, 1>, %bound: index)
-attributes {{thread_num = 64 : i32{', frisk.cross_bn_k0 = "shared-plan-v1"' if marker else ''}}} {{
+attributes {{thread_num = 64 : i32{', weft.cross_bn_k0 = "shared-plan-v1"' if marker else ''}}} {{
   %zero = arith.constant 0 : index
   %step = arith.constant {step} : index
   %c0 = arith.constant 0 : i32
   %c16 = arith.constant 16 : i32
   %c64 = arith.constant 64 : i32
   %tid = gpu.thread_id x
-  %done = frisk.async_task_completed : !frisk.async_task
-  %result = {header} iter_args(%task = %done) -> (!frisk.async_task) {{
+  %done = weft.async_task_completed : !weft.async_task
+  %result = {header} iter_args(%task = %done) -> (!weft.async_task) {{
     {prefix}
-    {'frisk.wait_buffer_ready %task : !frisk.async_task' if head else ''}
+    {'weft.wait_buffer_ready %task : !weft.async_task' if head else ''}
     %read = memref.load %shm[%zero] : memref<64xi32, 3>
     gpu.barrier
     {tail}
-    {loop}.yield %done : !frisk.async_task
-  }} {{frisk.cross_bn_k0}}
+    {loop}.yield %done : !weft.async_task
+  }} {{weft.cross_bn_k0}}
   {exit_prefix}
-  {'frisk.wait_buffer_ready %result : !frisk.async_task' if drain else ''}
+  {'weft.wait_buffer_ready %result : !weft.async_task' if drain else ''}
   return
 }}
 }}
@@ -56,8 +56,8 @@ class ThreadBackedgeBarrier(unittest.TestCase):
         after, log = run(source, PASS)
         self.assertEqual('removed 1 per iteration' in log, allowed, log)
         self.assertEqual(after.count('gpu.barrier'), before.count('gpu.barrier') - int(allowed))
-        self.assertEqual(after.count('frisk.wait_buffer_ready'), before.count('frisk.wait_buffer_ready'))
-        self.assertEqual(after.count('frisk.async_copy_gm_to_shm'), before.count('frisk.async_copy_gm_to_shm'))
+        self.assertEqual(after.count('weft.wait_buffer_ready'), before.count('weft.wait_buffer_ready'))
+        self.assertEqual(after.count('weft.async_copy_gm_to_shm'), before.count('weft.async_copy_gm_to_shm'))
         again, _ = run(after, PASS)
         self.assertEqual(again, after, 'pass must be idempotent')
         return after
@@ -80,7 +80,7 @@ class ThreadBackedgeBarrier(unittest.TestCase):
             '%bad = memref.load %shm[%zero] : memref<64xi32, 3>',
             'memref.store %c0, %shm[%zero] : memref<64xi32, 3>',
             'memref.store %c0, %gm[%zero] : memref<64xi32, 1>',
-            '%copy = frisk.async_copy_gm_to_shm %gm to %shm {alignment = 16 : i64} : memref<64xi32, 1>, memref<64xi32, 3> -> !frisk.async_task',
+            '%copy = weft.async_copy_gm_to_shm %gm to %shm {alignment = 16 : i64} : memref<64xi32, 1>, memref<64xi32, 3> -> !weft.async_task',
             '"test.unknown"() : () -> ()',
             'scf.execute_region { scf.yield }',
         ]
@@ -92,15 +92,15 @@ class ThreadBackedgeBarrier(unittest.TestCase):
     def test_requires_plan_head_uniformity_and_matching_drain(self):
         for source in (fixture(marker=False), fixture(head=False), fixture(drain=False),
                        fixture(bound='%tid'),
-                       fixture().replace('frisk.wait_buffer_ready %task', 'frisk.wait_buffer_ready %done'),
-                       fixture().replace('frisk.wait_buffer_ready %result', 'frisk.wait_buffer_ready %done'),
+                       fixture().replace('weft.wait_buffer_ready %task', 'weft.wait_buffer_ready %done'),
+                       fixture().replace('weft.wait_buffer_ready %result', 'weft.wait_buffer_ready %done'),
                        fixture().replace('shared-plan-v1', 'sum-anchor-v1')):
             with self.subTest(source=source):
                 self.check(source, False)
 
     def test_readiness_barrier_is_not_a_reader_barrier(self):
         self.check(fixture().replace('    gpu.barrier',
-                   '    frisk.wait_buffer_ready %done : !frisk.async_task'), False)
+                   '    weft.wait_buffer_ready %done : !weft.async_task'), False)
 
     def test_legacy_exporter_rejects_removed_option(self):
         result = subprocess.run([str(TOOL.with_name('LegacyLLVMExportTest')),
@@ -120,9 +120,9 @@ class ThreadBackedgeBarrier(unittest.TestCase):
                         after = self.check(source, True)
                         for bound in ((0, 1, 3, 4) if dynamic else (None,)):
                             simulate(after, bound)
-                        lowered, _ = run(after, '--frisk-lower-async-copy')
-                        self.assertNotIn('!frisk.async_task', lowered)
-                        before_lowering, _ = run(source, '--frisk-lower-async-copy')
+                        lowered, _ = run(after, '--weft-lower-async-copy')
+                        self.assertNotIn('!weft.async_task', lowered)
+                        before_lowering, _ = run(source, '--weft-lower-async-copy')
                         self.assertEqual(lowered.count('gpu.barrier'), before_lowering.count('gpu.barrier') - 1)
 
 

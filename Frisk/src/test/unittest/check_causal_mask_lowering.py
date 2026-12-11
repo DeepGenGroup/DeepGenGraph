@@ -9,7 +9,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 TOOL = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else HERE.parents[1]/'build/test/ThreadTilingTest'
-SOURCE = (HERE.parent/'test_friskBase.mlir').read_text()
+SOURCE = (HERE.parent/'test_weftBase.mlir').read_text()
 SOURCE = re.sub(r'%25 = scf.if %24 -> \(f32\) \{.*?\} else \{.*?\n        \}',
                 '%25 = arith.select %24, %cst_0, %cst : f32',SOURCE,flags=re.S)
 
@@ -19,7 +19,7 @@ def run(source, mode, typed=False):
         src, out = Path(tmp)/'in.mlir',Path(tmp)/'out.mlir'
         src.write_text(source)
         options = f'causal-mask={mode} fuse-mask-add=false uniform-masks=false'
-        cmd = [TOOL,src,'--convert-friskbase-to-'+('fragment' if typed else 'thread')+'='+options]
+        cmd = [TOOL,src,'--convert-weftbase-to-'+('fragment' if typed else 'thread')+'='+options]
         if typed:
             cmd += ['--convert-fragment-to-thread']
         result=subprocess.run([*cmd,'--verify-each','-o',out],text=True,capture_output=True)
@@ -32,7 +32,7 @@ def check_relative_semantics(lowered):
     # and local coordinates supplied at its boundary. This also exercises
     # unsigned wrap, which real attention allocations cannot reach.
     name = r'%[\w.$-]+'
-    marker = lowered.index('{frisk.causal_mask_relative}')
+    marker = lowered.index('{weft.causal_mask_relative}')
     selected = re.search(r'arith.select (' + name + r'),', lowered[marker:])
     predicate = selected[1]
     prefix = lowered[:marker + selected.end()]
@@ -48,7 +48,7 @@ def check_relative_semantics(lowered):
             return
         for dependency in re.findall(name, expression):
             visit(dependency)
-        operations[value] = expression.replace(' {frisk.causal_mask_relative}', '')
+        operations[value] = expression.replace(' {weft.causal_mask_relative}', '')
 
     visit(predicate)
     local_cmp = next(expr for expr in operations.values()
@@ -91,33 +91,33 @@ def main():
     for typed in (False,True):
         for mode in ('off','i32','finite'):
             out,log=run(SOURCE,mode,typed)
-            assert ('frisk.causal_mask_i32' in out)==(mode!='off'),(typed,mode,log)
-            assert ('frisk.causal_mask_select' in out)==(mode=='finite'),(typed,mode,log)
+            assert ('weft.causal_mask_i32' in out)==(mode!='off'),(typed,mode,log)
+            assert ('weft.causal_mask_select' in out)==(mode=='finite'),(typed,mode,log)
             if mode=='i32':
-                assert 'frisk.add' in out,'exact mode must retain score + mask'
+                assert 'weft.add' in out,'exact mode must retain score + mask'
             print('PASS',typed,mode,flush=True)
-        lhs=SOURCE.replace('%16 = frisk.add %qk, %maskTIle','%16 = frisk.add %maskTIle, %qk')
-        assert 'frisk.causal_mask_select' in run(lhs,'finite',typed)[0]
+        lhs=SOURCE.replace('%16 = weft.add %qk, %maskTIle','%16 = weft.add %maskTIle, %qk')
+        assert 'weft.causal_mask_select' in run(lhs,'finite',typed)[0]
         shared=SOURCE.replace(
-            '%16 = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>',
-            '%16 = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32, 3>')
-        shared=shared.replace('%qkme = frisk.exp2 %16 : memref<64x32xf32>',
-                              '%qkme = frisk.exp2 %16 : memref<64x32xf32, 3>')
-        assert 'frisk.causal_mask_select' in run(shared,'finite',typed)[0]
+            '%16 = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>',
+            '%16 = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32, 3>')
+        shared=shared.replace('%qkme = weft.exp2 %16 : memref<64x32xf32>',
+                              '%qkme = weft.exp2 %16 : memref<64x32xf32, 3>')
+        assert 'weft.causal_mask_select' in run(shared,'finite',typed)[0]
         print('PASS consumer memory space',typed,flush=True)
         renamed=re.sub(r'%([A-Za-z][\w]*)',r'%renamed_\1',SOURCE)
-        assert 'frisk.causal_mask_select' in run(renamed,'finite',typed)[0]
-        multi=SOURCE.replace('%16 = frisk.add',
-            '%extra = frisk.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      %16 = frisk.add')
+        assert 'weft.causal_mask_select' in run(renamed,'finite',typed)[0]
+        multi=SOURCE.replace('%16 = weft.add',
+            '%extra = weft.add %qk, %maskTIle : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      %16 = weft.add')
         # Keep the second use live, so dead-code elimination cannot restore a
         # sole consumer before the matching check.
-        multi=multi.replace('%qkme = frisk.exp2 %16',
-            '%sum = frisk.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      %qkme = frisk.exp2 %sum')
+        multi=multi.replace('%qkme = weft.exp2 %16',
+            '%sum = weft.add %extra, %16 : memref<64x32xf32>, memref<64x32xf32> -> memref<64x32xf32>\n      %qkme = weft.exp2 %sum')
         out,_=run(multi,'finite',typed)
-        assert 'frisk.causal_mask_i32' in out and 'frisk.causal_mask_select' not in out
-        barrier=SOURCE.replace('%16 = frisk.add','gpu.barrier\n      %16 = frisk.add')
+        assert 'weft.causal_mask_i32' in out and 'weft.causal_mask_select' not in out
+        barrier=SOURCE.replace('%16 = weft.add','gpu.barrier\n      %16 = weft.add')
         out,_=run(barrier,'finite',typed)
-        assert 'frisk.causal_mask_i32' in out and 'frisk.causal_mask_select' not in out
+        assert 'weft.causal_mask_i32' in out and 'weft.causal_mask_select' not in out
         cases={
             'signed':SOURCE.replace('cmpi ule','cmpi sle'),
             'negative_diagonal':SOURCE.replace('%c1 = arith.constant 1 : index','%c1 = arith.constant -1 : index'),
@@ -129,8 +129,8 @@ def main():
         }
         for name,source in cases.items():
             out,log=run(source,'finite',typed)
-            assert 'frisk.causal_mask_i32' not in out,(typed,name,log)
-            assert ('frisk.causal_mask_select' in out) == (name not in ('signed', 'negative_diagonal')),(typed,name,log)
+            assert 'weft.causal_mask_i32' not in out,(typed,name,log)
+            assert ('weft.causal_mask_select' in out) == (name not in ('signed', 'negative_diagonal')),(typed,name,log)
             print('PASS fallback',typed,name,flush=True)
         padded = SOURCE.replace('%25 = arith.select %24,',
             '%padding = arith.cmpi uge, %arg8, %c64 : index\n'
@@ -138,7 +138,7 @@ def main():
             '        %25 = arith.select %both,')
         for mode in ('off', 'i32', 'finite'):
             out, _ = run(padded, mode, typed)
-            assert ('frisk.causal_mask_select' in out) == (mode == 'finite')
+            assert ('weft.causal_mask_select' in out) == (mode == 'finite')
             if mode == 'finite':
                 assert 'arith.cmpi uge' in out and 'arith.ori' in out
         print('PASS padded finite mask retains KV predicate', typed, flush=True)
@@ -146,13 +146,13 @@ def main():
             source=SOURCE.replace('0xFF800000',replacement)
             assert source!=SOURCE
             out,_=run(source,'finite',typed)
-            assert 'frisk.causal_mask_i32' in out and 'frisk.causal_mask_select' not in out,(typed,name)
+            assert 'weft.causal_mask_i32' in out and 'weft.causal_mask_select' not in out,(typed,name)
         # Reordering is evaluated through the actual generated arithmetic, not
         # an unchecked range attribute attached to the reversed coordinate.
         reverse=SOURCE.replace('%0 = arith.muli %block_id_y, %c64 : index',
             '%last = arith.constant 63 : index\n    %rev = arith.subi %last, %block_id_y : index\n'
             '    %0 = arith.muli %rev, %c64 : index')
-        assert 'frisk.causal_mask_select' in run(reverse,'finite',typed)[0]
+        assert 'weft.causal_mask_select' in run(reverse,'finite',typed)[0]
         # Aligned square tiles can compare local coordinates even when the
         # global origin has no bounded launch range (dynamic attention).
         square = SOURCE
@@ -166,10 +166,10 @@ def main():
             square = square.replace(old, new)
         for mode in ('i32', 'finite'):
             out, _ = run(square, mode, typed)
-            assert 'frisk.causal_mask_relative' in out
+            assert 'weft.causal_mask_relative' in out
             assert 'arith.constant -64 : index' in out, 'lost unsigned wrap guard'
             if mode == 'i32':
-                assert 'frisk.add' in out
+                assert 'weft.add' in out
                 check_relative_semantics(out)
         for altered in (
             square.replace('%0 = arith.muli %block_id_y, %c64',
@@ -179,7 +179,7 @@ def main():
             square.replace('cmpi ule', 'cmpi sle'),
         ):
             out, _ = run(altered, 'finite', typed)
-            assert 'frisk.causal_mask_relative' not in out
+            assert 'weft.causal_mask_relative' not in out
         print('PASS relative mask alignment and fallback guards', typed, flush=True)
     print('PASS all causal mask range/semantics guards',flush=True)
 

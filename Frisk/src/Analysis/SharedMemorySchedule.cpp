@@ -23,10 +23,10 @@
 #include <functional>
 #include <optional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
-constexpr StringLiteral marker = "frisk.shared_pipeline";
-constexpr StringLiteral crossMarker = "frisk.cross_bn_k0";
+constexpr StringLiteral marker = "weft.shared_pipeline";
+constexpr StringLiteral crossMarker = "weft.cross_bn_k0";
 using Loop = affine::AffineForOp;
 
 static bool barrier(Operation *op) {
@@ -214,18 +214,18 @@ static bool containedRead(ReadMatrixFromShmOp read, Block *scope, Span slice,
 static bool direct(AsyncCopyGmToShmOp issue, memref::AllocOp pool,
                    unsigned threads) {
   auto s = extent(issue.getDst(), pool);
-  auto width = issue->getAttrOfType<IntegerAttr>("frisk.dma_bytes");
+  auto width = issue->getAttrOfType<IntegerAttr>("weft.dma_bytes");
   auto src = cast<MemRefType>(issue.getSrc().getType());
   // Other live transfers may already use a narrower packet selected by the
   // shared-memory planner. Audit their actual complete-wave footprint instead
   // of relying on the removed late 16B -> 8B LLVM rewrite.
   int64_t bytes = width ? width.getInt() : 0;
-  if (auto copying = issue->getAttrOfType<IntegerAttr>("frisk.copy_threads")) {
+  if (auto copying = issue->getAttrOfType<IntegerAttr>("weft.copy_threads")) {
     if (copying.getInt() <= 0 || copying.getInt() > threads || copying.getInt() % 64) return false;
     threads = copying.getInt();
   }
   return s && src.getMemorySpaceAsInt() == 1 &&
-         !issue->hasAttr("frisk.force_sync") && bytes > 0 && bytes <= 16 &&
+         !issue->hasAttr("weft.force_sync") && bytes > 0 && bytes <= 16 &&
          s->begin % bytes == 0 && s->size % (threads * bytes) == 0 &&
          s->size / (threads * bytes) <= 16 && issue.getAlignment() % bytes == 0 &&
          uniform(issue.getSrc(), issue->getParentOfType<func::FuncOp>()) &&
@@ -553,7 +553,7 @@ static void materializeCrossIteration(SharedCrossIterationPlan plan) {
     if (!isMemoryEffectFree(op)) break;
   }
   if (!handoff) b.create<gpu::BarrierOp>(loc);
-  auto taskType = friskAsyncTaskType::get(b.getContext());
+  auto taskType = weftAsyncTaskType::get(b.getContext());
   Value done = b.create<AsyncTaskCompletedOp>(loc, taskType);
   auto issue = [&](OpBuilder &builder, Value iv) {
     IRMapping map;
@@ -801,4 +801,4 @@ LogicalResult SharedMemoryPlan::materializeExecution() const {
   }
   return success();
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

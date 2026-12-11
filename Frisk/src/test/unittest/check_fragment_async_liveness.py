@@ -23,22 +23,22 @@ def intervals(report):
 
 
 FRAGMENTS = '''
-!f = !frisk.fragment<vector<2xf32>, {}>
+!f = !weft.fragment<vector<2xf32>, {}>
 func.func @fragments(%src: memref<8xf32, 1>, %x: f32) -> !f
     attributes {thread_num = 64 : i32} {
   %c0 = arith.constant 0 : index
   %a = memref.alloc() : memref<8xf32, 3>
   %b = memref.alloc() : memref<8xf32, 3>
   %v = arith.constant dense<1.0> : vector<2xf32>
-  %f = frisk.pack_frag %v : vector<2xf32> -> !f
+  %f = weft.pack_frag %v : vector<2xf32> -> !f
   %e = math.exp2 %x : f32
-  frisk.store_frag %f, %b[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 3>
-  %other = frisk.load_frag %b[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f
-  %t = frisk.async_copy_gm_to_shm %src to %a : memref<8xf32, 1>, memref<8xf32, 3> -> !frisk.async_task
-  frisk.wait_buffer_ready %t : !frisk.async_task
-  %s = frisk.elementwise_frag "add" %other, %f : (!f, !f) -> !f
-  %data = frisk.load_frag %a[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f
-  %r = frisk.elementwise_frag "add" %data, %s : (!f, !f) -> !f
+  weft.store_frag %f, %b[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 3>
+  %other = weft.load_frag %b[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f
+  %t = weft.async_copy_gm_to_shm %src to %a : memref<8xf32, 1>, memref<8xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %t : !weft.async_task
+  %s = weft.elementwise_frag "add" %other, %f : (!f, !f) -> !f
+  %data = weft.load_frag %a[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f
+  %r = weft.elementwise_frag "add" %data, %s : (!f, !f) -> !f
   return %r : !f
 }
 '''
@@ -46,64 +46,64 @@ func.func @fragments(%src: memref<8xf32, 1>, %x: f32) -> !f
 
 def fragment_checks():
     parsed, _ = run(FRAGMENTS)
-    analyzed, report = run(FRAGMENTS, '--frisk-analyze-shm-liveness')
+    analyzed, report = run(FRAGMENTS, '--weft-analyze-shm-liveness')
     assert analyzed == parsed  # Analysis never changes the IR or plans storage.
     live = intervals(report)
     assert len(live) == 2 and live[1][1] < live[0][0], report
     # Register fragment users after the load must not extend B's SHM lifetime.
     deferred, _ = run(FRAGMENTS, '--test-shm-reuse')
-    assert 'frisk.shm_pool' not in deferred and deferred == parsed
-    out, report = run(FRAGMENTS, '--frisk-schedule-async-copies',
-                      '--frisk-analyze-shm-liveness')
+    assert 'weft.shm_pool' not in deferred and deferred == parsed
+    out, report = run(FRAGMENTS, '--weft-schedule-async-copies',
+                      '--weft-analyze-shm-liveness')
     assert out.index('async_copy_gm_to_shm') < out.index('math.exp2')
     assert out.index('async_copy_gm_to_shm') < out.index('store_frag')
     assert out.index('elementwise_frag') < out.index('wait_buffer_ready') < out.rindex('load_frag')
     live = intervals(report)
     assert live[0][0] < live[1][0] < live[1][1] < live[0][1], report
-    assert run(out, '--frisk-schedule-async-copies')[0] == out
+    assert run(out, '--weft-schedule-async-copies')[0] == out
     # A destination read/write, a source mutation, a barrier, an unknown effect
     # or a deferred bridge must prevent issue hoisting across that operation.
     for boundary in (
-        'frisk.store_frag %f, %a[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 3>',
-        '%old = frisk.load_frag %a[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f',
-        'frisk.store_frag %f, %src[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 1>',
+        'weft.store_frag %f, %a[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 3>',
+        '%old = weft.load_frag %a[%c0] {tile_type = vector<8xf32>} : memref<8xf32, 3> -> !f',
+        'weft.store_frag %f, %src[%c0] {tile_type = vector<8xf32>} : !f, memref<8xf32, 1>',
         'gpu.barrier',
         '"test.unknown"() : () -> ()',
-        '%bridge = frisk.to_threadTile %a : memref<8xf32, 3> -> vector<2xf32>',
+        '%bridge = weft.to_threadTile %a : memref<8xf32, 3> -> vector<2xf32>',
     ):
         blocked = FRAGMENTS.replace('  %t =', f'  {boundary}\n  %t =')
-        result, _ = run(blocked, '--frisk-schedule-async-copies')
+        result, _ = run(blocked, '--weft-schedule-async-copies')
         assert result.index('math.exp2') < result.index('async_copy_gm_to_shm'), result
     # Waits cannot cross even independent launches at the logical boundary.
     two = FRAGMENTS.replace('  %s =', '''
-  %tb = frisk.async_copy_gm_to_shm %src to %b : memref<8xf32, 1>, memref<8xf32, 3> -> !frisk.async_task
-  frisk.wait_buffer_ready %tb : !frisk.async_task
+  %tb = weft.async_copy_gm_to_shm %src to %b : memref<8xf32, 1>, memref<8xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %tb : !weft.async_task
   %s =''')
-    out, _ = run(two, '--frisk-schedule-async-copies')
+    out, _ = run(two, '--weft-schedule-async-copies')
     assert out.index('wait_buffer_ready') < out.rindex('async_copy_gm_to_shm')
     scheduled = FRAGMENTS.replace('thread_num = 64 : i32', 'thread_num = 64 : i32, pipeline.scheduled')
-    assert run(scheduled, '--frisk-schedule-async-copies')[0] == run(scheduled)[0]
+    assert run(scheduled, '--weft-schedule-async-copies')[0] == run(scheduled)[0]
     # A later physical pass must not move a launch against a stale reuse plan.
-    pooled = FRAGMENTS.replace('%a = memref.alloc()', '%a = memref.alloc() {frisk.shm_pool}')
-    assert run(pooled, '--frisk-schedule-async-copies')[0] == run(pooled)[0]
+    pooled = FRAGMENTS.replace('%a = memref.alloc()', '%a = memref.alloc() {weft.shm_pool}')
+    assert run(pooled, '--weft-schedule-async-copies')[0] == run(pooled)[0]
     print('PASS fragment reads/writes, register-only uses, logical motion and deferred pooling')
 
 
 def carried(loop, conditional=False, slots=2):
     header = ('affine.for %i = 0 to 4' if loop == 'affine' else
               'scf.for %i = %c0 to %n step %c1')
-    issue = '''%task = frisk.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !frisk.async_task'''
+    issue = '''%task = weft.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !weft.async_task'''
     if conditional:
-        issue = f'''%task = scf.if %cond -> (!frisk.async_task) {{
-          %active = frisk.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !frisk.async_task
-          scf.yield %active : !frisk.async_task
+        issue = f'''%task = scf.if %cond -> (!weft.async_task) {{
+          %active = weft.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !weft.async_task
+          scf.yield %active : !weft.async_task
         }} else {{
-          scf.yield %done : !frisk.async_task
+          scf.yield %done : !weft.async_task
         }}'''
-    task_types = ', '.join(['!frisk.async_task'] * slots)
+    task_types = ', '.join(['!weft.async_task'] * slots)
     inits = ', '.join(f'%p{i} = %done' for i in range(slots))
     shifted = ', '.join([f'%p{i}' for i in range(1, slots)] + ['%task'])
-    drains = '\n'.join(f'frisk.wait_buffer_ready %tail#{i} : !frisk.async_task'
+    drains = '\n'.join(f'weft.wait_buffer_ready %tail#{i} : !weft.async_task'
                        for i in range(slots))
     return f'''func.func @carried(%src: memref<16xf32, 1>, %n: index, %cond: i1)
         attributes {{thread_num = 64 : i32}} {{
@@ -113,9 +113,9 @@ def carried(loop, conditional=False, slots=2):
       %a = memref.alloc() : memref<16xf32, 3>
       %b = memref.alloc() : memref<16xf32, 3>
       %c = memref.alloc() : memref<16xf32, 3>
-      %done = frisk.async_task_completed : !frisk.async_task
+      %done = weft.async_task_completed : !weft.async_task
       %tail:{slots} = {header} iter_args({inits}) -> ({task_types}) {{
-        frisk.wait_buffer_ready %p0 : !frisk.async_task
+        weft.wait_buffer_ready %p0 : !weft.async_task
         {issue}
         memref.store %x, %b[%c0] : memref<16xf32, 3>
         {loop}.yield {shifted} : {task_types}
@@ -152,55 +152,55 @@ def token_checks():
             assert 'placement 2 @ 0' in report, report
             assert run(out, '--test-shm-reuse')[0] == out
             for tail in (0, 1):
-                missing = source.replace(f'frisk.wait_buffer_ready %tail#{tail} : !frisk.async_task', '')
-                _, report = run(missing, '--frisk-analyze-shm-liveness')
+                missing = source.replace(f'weft.wait_buffer_ready %tail#{tail} : !weft.async_task', '')
+                _, report = run(missing, '--weft-analyze-shm-liveness')
                 assert re.search(r'shm\[0\].*skipped: async task', report), report
-            conditional_wait = source.replace('frisk.wait_buffer_ready %p0 : !frisk.async_task',
-                'scf.if %cond { frisk.wait_buffer_ready %p0 : !frisk.async_task }')
-            _, report = run(conditional_wait, '--frisk-analyze-shm-liveness')
+            conditional_wait = source.replace('weft.wait_buffer_ready %p0 : !weft.async_task',
+                'scf.if %cond { weft.wait_buffer_ready %p0 : !weft.async_task }')
+            _, report = run(conditional_wait, '--weft-analyze-shm-liveness')
             assert re.search(r'shm\[0\].*skipped: async task', report), report
             # Cycle with no in-loop completion cannot prove itself complete.
-            no_head = source.replace('frisk.wait_buffer_ready %p0 : !frisk.async_task', '')
-            _, report = run(no_head, '--frisk-analyze-shm-liveness')
+            no_head = source.replace('weft.wait_buffer_ready %p0 : !weft.async_task', '')
+            _, report = run(no_head, '--weft-analyze-shm-liveness')
             assert re.search(r'shm\[0\].*skipped: async task', report), report
         seeded = carried(loop).replace('      %tail:2 =', '''
-      %seed = frisk.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !frisk.async_task
+      %seed = weft.async_copy_gm_to_shm %src to %a : memref<16xf32, 1>, memref<16xf32, 3> -> !weft.async_task
       %tail:2 =''').replace('%p0 = %done', '%p0 = %seed')
-        _, report = run(seeded, '--frisk-analyze-shm-liveness')
+        _, report = run(seeded, '--weft-analyze-shm-liveness')
         assert len(intervals(report)) == 3 and 'skipped:' not in report, report
-        _, report = run(seeded.replace('frisk.wait_buffer_ready %tail#0 : !frisk.async_task', ''),
-                        '--frisk-analyze-shm-liveness')
+        _, report = run(seeded.replace('weft.wait_buffer_ready %tail#0 : !weft.async_task', ''),
+                        '--weft-analyze-shm-liveness')
         assert re.search(r'shm\[0\].*skipped: async task', report), report
     # A select may discard a task even if its selected result is awaited.
     discarded = FRAGMENTS.replace('%x: f32', '%x: f32, %cond: i1').replace(
-        '  frisk.wait_buffer_ready %t : !frisk.async_task', '''
-  %done = frisk.async_task_completed : !frisk.async_task
-  %selected = arith.select %cond, %t, %done : !frisk.async_task
-  frisk.wait_buffer_ready %selected : !frisk.async_task''')
-    _, report = run(discarded, '--frisk-analyze-shm-liveness')
+        '  weft.wait_buffer_ready %t : !weft.async_task', '''
+  %done = weft.async_task_completed : !weft.async_task
+  %selected = arith.select %cond, %t, %done : !weft.async_task
+  weft.wait_buffer_ready %selected : !weft.async_task''')
+    _, report = run(discarded, '--weft-analyze-shm-liveness')
     assert re.search(r'shm\[0\].*skipped: async task', report), report
     conditional_forward = FRAGMENTS.replace('%x: f32', '%x: f32, %cond: i1').replace(
-        '  frisk.wait_buffer_ready %t : !frisk.async_task', '''
-  %done = frisk.async_task_completed : !frisk.async_task
-  %selected = scf.if %cond -> (!frisk.async_task) {
-    scf.yield %t : !frisk.async_task
+        '  weft.wait_buffer_ready %t : !weft.async_task', '''
+  %done = weft.async_task_completed : !weft.async_task
+  %selected = scf.if %cond -> (!weft.async_task) {
+    scf.yield %t : !weft.async_task
   } else {
-    scf.yield %done : !frisk.async_task
+    scf.yield %done : !weft.async_task
   }
-  frisk.wait_buffer_ready %selected : !frisk.async_task''')
-    _, report = run(conditional_forward, '--frisk-analyze-shm-liveness')
+  weft.wait_buffer_ready %selected : !weft.async_task''')
+    _, report = run(conditional_forward, '--weft-analyze-shm-liveness')
     assert re.search(r'shm\[0\].*skipped: async task', report), report
     # Yielding an outer task from a loop without passing it as an init loses
     # the task on the zero-trip path, despite an unconditional exit wait.
     zero_trip = FRAGMENTS.replace('%x: f32', '%x: f32, %n: index').replace(
-        '  frisk.wait_buffer_ready %t : !frisk.async_task', '''
-  %done = frisk.async_task_completed : !frisk.async_task
-  %selected = affine.for %i = 0 to %n iter_args(%pending = %done) -> (!frisk.async_task) {
-    frisk.wait_buffer_ready %pending : !frisk.async_task
-    affine.yield %t : !frisk.async_task
+        '  weft.wait_buffer_ready %t : !weft.async_task', '''
+  %done = weft.async_task_completed : !weft.async_task
+  %selected = affine.for %i = 0 to %n iter_args(%pending = %done) -> (!weft.async_task) {
+    weft.wait_buffer_ready %pending : !weft.async_task
+    affine.yield %t : !weft.async_task
   }
-  frisk.wait_buffer_ready %selected : !frisk.async_task''')
-    _, report = run(zero_trip, '--frisk-analyze-shm-liveness')
+  weft.wait_buffer_ready %selected : !weft.async_task''')
+    _, report = run(zero_trip, '--weft-analyze-shm-liveness')
     assert re.search(r'shm\[0\].*skipped: async task', report), report
     print('PASS affine/scf FIFO task completion, branch carriers, exit drains and unsafe paths')
 

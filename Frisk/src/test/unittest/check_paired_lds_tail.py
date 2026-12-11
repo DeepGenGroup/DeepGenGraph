@@ -46,7 +46,7 @@ def fixture(count=8, spacing=128, reduction='maxnum', boundary=''):
 
 def instructions(text):
     return [re.sub(r', ![\w.]+ !\d+', '', re.sub(r' #\d+', '', l.strip()))
-            for l in text.splitlines() if l.startswith('  ') and '!frisk.k_tail_prefetch' not in l]
+            for l in text.splitlines() if l.startswith('  ') and '!weft.k_tail_prefetch' not in l]
 
 
 class PairedLDSTail(unittest.TestCase):

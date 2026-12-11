@@ -9,7 +9,7 @@ Implementation: lib/Conversion/ConvertToLLVM/ThreadLocalReduction.cpp
 Factory: include/Conversion/ConvertToLLVM/Passes.h
 
 Reduce lowering (both typed fragment and direct thread routes) annotates the
-local scalar recurrence with the unit attribute frisk.try_multichain. Unrolling
+local scalar recurrence with the unit attribute weft.try_multichain. Unrolling
 clones it onto the SSA chain. Cross-lane shuffle combines are not annotated.
 Callers may also explicitly annotate scalar arith.addf/mulf/minnumf/maxnumf.
 Every absorbed operation must carry the attribute; an untagged operation is a
@@ -21,8 +21,8 @@ Integer/vector operations and other arithmetic are left untouched, even when
 tagged. The existing ops filter still applies; selecting unsupported kinds does
 not enable a fallback LLVM rewrite. Single-use and same-block boundaries,
 identity seeds, insertion positions, fixed chain counts and thresholds follow
-the legacy algorithm. Rewritten nodes carry frisk.local_reduction and no longer
-carry frisk.try_multichain; the pass is idempotent. New nodes have no fast-math
+the legacy algorithm. Rewritten nodes carry weft.local_reduction and no longer
+carry weft.try_multichain; the pass is idempotent. New nodes have no fast-math
 assumptions. Unchanged candidates retain their original attributes and flags.
 
 The chain count is manual (default 4). Register-lifetime hotspot analysis is not
@@ -31,7 +31,7 @@ Tune chain count using actual backend register/spill reports and measurements.
 
 Standalone MLIR invocation:
   build/test/ThreadTilingTest input.mlir \
-    '--frisk-thread-local-reduction=approximate=true chains=4 min-inputs=16 ops=add,max'
+    '--weft-thread-local-reduction=approximate=true chains=4 min-inputs=16 ops=add,max'
 For embedding, pass LocalReductionOptions to createThreadLocalReductionPass.
 The LocalReduction diagnostic format is unchanged for TuneAttention.py.
 
@@ -96,7 +96,7 @@ approx:
   Does not add fast-math flags or assume infinities are absent. StrictFP and
   constrained operations remain excluded. MyTest requires math=approx as well.
 
-New instructions carry !frisk.local_reduction metadata to prevent repeated
+New instructions carry !weft.local_reduction metadata to prevent repeated
 rewrites. Changing tuning settings requires re-running on the original IR.
 No metadata requests a backend scheduling order; downstream LLVM may vectorize
 or otherwise optimize the resulting graph. More partials may increase register
@@ -121,9 +121,9 @@ and LLVM verification; it does not run unrelated export canonicalization.
 
 Embedding in another LLVM pipeline:
   llvm::FunctionPassManager pipeline;
-  mlir::frisk::LocalReductionOptions options;
-  pipeline.addPass(mlir::frisk::LocalReductionPass(options));
-or call mlir::frisk::optimizeLocalReductions(module, options).
+  mlir::weft::LocalReductionOptions options;
+  pipeline.addPass(mlir::weft::LocalReductionPass(options));
+or call mlir::weft::optimizeLocalReductions(module, options).
 
 MyTest uses the thread IR pass above, not this legacy LLVM implementation.
 TuneAttention.py forwards the same four options, supports sweeps,

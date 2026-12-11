@@ -1,11 +1,11 @@
 file(GLOB CPP_FILES "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
-add_frisk_library(ConvertThreadToLLVMIR
+add_weft_library(ConvertThreadToLLVMIR
   ${CPP_FILES}
   DEPENDS
   ThreadToLLVMPasseIncGen
 
   LINK_LIBS PUBLIC
-  FriskAnalysis
+  WeftAnalysis
   MLIRIR
   MLIRPass
   MLIRTransforms
@@ -17,6 +17,6 @@ add_frisk_library(ConvertThreadToLLVMIR
   MLIRNVVMToLLVMIRTranslation
   MLIRROCDLToLLVMIRTranslation
   MLIRTargetLLVMIRExport
-  FriskIR 
-  FriskToBase
+  WeftIR
+  WeftToBase
 )

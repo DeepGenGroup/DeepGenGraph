@@ -29,7 +29,7 @@ entry:
             inp = work / 'input.ll'
             text = source.replace('WIDTH', str(width))
             if width == 8:
-                text = text.replace('llvm.amdgcn.global.load.async.lds', '__frisk_async_load_lds')
+                text = text.replace('llvm.amdgcn.global.load.async.lds', '__weft_async_load_lds')
             inp.write_text(text)
             subprocess.run([LLVM / 'opt', '-passes=verify', inp, '-disable-output'], check=True)
             result = subprocess.run([EXPORT, '--buffer-asm-dma', inp], text=True, capture_output=True)
@@ -41,7 +41,7 @@ entry:
             out.write_text(result.stdout)
             subprocess.run([LLVM / 'opt', '-passes=default<O3>,verify', out, '-disable-output'], check=True)
         removed = subprocess.run([EXPORT, '--k-dma=64-swizzle', inp], text=True, capture_output=True)
-        assert removed.returncode != 0 and 'moved to Frisk Base IR' in removed.stderr
+        assert removed.returncode != 0 and 'moved to Weft Base IR' in removed.stderr
     print('PASS direct 8B/16B buffer DMA emission, waits and removal of late layout rewriting')
 
 

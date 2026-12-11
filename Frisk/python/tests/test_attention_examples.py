@@ -50,7 +50,7 @@ class AttentionExampleTests(unittest.TestCase):
                     kernel.__getitem__.return_value = invoke
                     argv = ['--stage', stage, '--q-len', '129', '--kv-len', str(kvlen),
                             '--warmup', '2', '--repeat', '3',
-                            '--compiler', '/external/build/bin/FriskExe',
+                            '--compiler', '/external/build/bin/WeftExe',
                             '--codegen', '/external/tools/GenHsaco.sh']
                     if stage == 'run':
                         argv += ['--hsaco', str(Path(directory) / 'kernel.hsaco')]
@@ -63,7 +63,7 @@ class AttentionExampleTests(unittest.TestCase):
                     self.assertIs(result, out)
                     self.assertEqual(kernel.__getitem__.call_args.args[0]['stage'], stage)
                     self.assertEqual(kernel.__getitem__.call_args.args[0]['compiler'],
-                                     '/external/build/bin/FriskExe')
+                                     '/external/build/bin/WeftExe')
                     self.assertEqual(kernel.__getitem__.call_args.args[0]['codegen'],
                                      '/external/tools/GenHsaco.sh')
                     if stage == 'run':
@@ -90,7 +90,7 @@ class AttentionMaskTests(unittest.TestCase):
             import torch
         except ImportError:
             self.skipTest('CPU torch is required for numerical validation')
-        from frisk._attention_runner import attention_mask
+        from weft._attention_runner import attention_mask
         cases = (
             (5, 2, None, [[0, 0], [0, 0], [0, 0], [1, 0], [1, 1]]),
             (2, 5, None, [[1, 1, 1, 1, 0], [1, 1, 1, 1, 1]]),

@@ -73,7 +73,7 @@ def check(name, source, before, after, barriers):
     assert expected in report, f"{name}: expected {expected}\n{report}"
     if before > after:
         assert f"memref<{after}xi8, 3>" in ir, ir
-        assert ir.count("frisk.shm_pool") == 1, ir
+        assert ir.count("weft.shm_pool") == 1, ir
     # A second application must leave the IR identical, including barriers.
     repeated, _ = run(ir)
     assert repeated == ir, f"{name}: reuse is not idempotent"
@@ -91,10 +91,10 @@ def main():
         %c1 = arith.constant 1 : index
         %x = arith.constant 1.0 : f32
         %end = affine.min affine_map<()[s0] -> (s0, 128)>()[%n]
-        %mask = frisk.mem_mask(%c0, %c0, %c1, %n) : tensor<1x16xi1>
+        %mask = weft.mem_mask(%c0, %c0, %c1, %n) : tensor<1x16xi1>
         affine.for %i = 0 to %end {
           %a = memref.alloc() : memref<16xf32, 3>
-          frisk.masked_io(%g, %mask, %c0, %c0 other %x)
+          weft.masked_io(%g, %mask, %c0, %c0 other %x)
               : (memref<1x?xf32, 1>, tensor<1x16xi1>, index, index, f32) -> () {
             memref.store %x, %a[%c0] : memref<16xf32, 3>
           }
@@ -112,10 +112,10 @@ def main():
       %b = memref.alloc() : memref<512xf16, 3>
     '''
     matrix_reads = '''
-      %av = frisk.read_matrix_from_shm %a[%c0] {
+      %av = weft.read_matrix_from_shm %a[%c0] {
         m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64
       } : memref<512xf16, 3> -> vector<4xi32>
-      %bv = frisk.read_matrix_from_shm %b[%c0] {
+      %bv = weft.read_matrix_from_shm %b[%c0] {
         m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64
       } : memref<512xf16, 3> -> vector<4xi32>
       %sum = arith.addi %av, %bv : vector<4xi32>
@@ -127,7 +127,7 @@ def main():
           result="vector<4xi32>"), 2048, 1024, 1)
     # A later read of a keeps a and b simultaneously live.
     overlapping = matrix_reads.replace('%sum = arith.addi %av, %bv', '''
-      %again = frisk.read_matrix_from_shm %a[%c0] {
+      %again = weft.read_matrix_from_shm %a[%c0] {
         m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64
       } : memref<512xf16, 3> -> vector<4xi32>
       %sum = arith.addi %again, %bv''')
@@ -136,7 +136,7 @@ def main():
     ir, _ = check("different_sizes", kernel(ALLOCS + A + B + RETURN), 96, 64, 1)
     assert ir.index("gpu.barrier") < ir.index("memref.store", ir.index("gpu.barrier"))
     check("existing_gpu_barrier", kernel(ALLOCS + A + "gpu.barrier\n" + B + RETURN), 96, 64, 0)
-    check("existing_frisk_barrier", kernel(ALLOCS + A + "frisk.sync_threads_in_block\n" + B + RETURN), 96, 64, 0)
+    check("existing_weft_barrier", kernel(ALLOCS + A + "weft.sync_threads_in_block\n" + B + RETURN), 96, 64, 0)
     check("overlapping", kernel(ALLOCS + B + A + """
       %again = memref.load %b[%c0] : memref<8xf32, 3>
     """ + RETURN), 96, 96, 0)
@@ -353,30 +353,30 @@ def main():
 
     # Exercise the actual integration point without block operations to retile.
     integrated, _ = run(kernel(ALLOCS + A + B + RETURN),
-                        "convert-friskbase-to-thread,finalize-thread-tiling,lower-frisk-fragments")
-    assert "frisk.shm_pool" in integrated, integrated
+                        "convert-weftbase-to-thread,finalize-thread-tiling,lower-weft-fragments")
+    assert "weft.shm_pool" in integrated, integrated
 
     if len(sys.argv) > 2:
         log = Path(sys.argv[2]).read_text()
         source = module_after(log, "---------- after convert-fragment-to-thread ---------")
         # Bridges defer pooling until finalization exposes every physical use.
         deferred, _ = run(source)
-        if "frisk.to_threadTile" in source:
-            assert "frisk.shm_pool" not in deferred
-        ir, report = run(source, "finalize-thread-tiling,lower-frisk-fragments,test-shm-reuse")
-        pools = re.findall(r"memref.alloc\(\)[^\n]*frisk.shm_pool[^\n]*memref<(\d+)xi8, 3>", ir)
+        if "weft.to_threadTile" in source:
+            assert "weft.shm_pool" not in deferred
+        ir, report = run(source, "finalize-thread-tiling,lower-weft-fragments,test-shm-reuse")
+        pools = re.findall(r"memref.alloc\(\)[^\n]*weft.shm_pool[^\n]*memref<(\d+)xi8, 3>", ir)
         assert pools, report
         if "pipeline.scheduled" not in source:
             assert pools == ["16384"], pools
         repeated, _ = run(ir)
         assert repeated == ir
         print(f"PASS attention log: finalized pools {pools} bytes; reuse is idempotent")
-        marker = "---------- after frisk-pipeline-schedule ---------"
+        marker = "---------- after weft-pipeline-schedule ---------"
         if marker in log:
             scheduled = module_after(log, marker)
-            integrated, _ = run(scheduled, "convert-friskbase-to-thread,finalize-thread-tiling,lower-frisk-fragments")
-            assert "frisk.shm_pool" in integrated
-            assert "frisk.to_threadTile" not in integrated
+            integrated, _ = run(scheduled, "convert-weftbase-to-thread,finalize-thread-tiling,lower-weft-fragments")
+            assert "weft.shm_pool" in integrated
+            assert "weft.to_threadTile" not in integrated
             print("PASS scheduled attention through conversion and bridge finalization: SHM pool applied")
 
 

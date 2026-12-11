@@ -1,5 +1,5 @@
 // 在给定的循环迭代上求值 index 表达式。
-// FuseFragmentAccumulator 和 FriskFragIRReorder 靠它做“有界证明”：循环边界是小常量时，
+// FuseFragmentAccumulator 和 WeftFragIRReorder 靠它做“有界证明”：循环边界是小常量时，
 // 逐次迭代算出坐标再比较。求值不了就返回空，调用方放弃优化。
 #ifndef DEEPGENGRAPH_CONVERSION_AFFINELOOPEVAL_H
 #define DEEPGENGRAPH_CONVERSION_AFFINELOOPEVAL_H
@@ -8,7 +8,7 @@
 #include "mlir/IR/Matchers.h"
 #include <optional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // value 在 loop 的循环变量等于 iv 时的值。支持循环变量、整型常量、affine.apply。
 inline std::optional<int64_t> evaluateAtIteration(Value value, affine::AffineForOp loop,
@@ -29,6 +29,6 @@ inline std::optional<int64_t> evaluateAtIteration(Value value, affine::AffineFor
   return cast<IntegerAttr>(results.front()).getInt();
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif // DEEPGENGRAPH_CONVERSION_AFFINELOOPEVAL_H

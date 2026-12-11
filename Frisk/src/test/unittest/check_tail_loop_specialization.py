@@ -9,8 +9,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 TOOL = ROOT / 'Frisk/build/src/test/ThreadTilingTest'
-PEEL = '--frisk-peel-masked-loop-tails'
-HOIST = '--frisk-hoist-invariant-block-inputs'
+PEEL = '--weft-peel-masked-loop-tails'
+HOIST = '--weft-hoist-invariant-block-inputs'
 
 
 def run(source, *passes):
@@ -29,17 +29,17 @@ def fixture(end=17):
         %zero = arith.constant 0.0 : f16
         %init = arith.constant dense<0.0> : vector<1xf32>
         %result = affine.for %iv = 0 to {end} step 8 iter_args(%state = %init) -> vector<1xf32> {{
-          %mask = frisk.mem_mask(%c0, %iv, %c1, %end) : tensor<1x8xi1>
-          %tile = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1x8xf16, 3>
-          %view = frisk.buffer_view %src[0, %iv], ranges = [1, 8]
+          %mask = weft.mem_mask(%c0, %iv, %c1, %end) : tensor<1x8xi1>
+          %tile = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1x8xf16, 3>
+          %view = weft.buffer_view %src[0, %iv], ranges = [1, 8]
             : memref<1x{end}xf16, 1> -> memref<1x8xf16, 1>
-          frisk.copy %view to %tile [affine_map<() -> (2)>] mask %mask : tensor<1x8xi1> other %zero
+          weft.copy %view to %tile [affine_map<() -> (2)>] mask %mask : tensor<1x8xi1> other %zero
             : memref<1x8xf16, 1>, memref<1x8xf16, 3>
           %i = arith.index_cast %iv : index to i32
           %f = arith.sitofp %i : i32 to f32
           %v = vector.broadcast %f : f32 to vector<1xf32>
           %next = arith.addf %state, %v : vector<1xf32>
-          frisk.copy %next to %state [affine_map<() -> (1)>] : vector<1xf32>, vector<1xf32>
+          weft.copy %next to %state [affine_map<() -> (1)>] : vector<1xf32>, vector<1xf32>
           affine.yield %state : vector<1xf32>
         }}
         return %result : vector<1xf32>
@@ -70,7 +70,7 @@ def main():
     peeled, log = run(fixture(), PEEL)
     assert '1 iterations peeled' in log
     assert 'to 16 step 8' in peeled and peeled.count('affine.for') == 1
-    assert peeled.count('frisk.mem_mask') == 2
+    assert peeled.count('weft.mem_mask') == 2
     # Keep the main-loop writeback for native MMA layout sinking; only the
     # epilogue replaces a mutating carrier copy with an explicit SSA snapshot.
     assert peeled.count('vector<1xf32>, vector<1xf32>') == 1
@@ -87,15 +87,15 @@ def main():
     assert '1 iterations peeled' in log
     assert 'to min ' in dynamic and 's0 * 8 + 8, 16' in dynamic
     assert dynamic.count('affine.for') == 2 and ' = 16 to ' in dynamic
-    assert dynamic.count('frisk.mem_mask') == 2
+    assert dynamic.count('weft.mem_mask') == 2
     assert dynamic.count('vector<1xf32>, vector<1xf32>') == 2
     assert run(dynamic, PEEL)[0] == dynamic
-    full, _ = run(dynamic, '--frisk-specialize-block-io')
+    full, _ = run(dynamic, '--weft-specialize-block-io')
     # The repeated full-tile read is unmasked. The final one still needs its
     # exact bounds; blocks that never reach the tail forward the loop result.
-    main_loop = full.split('affine.for', 1)[1].split('frisk.peeled_tail', 1)[0]
-    assert ' mask %' not in main_loop and 'frisk.full_tile_io' not in main_loop
-    assert ' mask %' in full.split('frisk.peeled_tail', 1)[1]
+    main_loop = full.split('affine.for', 1)[1].split('weft.peeled_tail', 1)[0]
+    assert ' mask %' not in main_loop and 'weft.full_tile_io' not in main_loop
+    assert ' mask %' in full.split('weft.peeled_tail', 1)[1]
     # Zero-trip blocks must not acquire a speculative tail. Unknown, divergent,
     # overflowing or multi-iteration remainders are deliberately not peeled.
     assert '1 iterations peeled' in run(causal_fixture('(s0 * 8)', 4), PEEL)[1]
@@ -118,7 +118,7 @@ def main():
     window = fixture().replace(
         '%src: memref<1x17xf16, 1>) -> vector<1xf32> {',
         '%src: memref<1x17xf16, 1>, %start: index, %length: index) -> vector<1xf32> '
-        'attributes {thread_num = 64 : i32, frisk.seq_len_args = array<i64: 4, 5, 5, 4>} {')
+        'attributes {thread_num = 64 : i32, weft.seq_len_args = array<i64: 4, 5, 5, 4>} {')
     window = window.replace('%end = arith.constant 17 : index',
                             '%end = arith.addi %length, %c0 : index')
     lower = 'max affine_map<()[s0] -> (0, (s0 floordiv 8) * 8)>()[%start]'
@@ -139,22 +139,22 @@ def main():
 
     # Generic runtime bounds need neither attention ABI metadata nor a static
     # trip count. A user pipeline request stays on the full loop only.
-    generic = window.replace(', frisk.seq_len_args = array<i64: 4, 5, 5, 4>', '')
+    generic = window.replace(', weft.seq_len_args = array<i64: 4, 5, 5, 4>', '')
     generic = generic.replace(f'%iv = {lower} to ', '%iv = 0 to ')
     generic = generic.replace('affine.yield %state : vector<1xf32>\n        }',
-        'affine.yield %state : vector<1xf32>\n        } {frisk.pipeline_opt = 2 : i64}')
+        'affine.yield %state : vector<1xf32>\n        } {weft.pipeline_opt = 2 : i64}')
     full_tail, log = run(generic, PEEL)
     assert '1 iterations peeled' in log and full_tail.count('affine.for') == 2
-    assert full_tail.count('frisk.pipeline_opt') == 1
+    assert full_tail.count('weft.pipeline_opt') == 1
     assert 'floordiv 8' in full_tail and 'arith.maxsi' in full_tail
     assert run(full_tail, PEEL)[0] == full_tail
     bound = generic.replace('memref<1x17xf16, 1>', 'memref<1x?xf16, 1>')
     bound = bound.replace('%end = arith.addi %length, %c0 : index', '').replace('%end', '%length')
     bound = bound.replace('thread_num = 64 : i32}',
-        'thread_num = 64 : i32, frisk.kernel_signature = [{shape = [1, {argument = 2 : i64}]}]}')
-    specialized, log = run(bound, PEEL, '--frisk-specialize-block-io')
+        'thread_num = 64 : i32, weft.kernel_signature = [{shape = [1, {argument = 2 : i64}]}]}')
+    specialized, log = run(bound, PEEL, '--weft-specialize-block-io')
     assert 'pipeline-loops-versioned=1' in log, log
-    assert 'frisk.block_tile_if' in specialized and 'frisk.dynamic_stride_alignment' in specialized
+    assert 'weft.block_tile_if' in specialized and 'weft.dynamic_stride_alignment' in specialized
     assert ' mask %' in specialized, 'the fallback and tail must stay masked'
     # Result-free loops use builder-supplied terminators; versioning must not
     # leave duplicate yields or append the moved loop after a terminator.
@@ -162,10 +162,10 @@ def main():
     empty = empty.replace('%result = affine.for', 'affine.for')
     empty = empty.replace(' iter_args(%state = %init) -> vector<1xf32>', '')
     empty = empty.replace('          %next = arith.addf %state, %v : vector<1xf32>\n', '')
-    empty = empty.replace('          frisk.copy %next to %state [affine_map<() -> (1)>] : vector<1xf32>, vector<1xf32>\n', '')
+    empty = empty.replace('          weft.copy %next to %state [affine_map<() -> (1)>] : vector<1xf32>, vector<1xf32>\n', '')
     empty = empty.replace('affine.yield %state : vector<1xf32>', 'affine.yield')
     empty = empty.replace('return %result : vector<1xf32>', 'return')
-    assert 'pipeline-loops-versioned=1' in run(empty, PEEL, '--frisk-specialize-block-io')[1]
+    assert 'pipeline-loops-versioned=1' in run(empty, PEEL, '--weft-specialize-block-io')[1]
 
     # Use a committed input and preserve physical strides for non-divisible S.
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()
@@ -174,14 +174,14 @@ def main():
     # The query dimension is x in this fixture; head extent stays 32.
     import re
     source = re.sub(r'(gpu.block_id x \{range = )32', r'\g<1>3', source)
-    options = ['--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', PEEL,
-               '--frisk-specialize-block-io=bypass-zero-score-add=true',
-               '--frisk-promote-gm-to-shm-async=assume-alignment=16', '--frisk-prepare-pipeline']
+    options = ['--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', PEEL,
+               '--weft-specialize-block-io=bypass-zero-score-add=true',
+               '--weft-promote-gm-to-shm-async=assume-alignment=16', '--weft-prepare-pipeline']
     prepared, _ = run(source, *options)
     hoisted, log = run(prepared, HOIST)
     assert '4 guarded tiles retained' in log, log
     assert run(hoisted, HOIST)[0] == hoisted
-    assert hoisted.index('frisk.full_tile_io') < hoisted.index('affine.for')
+    assert hoisted.index('weft.full_tile_io') < hoisted.index('affine.for')
     # Moving across a write through an aliasing global argument is forbidden.
     mutated = prepared.replace('      affine.yield ',
         '      func.call @opaque() : () -> ()\n      affine.yield ', 1)
@@ -194,7 +194,7 @@ def main():
 
 
 def integration(source):
-    options = ['--input-ir=frisk.block_ir', '--pipeline=0', '--reorder=1', '--pack-shared=1',
+    options = ['--input-ir=weft.block_ir', '--pipeline=0', '--reorder=1', '--pack-shared=1',
                '--wmma-layout=3.3', '--math=approx', '--threads=256', '--block-warps=4,1',
                '--register-lifetimes=1', '--uniform-masks=1', '--prefetch-packets=1', '--fuse-mask-add=0',
                '--dma-pack=useKPack', '--dma-export=asm128', '--qk-tile=32', '--vo-tile=32',
@@ -210,9 +210,9 @@ def integration(source):
         inp, out, log = [work / ('kernel' + suffix) for suffix in ('.mlir', '.ll', '.log')]
         inp.write_text(source)
         with log.open('w') as stream:
-            result = subprocess.run([str(ROOT / 'Frisk/build/src/FriskExe'), f'--input={inp}',
+            result = subprocess.run([str(ROOT / 'Frisk/build/bin/WeftExe'), f'--input={inp}',
                 f'--output={out}', *options], stdout=stream, stderr=subprocess.STDOUT, timeout=300,
-                env={**os.environ, 'FRISK_GM_TO_SHM_MODE': 'async', 'FRISK_GM_TO_SHM_ALIGNMENT': '16'})
+                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async', 'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
         diagnostic = log.read_text()
         assert result.returncode == 0, diagnostic[-12000:]
         for marker in ['Masked loop tails: 1 iterations peeled', 'Invariant block inputs: 4 guarded tiles retained',

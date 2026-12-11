@@ -11,7 +11,7 @@ namespace mlir::pipeline {
 #define GEN_PASS_DECL
 #include "Pipeline/Passes.h.inc"
 
-/// Options controlling how an annotated frisk loop is turned into a software
+/// Options controlling how an annotated weft loop is turned into a software
 /// pipeline.
 struct PipelineScheduleOptions {
   /// Number of trailing tiles that are peeled off the steady loop.  A tile

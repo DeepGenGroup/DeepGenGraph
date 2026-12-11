@@ -12,7 +12,7 @@ TOOL = ROOT / 'build/test/ThreadTilingTest'
 LEGACY = TOOL.with_name('LegacyLLVMExportTest')
 MYTEST = TOOL.with_name('MyTest')
 LLVM = Path('/data2/xsl/install/bin')
-PASS = '--frisk-thread-softmax-cvt-pack'
+PASS = '--weft-thread-softmax-cvt-pack'
 ON = PASS + '=mode=rtz native-exp2=true'
 
 
@@ -30,7 +30,7 @@ def source(count=4, typed=False):
             r'llvm.inline_asm has_side_effects convergent \{test.id = "(\d+)"\} '
             r'"([^"]+)", "([^"]+)" ([^:]+) : '
             r'\(vector<4xf16>, vector<4xf16>, vector<4xf32>\) -> vector<4xf32>',
-            r'frisk.warp_mma_rr \4 {inst_name = "\2", inst_constraints = "\3", test.id = "\1"} '
+            r'weft.warp_mma_rr \4 {inst_name = "\2", inst_constraints = "\3", test.id = "\1"} '
             r': vector<4xf16>, vector<4xf16>, vector<4xf32> -> vector<4xf32>', text)
     return text
 
@@ -52,18 +52,18 @@ def command(args, text):
 class SoftmaxCvtPackTest(unittest.TestCase):
     def test_only_pv_edge_and_original_dag(self):
         for typed in (False, True):
-            for schedule in ((), ('--frisk-thread-schedule-softmax-fragments=mode=pv',)):
+            for schedule in ((), ('--weft-thread-schedule-softmax-fragments=mode=pv',)):
                 with self.subTest(typed=typed, schedule=schedule):
                     before = run(source(typed=typed), *schedule)
                     after = run(before, ON)
-                    self.assertEqual(after.count('frisk.convert_pack '), 4)
+                    self.assertEqual(after.count('weft.convert_pack '), 4)
                     self.assertEqual(after.count('arith.truncf '), 1)
                     self.assertEqual(after.count('math.exp2 '), 4)
-                    self.assertIn('frisk.softmax_cvt_pack = "rtz"', after)
+                    self.assertIn('weft.softmax_cvt_pack = "rtz"', after)
                     # Compare all MMA/return expression DAGs after erasing only
                     # the intentional conversion change. Includes f32 sums.
                     restored = re.sub(
-                        r'frisk.convert_pack (%\w+) \{rounding = "rtz"\} : vector<4xf32> -> vector<4xf16>',
+                        r'weft.convert_pack (%\w+) \{rounding = "rtz"\} : vector<4xf32> -> vector<4xf16>',
                         r'arith.truncf \1 : vector<4xf32> to vector<4xf16>', after)
                     self.assertEqual(graph(before), graph(restored))
                     self.assertEqual(run(after, ON), after)
@@ -97,22 +97,22 @@ class SoftmaxCvtPackTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(run(rejected, ON), run(rejected))
         conflict = text.replace('thread_num = 64 : i32',
-                                'thread_num = 64 : i32, frisk.softmax_cvt_pack = "rne"')
+                                'thread_num = 64 : i32, weft.softmax_cvt_pack = "rne"')
         self.assertIn('conflicting softmax cvt pack mode', run(conflict, ON, ok=False))
 
     def test_mixed_safe_and_unsafe(self):
         text = source().replace('%output =',
             '%escape = vector.extract %p0[0] : f16 from vector<4xf16>\n%output =')
         result = run(text, ON)
-        self.assertEqual(result.count('frisk.convert_pack '), 3)
+        self.assertEqual(result.count('weft.convert_pack '), 3)
         self.assertEqual(result.count('arith.truncf '), 2)
         renamed = re.sub(r'%([A-Za-z]\w*)', r'%renamed_\1', text)
-        self.assertEqual(run(renamed, ON).count('frisk.convert_pack '), 3)
+        self.assertEqual(run(renamed, ON).count('weft.convert_pack '), 3)
 
     def test_convert_pack_verifier(self):
         valid = '''module {
 func.func @pack(%w: vector<4xf32>) -> vector<4xf16> {
-  %p = frisk.convert_pack %w {rounding = "rtz"} : vector<4xf32> -> vector<4xf16>
+  %p = weft.convert_pack %w {rounding = "rtz"} : vector<4xf32> -> vector<4xf16>
   return %p : vector<4xf16>
 }}'''
         run(valid)
@@ -130,7 +130,7 @@ func.func @pack(%w: vector<4xf32>) -> vector<4xf16> {
                 thread = run(source(1, typed), ON)
                 lowered = run(thread, '--thread-ir-legalize',
                               '--test-async-to-llvm=native-exp2=true')
-                self.assertNotIn('frisk.convert_pack ', lowered)
+                self.assertNotIn('weft.convert_pack ', lowered)
                 # The fixture returns registers; export with an ordinary ABI.
                 lowered = lowered.replace('rocdl.kernel = true, ', '')
                 ll = command([LLVM / 'mlir-translate', '--mlir-to-llvmir'], lowered)
@@ -145,7 +145,7 @@ func.func @pack(%w: vector<4xf32>) -> vector<4xf16> {
                 self.assertEqual([[extracts[a][1], extracts[b][1]] for a, b in pairs], [[0, 1], [2, 3]])
                 self.assertEqual(len({extracts[x][0] for pair in pairs for x in pair}), 1)
                 prepared = command([LEGACY, '-'], ll)
-                self.assertEqual(prepared.count('!frisk.register_lifetimes'), 2)
+                self.assertEqual(prepared.count('!weft.register_lifetimes'), 2)
                 optimized = command([LLVM / 'opt', '-S', '-passes=default<O3>,verify'], prepared)
                 self.assertEqual(optimized.count('asm "v_cvt_pkrtz_f16_f32'), 2)
                 self.assertEqual(optimized.count('asm sideeffect "", "=v,0"'), 2)

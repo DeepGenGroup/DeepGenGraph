@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""frisk-simplify-bounded-affine, frisk-hoist-wave-invariants.
+"""weft-simplify-bounded-affine, weft-hoist-wave-invariants.
 
 Covers what each may rewrite, what it must refuse, and, for the affine pass,
 brute-force equality of every rewritten map against the original.
@@ -46,7 +46,7 @@ def evaluate(map_text, env):
 class BoundedAffine(unittest.TestCase):
     def simplify(self, map_text, low=0, high=32, dims='%i', symbols='%s0, %s1'):
         output, _ = run_pass(AFFINE.format(low=low, high=high, map=map_text, dims=dims, symbols=symbols),
-                             '--allow-unregistered-dialect', '--frisk-simplify-bounded-affine')
+                             '--allow-unregistered-dialect', '--weft-simplify-bounded-affine')
         applied = re.search(r'affine\.apply (?:affine_map<)?(.*?)>?\(', output)
         if '#map' in output:
             alias = re.search(r'#map\d* = affine_map<(.*)>', output)
@@ -147,7 +147,7 @@ def blocks(text):
 
 class HoistWaveInvariants(unittest.TestCase):
     def run_loop(self, *options, condition=UNIFORM, leader='rocdl.readfirstlane %base : i32'):
-        flag = '--frisk-hoist-wave-invariants' + ('=' + ' '.join(options) if options else '')
+        flag = '--weft-hoist-wave-invariants' + ('=' + ' '.join(options) if options else '')
         return run_pass(LOOP.format(condition=condition, leader=leader), flag)
 
     def test_hoists_both(self):
@@ -183,7 +183,7 @@ class HoistWaveInvariants(unittest.TestCase):
                   '  %unused.anchor = llvm.mlir.constant(0 : i32) : i32')
         text = LOOP.format(condition=UNIFORM, leader=leader).replace(
             '^body:\n', '^body:\n  %varying = llvm.trunc %iv : i64 to i32\n')
-        output, _ = run_pass(text, '--frisk-hoist-wave-invariants=lane-shuffles=false')
+        output, _ = run_pass(text, '--weft-hoist-wave-invariants=lane-shuffles=false')
         _, loop, _ = blocks(output)
         self.assertIn('rocdl.readfirstlane', loop)
 
@@ -192,18 +192,18 @@ class HoistWaveInvariants(unittest.TestCase):
                                    ('llvm.icmp "slt" %tid, %sixteen : i32', False)]:
             source = LOOP.format(condition=condition, leader='rocdl.readfirstlane %base : i32')
             source = source.replace('llvm.func @use(i32)',
-                'llvm.func @use(i32)\nllvm.func @__frisk_async_load_lds('
+                'llvm.func @use(i32)\nllvm.func @__weft_async_load_lds('
                 '!llvm.ptr<1>, !llvm.ptr<3>, i32, i32, i32)')
             source = source.replace(
                 'rocdl.global.load.async.lds %src, %pointer, 16, 0, 0 : !llvm.ptr<1>, !llvm.ptr<3>',
                 '%bytes = llvm.mlir.constant(8 : i32) : i32\n'
-                '  llvm.call @__frisk_async_load_lds(%src, %pointer, %bytes, %zero, %zero) '
+                '  llvm.call @__weft_async_load_lds(%src, %pointer, %bytes, %zero, %zero) '
                 ': (!llvm.ptr<1>, !llvm.ptr<3>, i32, i32, i32) -> ()')
-            output, _ = run_pass(source, '--frisk-hoist-wave-invariants')
+            output, _ = run_pass(source, '--weft-hoist-wave-invariants')
             entry, loop, _ = blocks(output)
             self.assertEqual('rocdl.readfirstlane' in entry, uniform)
             self.assertEqual('rocdl.readfirstlane' in loop, not uniform)
-            self.assertIn('llvm.call @__frisk_async_load_lds', loop)
+            self.assertIn('llvm.call @__weft_async_load_lds', loop)
 
 
 EARLY_WAVE = '''module {
@@ -213,9 +213,9 @@ func.func @kernel(%src: memref<256xi32, 1>, %dst: memref<256xi32, 3>,
   %offset = arith.constant 16 : i32
   %width = arith.constant 64 : i32
   affine.for %i = 0 to 4 {
-    %task = frisk.async_copy_gm_to_shm %src to %dst {alignment = 4 : i64}
-      : memref<256xi32, 1>, memref<256xi32, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task : !frisk.async_task
+    %task = weft.async_copy_gm_to_shm %src to %dst {alignment = 4 : i64}
+      : memref<256xi32, 1>, memref<256xi32, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task : !weft.async_task
     %v = memref.load %dst[%zero] : memref<256xi32, 3>
     %y, %valid = gpu.shuffle xor %v, %offset, %width : i32
     memref.store %y, %out[%i] : memref<4xi32, 1>
@@ -252,10 +252,10 @@ STRUCTURED_WAVE = '''func.func @kernel(%src: !llvm.ptr<1>, %n: index, %pred: i1)
 
 class StructuredWaveInvariants(unittest.TestCase):
     def lower(self, source=EARLY_WAVE, options='', hoist=True):
-        flags = ['--allow-unregistered-dialect', '--frisk-lower-async-copy',
-                 '--frisk-lower-gpu-shuffle']
+        flags = ['--allow-unregistered-dialect', '--weft-lower-async-copy',
+                 '--weft-lower-gpu-shuffle']
         if hoist:
-            flags.append('--frisk-hoist-wave-invariants' + ('=' + options if options else ''))
+            flags.append('--weft-hoist-wave-invariants' + ('=' + options if options else ''))
         return run_pass(source, *flags)
 
     def fixture(self, loop='affine.for %i = 0 to 4',
@@ -287,8 +287,8 @@ class StructuredWaveInvariants(unittest.TestCase):
                 with self.subTest(width=width, participants=participants):
                     source = EARLY_WAVE.replace('256xi32', '1024xi32').replace(
                         'alignment = 4 : i64',
-                        f'alignment = 16 : i64, frisk.dma_bytes = {width} : i64, '
-                        f'frisk.copy_threads = {participants} : i64')
+                        f'alignment = 16 : i64, weft.dma_bytes = {width} : i64, '
+                        f'weft.copy_threads = {participants} : i64')
                     output, _ = self.lower(source)
                     entry, loop = output.split('affine.for', 1)
                     # All waves participate: bases can leave the loop. A
@@ -299,7 +299,7 @@ class StructuredWaveInvariants(unittest.TestCase):
                     # The 8B bridge declaration may precede the function, but
                     # it must never carry the actual copy out of the loop.
                     self.assertIn('rocdl.readfirstlane', entry if full else loop)
-                    instruction = ('llvm.call @__frisk_async_load_lds' if width == 8
+                    instruction = ('llvm.call @__weft_async_load_lds' if width == 8
                                    else 'rocdl.global.load.async.lds')
                     self.assertIn(instruction, loop)
                     self.assertNotIn(instruction, entry)
@@ -309,9 +309,9 @@ class StructuredWaveInvariants(unittest.TestCase):
         source = source.replace(
             'rocdl.global.load.async.lds %src, %pointer, 4, 0, 0 : !llvm.ptr<1>, !llvm.ptr<3>',
             '%bytes = arith.constant 8 : i32\n'
-            '    llvm.call @__frisk_async_load_lds(%src, %pointer, %bytes, %zero, %zero) '
+            '    llvm.call @__weft_async_load_lds(%src, %pointer, %bytes, %zero, %zero) '
             ': (!llvm.ptr<1>, !llvm.ptr<3>, i32, i32, i32) -> ()')
-        source = ('module {\nllvm.func @__frisk_async_load_lds(!llvm.ptr<1>, '
+        source = ('module {\nllvm.func @__weft_async_load_lds(!llvm.ptr<1>, '
                   '!llvm.ptr<3>, i32, i32, i32)\n' + source + '\n}')
         entry, loop = self.lower(source)[0].split('affine.for', 1)
         self.assertNotIn('rocdl.readfirstlane', entry)
@@ -352,7 +352,7 @@ class StructuredWaveInvariants(unittest.TestCase):
                 self.assertEqual('rocdl.readfirstlane' in body, not (uniform and invariant))
                 self.assertIn('rocdl.global.load.async.lds', body.split('scf.if', 1)[1])
                 repeated, _ = run_pass(output, '--allow-unregistered-dialect',
-                                       '--frisk-hoist-wave-invariants')
+                                       '--weft-hoist-wave-invariants')
                 self.assertEqual(output, repeated)
 
     def test_refuses_loop_carried_base_and_memory_read(self):
@@ -412,13 +412,13 @@ class StructuredWaveInvariants(unittest.TestCase):
 
     def test_idempotent_and_complete_llvm_pipeline(self):
         early, _ = self.lower()
-        repeated, log = run_pass(early, '--frisk-hoist-wave-invariants')
+        repeated, log = run_pass(early, '--weft-hoist-wave-invariants')
         self.assertEqual(repeated, early)
         self.assertNotIn('(structured)', log)
         llvm_bin = LLVM_OPT.parent
         for sync in (False, True):
             with self.subTest(sync=sync):
-                flags = ['--frisk-lower-async-copy=use-async-copy=false'] if sync else []
+                flags = ['--weft-lower-async-copy=use-async-copy=false'] if sync else []
                 lowered, _ = run_pass(EARLY_WAVE, *flags, '--test-async-to-llvm')
                 self.assertNotIn('unrealized_conversion_cast', lowered)
                 self.assertNotIn('affine.for', lowered)

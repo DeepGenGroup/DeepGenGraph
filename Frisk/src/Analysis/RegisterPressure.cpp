@@ -1,5 +1,5 @@
 #include "Analysis/RegisterPressure.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -18,7 +18,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using Values = llvm::SmallSetVector<Value, 32>;
 
@@ -46,7 +46,7 @@ static bool isDescriptor(LLVM::LLVMStructType type) {
 static RegisterPressureUsage typeCost(Type type, const DataLayout &layout) {
   if (auto fragment = dyn_cast<FragmentType>(type))
     type = fragment.getRegisterType();
-  if (isa<friskAsyncTaskType>(type)) return {}; // compile-time dependency only
+  if (isa<weftAsyncTaskType>(type)) return {}; // compile-time dependency only
   uint64_t elements = 1;
   if (auto vector = dyn_cast<VectorType>(type)) {
     if (vector.isScalable()) return {0, 0, 0, 1};
@@ -510,7 +510,7 @@ public:
   Option<std::string> stage{*this, "stage", llvm::cl::init("")};
   Option<unsigned> top{*this, "top", llvm::cl::init(8), llvm::cl::desc("Hotspots and contributors to print")};
   Option<bool> allPoints{*this, "all-points", llvm::cl::init(false)};
-  StringRef getArgument() const final { return "frisk-analyze-register-pressure"; }
+  StringRef getArgument() const final { return "weft-analyze-register-pressure"; }
   StringRef getDescription() const final { return "Report whole-function SSA register pressure using MLIR liveness"; }
   void getDependentDialects(DialectRegistry &registry) const final {
     registry.insert<LLVM::LLVMDialect>();
@@ -693,4 +693,4 @@ void dumpRegisterPressure(const RegisterPressureResult &result, llvm::raw_ostrea
 std::unique_ptr<Pass> createAnalyzeRegisterPressurePass(StringRef stage) {
   return std::make_unique<AnalyzeRegisterPressurePass>(stage);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

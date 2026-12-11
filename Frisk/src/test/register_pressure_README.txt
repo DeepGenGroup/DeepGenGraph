@@ -69,7 +69,7 @@ unknown: unsupported types (including scalable vectors) explicitly counted;
       their missing costs are never a reason to accept an optimization budget.
       unmodeled-type lines identify the types and representative SSA values.
 
-Constants are assumed rematerializable and compile-time !frisk.async_task
+Constants are assumed rematerializable and compile-time !weft.async_task
 dependencies cost zero. Each scalar/vector/fragment has a logical mapping to
 bit ranges of originating SSA values. pack_frag/unpack_frag, vector.shape_cast
 and vector.bitcast preserve that mapping. Static extract_frag/vector.extract
@@ -138,7 +138,7 @@ Usage (repository root)
 
 Analyze serialized FragmentIR or ThreadIR, output unchanged IR separately:
   3rd/build/test/ThreadTilingTest input.mlir \
-    '--frisk-analyze-register-pressure=stage=fragment top=8' \
+    '--weft-analyze-register-pressure=stage=fragment top=8' \
     -o /dev/null 2> pressure.log
 
 For all points, add all-points=true to the pass options. For stable function
@@ -151,7 +151,7 @@ and at the last ThreadIR boundary before firstLowering. Other LLVM-level passes
 reports. Extract reports from the ordinary lowering log between
 "RegisterPressure:" and "EndRegisterPressure".
 
-In a transformation pass, getAnalysis<frisk::RegisterPressureAnalysis>() exposes
+In a transformation pass, getAnalysis<weft::RegisterPressureAnalysis>() exposes
 getResult().lookup(op), with liveBefore/liveAfter and their measured costs.
 getResult().measure(values) measures any existing set with shared-content
 deduplication; measureSSA(values) supplies the old comparator. For standalone

@@ -11,7 +11,7 @@ class Pass;
 namespace func {
 class FuncOp;
 }
-namespace frisk {
+namespace weft {
 
 /// Run enabled ThreadIR reductions in order: split local chains, then defer
 /// lane sums across loop iterations. Each stage has independent FP permission.
@@ -22,7 +22,7 @@ std::unique_ptr<Pass> createThreadReductionsPass(
 /// Apply lane-sum deferral to one function with validated options.
 void deferThreadLaneSums(func::FuncOp function, DeferLaneSumOptions options);
 
-} // namespace frisk
+} // namespace weft
 } // namespace mlir
 
 #endif

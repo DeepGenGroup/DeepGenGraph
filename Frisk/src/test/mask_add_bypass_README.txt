@@ -1,13 +1,13 @@
 BlockIR mask-add bypass with ThreadIR fallback
 ========================================================
 
-Primary implementation: lib/Conversion/FriskToBase/BlockMaskAddBypass.cpp
-Pass: --frisk-block-mask-add-bypass=mode=off|approx
+Primary implementation: lib/Conversion/WeftToBase/BlockMaskAddBypass.cpp
+Pass: --weft-block-mask-add-bypass=mode=off|approx
 Fallback implementation: lib/Conversion/ConvertToLLVM/ThreadMaskAddBypass.cpp
-Pass: --frisk-bypass-mask-adds=mode=off|approx
+Pass: --weft-bypass-mask-adds=mode=off|approx
 MyTest/TuneAttention: --mask-add-bypass=off|approx (default off)
 
-MyTest runs BlockMaskAddBypass after TileAttention, the second FriskOpFuse and
+MyTest runs BlockMaskAddBypass after TileAttention, the second WeftOpFuse and
 optional BlockLazySoftmaxBase, before workgroup remapping and layout planning.
 It requires uniform-masks and either fuse-mask-add or causal-mask=finite,
 preserving the existing fusion switches. The block pass matches adjacent,
@@ -15,9 +15,9 @@ single-use MaskOp + AddOp, recognizes scalar select and scalar if masks,
 and proves that tile starts are workgroup-uniform. Only computed tiles and
 vector scores are eligible; physical memref aliases use the fallback.
 The clear branch yields the existing score (with a representation cast if needed); the masked branch
-retains the original mask and addition. The frisk.block_tile_if marker opts
+retains the original mask and addition. The weft.block_tile_if marker opts
 into result/yield layout bridges, shared with block lazy rebasing. The mask's
-frisk.mask_clear_tile_excluded marker suppresses a duplicate clear-tile branch
+weft.mask_clear_tile_excluded marker suppresses a duplicate clear-tile branch
 in both typed-fragment and direct-thread lowering. Reapplication is a no-op.
 
 Mask specialization runs only in BlockIR before fragment scheduling. Cleanup
@@ -33,7 +33,7 @@ legal is rejected explicitly; no other pass's legal mode or FP policy changes.
 MyTest still requires math=approx when mask-add-bypass=approx is requested.
 
 ThreadIR fallback shapes:
-- Frisk uniform-mask lowering with fused additions: remove proven +0 additions
+- Weft uniform-mask lowering with fused additions: remove proven +0 additions
   only in the clear arm. Preserve the masked arm and existing control flow.
 - A single-result scf.if whose clear yield is +0: follow static vector views to
   one or more floating additions. Sink mask views/additions into the masked arm

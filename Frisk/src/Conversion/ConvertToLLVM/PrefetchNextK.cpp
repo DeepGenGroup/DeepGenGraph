@@ -29,7 +29,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <functional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 using namespace llvm;
 using Inst = Instruction;
@@ -49,8 +49,8 @@ using detail::matchSync;
 using detail::LDSAddress;
 // Marker：函数属性，也标在新 DMA 上，标识已经完成的跨迭代调度。
 // SumMarker：标在分母锚定的空 asm 上。
-constexpr StringLiteral Marker = "frisk.cross_bn_k0";
-constexpr StringLiteral SumMarker = "frisk.cross_bn_sum_anchor";
+constexpr StringLiteral Marker = "weft.cross_bn_k0";
+constexpr StringLiteral SumMarker = "weft.cross_bn_sum_anchor";
 
 bool identity(Inst *i) {
   auto *a = getInlineAsm(i);
@@ -468,4 +468,4 @@ void anchorNextKSums(llvm::Module &module) {
   }
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

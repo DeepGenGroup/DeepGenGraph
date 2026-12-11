@@ -17,9 +17,9 @@
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Conversion/FragmentLDSPrefetch.h"
 #include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
-#include "Dialect/Frisk/IR/FriskAttributes.h"
-#include "Dialect/Frisk/IR/FriskEnums.h"
-#include "Dialect/Frisk/Utils/Utils.h"
+#include "Dialect/Weft/IR/WeftAttributes.h"
+#include "Dialect/Weft/IR/WeftEnums.h"
+#include "Dialect/Weft/Utils/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -50,7 +50,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/DialectConversion.h"
 
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -61,14 +61,14 @@
 // #include "Analysis/LowerInfo.h"
 #include "Analysis/LivelinessAnalyze.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 namespace {
 #define GEN_PASS_DEF_THREADLEVELIRLEGALIZE
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
 
 
-using friskMs = frisk::attr::MemorySpace;
+using weftMs = weft::attr::MemorySpace;
 
 static std::string GetShmVarName(){
   static int i = 0;
@@ -104,9 +104,9 @@ struct MemAllocOpConversion : public OpConversionPattern<memref::AllocOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(memref::AllocOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
     auto memTy = mlir::cast<MemRefType>(op.getResult().getType());
-    if(memTy.getMemorySpaceAsInt() != (int)friskMs::Shared){
+    if(memTy.getMemorySpaceAsInt() != (int)weftMs::Shared){
       // 出现了 memref.alloc 分配local mem的句子。需要转为 alloca
-      assert(memTy.getMemorySpaceAsInt() == (int)friskMs::Local);
+      assert(memTy.getMemorySpaceAsInt() == (int)weftMs::Local);
       auto newAlloca = rewriter.create<memref::AllocaOp>(op->getLoc(), memTy );
       rewriter.replaceOp(op, newAlloca);
       return success();
@@ -140,9 +140,9 @@ struct MemAllocOpConversion : public OpConversionPattern<memref::AllocOp> {
 };
 
 // inner-block sync op
-struct FriskSyncOpConversion : public OpConversionPattern<frisk::SyncThreadsInBlockOp> {
+struct WeftSyncOpConversion : public OpConversionPattern<weft::SyncThreadsInBlockOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(frisk::SyncThreadsInBlockOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+  LogicalResult matchAndRewrite(weft::SyncThreadsInBlockOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
     auto newOp = rewriter.create<gpu::BarrierOp>(op->getLoc());
     rewriter.replaceOp(op, newOp);
     return success();
@@ -164,7 +164,7 @@ static StringRef getHCUMMACName(StringRef assembly) {
   return {};
 }
 
-static LogicalResult lowerHCUMMAC(frisk::WarpMmaRROp op,
+static LogicalResult lowerHCUMMAC(weft::WarpMmaRROp op,
                                  ValueRange operands, StringRef name,
                                  ConversionPatternRewriter &rewriter) {
   auto loc = op.getLoc();
@@ -235,8 +235,8 @@ static LogicalResult lowerHCUMMAC(frisk::WarpMmaRROp op,
   call.setConvergent(true);
   call.setWillReturn(true);
   call.setMemoryEffectsAttr(noMemory);
-  if (auto anchor = op->getAttr(frisk::FragmentLDSAnchor))
-    call->setAttr(frisk::FragmentLDSAnchor, anchor);
+  if (auto anchor = op->getAttr(weft::FragmentLDSAnchor))
+    call->setAttr(weft::FragmentLDSAnchor, anchor);
   Value result = call.getResult();
   if (result.getType() != op.getResult().getType())
     result = rewriter.create<vector::ShapeCastOp>(
@@ -246,16 +246,16 @@ static LogicalResult lowerHCUMMAC(frisk::WarpMmaRROp op,
 }
 
 // warp mma op conversion
-struct FriskWarpMMAOpConversion : public OpConversionPattern<frisk::WarpMmaRROp> {
+struct WeftWarpMMAOpConversion : public OpConversionPattern<weft::WarpMmaRROp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(frisk::WarpMmaRROp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+  LogicalResult matchAndRewrite(weft::WarpMmaRROp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
     auto nameAttr = op->getAttrOfType<StringAttr>("inst_name");
     auto constraintsAttr = op->getAttrOfType<StringAttr>("inst_constraints");
     if (!nameAttr || !constraintsAttr)
       return op.emitOpError("requires string inst_name and inst_constraints attributes");
     auto instName = nameAttr.getValue();
     auto useIntrinsic = op->getParentOfType<ModuleOp>()
-                            ->getAttrOfType<BoolAttr>("frisk.use_hcu_mmac");
+                            ->getAttrOfType<BoolAttr>("weft.use_hcu_mmac");
     StringRef intrinsic = getHCUMMACName(instName);
     if (useIntrinsic && useIntrinsic.getValue() && !intrinsic.empty() &&
         constraintsAttr.getValue() == "=v,v,v,0")
@@ -337,9 +337,9 @@ struct FriskWarpMMAOpConversion : public OpConversionPattern<frisk::WarpMmaRROp>
         newB.getType() == newA.getType() &&
         newC.getType() == VectorType::get({4}, rewriter.getF32Type()) &&
         newRetTy == newC.getType())
-      asmOp->setAttr("frisk.register_mma", rewriter.getUnitAttr());
-    if (auto anchor = op->getAttr(frisk::FragmentLDSAnchor))
-      asmOp->setAttr(frisk::FragmentLDSAnchor, anchor);
+      asmOp->setAttr("weft.register_mma", rewriter.getUnitAttr());
+    if (auto anchor = op->getAttr(weft::FragmentLDSAnchor))
+      asmOp->setAttr(weft::FragmentLDSAnchor, anchor);
     auto ret = asmOp.getResult(0);
 
     if(isConverted){
@@ -390,9 +390,9 @@ public:
   void runOnOperation(){
     // ----- step 1 : module中收集所有function。检查是否为kernel，不是的话去掉. 之后加上 gridDIm 属性
     auto module = getOperation();
-    if (module->hasAttr("frisk.use_hcu_mmac") &&
-        !module->getAttrOfType<BoolAttr>("frisk.use_hcu_mmac")) {
-      module.emitError("frisk.use_hcu_mmac must be a boolean");
+    if (module->hasAttr("weft.use_hcu_mmac") &&
+        !module->getAttrOfType<BoolAttr>("weft.use_hcu_mmac")) {
+      module.emitError("weft.use_hcu_mmac must be a boolean");
       return signalPassFailure();
     }
     std::vector<mlir::func::FuncOp> funcToRemove{};
@@ -417,8 +417,8 @@ public:
         auto dim = bid.getDimension();
         auto ub = GetBlockIdRange(bid);
         if (!ub) {
-          if (kernel->hasAttr("frisk.seq_len_args") ||
-              kernel->hasAttr("frisk.kernel_signature")) {
+          if (kernel->hasAttr("weft.seq_len_args") ||
+              kernel->hasAttr("weft.kernel_signature")) {
             // The host supplies ceildiv(qLen, BM). Do not invent a static
             // bound for a runtime-sized launch grid.
             dynamicGrid = true;
@@ -447,7 +447,7 @@ public:
     ConversionTarget target(*context);
 
     target.addLegalDialect<
-      frisk::FriskDialect,
+      weft::WeftDialect,
       arith::ArithDialect,
       affine::AffineDialect,
       math::MathDialect,
@@ -474,11 +474,11 @@ public:
         signalPassFailure();
       }
     }
-    // --- step 3 : 将剩下的frisk op 转为对应的底层op
+    // --- step 3 : 将剩下的weft op 转为对应的底层op
     ConversionTarget t2(*context);
 
     t2.addLegalDialect<
-      frisk::FriskDialect,
+      weft::WeftDialect,
       arith::ArithDialect,
       affine::AffineDialect,
       math::MathDialect,
@@ -490,9 +490,9 @@ public:
       vector::VectorDialect
       >();
 
-    t2.addIllegalOp< frisk::WarpMmaRROp, frisk::SyncThreadsInBlockOp>();
+    t2.addIllegalOp< weft::WarpMmaRROp, weft::SyncThreadsInBlockOp>();
     RewritePatternSet p2(context);
-    p2.add<FriskSyncOpConversion, FriskWarpMMAOpConversion>(context);
+    p2.add<WeftSyncOpConversion, WeftWarpMMAOpConversion>(context);
     if (failed(applyPartialConversion(module, t2, std::move(p2)))){
       return signalPassFailure();
     }
@@ -512,4 +512,4 @@ std::unique_ptr<mlir::Pass> createThreadLevelIRLegalizePass() {
   return std::make_unique<ThreadLevelIRLegalizePass>();
 }
 
-}  // end namespace frisk 
+}  // end namespace weft

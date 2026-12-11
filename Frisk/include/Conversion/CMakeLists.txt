@@ -1,2 +1,2 @@
-add_subdirectory(FriskToBase)
+add_subdirectory(WeftToBase)
 add_subdirectory(ConvertToLLVM)

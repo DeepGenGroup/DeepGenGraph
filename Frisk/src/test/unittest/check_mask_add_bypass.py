@@ -112,9 +112,9 @@ def execute_cpu(tmp, run):
     objects = []
     for mode in ('off', 'approx'):
         source = re.sub(r'@case(\d+)', rf'@case\1_{mode}', module)
-        native, log = run(source, ['--frisk-bypass-mask-adds=mode=' + mode])
+        native, log = run(source, ['--weft-bypass-mask-adds=mode=' + mode])
         if mode == 'approx':
-            assert native.count('frisk.mask_add_bypass') == len(variants), log
+            assert native.count('weft.mask_add_bypass') == len(variants), log
         path, lowered, ll, obj = [tmp / (mode + ext) for ext in ('.mlir', '.llvm.mlir', '.ll', '.o')]
         path.write_text(native)
         def command(args):
@@ -193,10 +193,10 @@ def main():
             return (out.read_text() if ok else ''), p.stderr
         for name, (source, expected) in cases.items():
             original, _ = run('module {\n' + source + '\n}', [])
-            disabled, _ = run(original, ['--frisk-bypass-mask-adds=mode=off'])
+            disabled, _ = run(original, ['--weft-bypass-mask-adds=mode=off'])
             assert disabled == original, name
-            result, log = run(original, ['--frisk-bypass-mask-adds'])
-            assert ('frisk.mask_add_bypass' in result) == expected, (name, log, result)
+            result, log = run(original, ['--weft-bypass-mask-adds'])
+            assert ('weft.mask_add_bypass' in result) == expected, (name, log, result)
             if not expected: assert result == original, (name, 'fallback changed IR')
             else:
                 assert 'fastmath' not in result, name
@@ -206,11 +206,11 @@ def main():
                 if '_multi_' in name:
                     assert '2 additions bypassed' in log, log
             parsed, _ = run(result, [])
-            repeated, _ = run(result, ['--frisk-bypass-mask-adds'])
+            repeated, _ = run(result, ['--weft-bypass-mask-adds'])
             assert parsed == repeated, (name, 'not idempotent')
             print('PASS', name, flush=True)
         for mode in ('legal', 'invalid'):
-            _, error = run('module {func.func @f() {return}}', ['--frisk-bypass-mask-adds=mode=' + mode], False)
+            _, error = run('module {func.func @f() {return}}', ['--weft-bypass-mask-adds=mode=' + mode], False)
             assert 'legal mode has been removed' in error
         execute_cpu(tmp, run)
 

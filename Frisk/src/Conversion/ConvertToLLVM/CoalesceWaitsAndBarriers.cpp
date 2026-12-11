@@ -1,5 +1,5 @@
 // Coalesce redundant synchronization only after named buffer readiness has
-// become target wait-all operations. A wait on buffer A at Frisk Base level
+// become target wait-all operations. A wait on buffer A at Weft Base level
 // must never be assumed to complete a different buffer B.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "SynchronizationCleanup.h"
@@ -22,7 +22,7 @@ struct CoalesceWaitsAndBarriers
       : PassWrapper(other) {}
 
   StringRef getArgument() const final {
-    return "frisk-coalesce-waits-and-barriers";
+    return "weft-coalesce-waits-and-barriers";
   }
   StringRef getDescription() const final {
     return "Coalesce local wait-all/barrier sequences and optionally remove dependency-free barriers";
@@ -31,7 +31,7 @@ struct CoalesceWaitsAndBarriers
     if (coalesceWaits)
       coalesceInBlocks();
     if (analyzeDependencies)
-      frisk::removeRedundantWorkgroupBarriers(getOperation());
+      weft::removeRedundantWorkgroupBarriers(getOperation());
   }
 
 private:
@@ -95,12 +95,12 @@ private:
 };
 } // namespace
 
-std::unique_ptr<Pass> mlir::frisk::createCoalesceWaitsAndBarriersPass() {
+std::unique_ptr<Pass> mlir::weft::createCoalesceWaitsAndBarriersPass() {
   return createSynchronizationCleanupPass(/*coalesceWaits=*/true,
                                           /*analyzeDependencies=*/false);
 }
 
-std::unique_ptr<Pass> mlir::frisk::createSynchronizationCleanupPass(
+std::unique_ptr<Pass> mlir::weft::createSynchronizationCleanupPass(
     bool coalesceWaits, bool analyzeDependencies) {
   return std::make_unique<CoalesceWaitsAndBarriers>(coalesceWaits, analyzeDependencies);
 }

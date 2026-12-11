@@ -23,7 +23,7 @@ def grouped_query(text, sequence):
     text = text.split("  func.func @Attn(", 1)[0] + text[text.index("  deepgengraph.kernel @Attn_p2("):]
     permutes = ("arg_permutes = [array<i64: 0, 2, 1, 3>, array<i64: 0, 2, 3, 1>, "
                 "array<i64: 0, 2, 1, 3>, array<i64: 0, 2, 1, 3>], ")
-    text = replace_literal(text, "attributes {frisk.arg_layouts", f"attributes {{{permutes}frisk.arg_layouts")
+    text = replace_literal(text, "attributes {weft.arg_layouts", f"attributes {{{permutes}weft.arg_layouts")
     full = f"tensor<1x{sequence}x{QUERY_HEADS}x{DIM}xf16>"
     kv = f"tensor<1x{sequence}x{KV_HEADS}x{DIM}xf16>"
     for arg in ("K", "V"):
@@ -51,8 +51,8 @@ def grouped_query(text, sequence):
     grouped_k = f"strided<[{KV_HEADS * sd}, {sd}, 1, {DIM}]>"
     grouped_v = f"strided<[{KV_HEADS * sd}, {sd}, {DIM}, 1]>"
     text = replace_literal(text,
-                           f"frisk.arg_layouts = [{q_layout}, {k_layout}, {q_layout}, {q_layout}]",
-                           f"frisk.arg_layouts = [{q_layout}, {grouped_k}, {grouped_v}, {q_layout}]")
+                           f"weft.arg_layouts = [{q_layout}, {k_layout}, {q_layout}, {q_layout}]",
+                           f"weft.arg_layouts = [{q_layout}, {grouped_k}, {grouped_v}, {q_layout}]")
     text = replace_literal(text, "%qStart = arith.muli %bx, %cBM : index",
                            f"%headsPerGroup = arith.constant {QUERY_HEADS // KV_HEADS} : index\n"
                            f"      %cKVHSD = arith.constant {KV_HEADS * sd} : index\n"

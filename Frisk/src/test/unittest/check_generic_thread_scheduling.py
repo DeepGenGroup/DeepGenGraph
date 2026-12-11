@@ -17,7 +17,7 @@ def register_chains(chains=2, separated=False):
     for c in range(chains):
         for k in range(3):
             previous = '%seed' if k == 0 else f'%c{c}_{k-1}'
-            lines.append(f'%c{c}_{k} = frisk.warp_mma_rr %a, %b, {previous} '
+            lines.append(f'%c{c}_{k} = weft.warp_mma_rr %a, %b, {previous} '
                          f'{{inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", '
                          f'inst_constraints = "=v,v,v,0", test.id = "{c}:{k}"}} : '
                          'vector<4xf16>, vector<4xf16>, vector<4xf32> -> vector<4xf32>')
@@ -41,7 +41,7 @@ def main():
         assert (result.returncode == 0) == ok, result.stderr
         return result.stdout if ok else result.stderr
 
-    interleave = '--frisk-thread-interleave-mma-chains=width=2 guard-group=0'
+    interleave = '--weft-thread-interleave-mma-chains=width=2 guard-group=0'
     original = run(register_chains())
     result = run(original, interleave)
     assert ids(result) == ['0:0', '1:0', '0:1', '1:1', '0:2', '1:2'], result
@@ -60,7 +60,7 @@ def main():
     # A ready LDS operand can be reused at several steps of either chain.
     shared = register_chains().replace('%b: vector<4xf16>', '%sm: memref<4096xf16, 3>')
     shared = shared.replace('%c0_0 =', '%i = arith.constant 0 : index\n'
-        '%b = frisk.lds_load %sm[%i] {alignment = 8 : i64, byte_offset = 0 : i64} : '
+        '%b = weft.lds_load %sm[%i] {alignment = 8 : i64, byte_offset = 0 : i64} : '
         'memref<4096xf16, 3> -> vector<4xf16>\n%c0_0 =')
     original = run(shared)
     result = run(original, interleave+' operand-source=lds')
@@ -93,9 +93,9 @@ def main():
         source = source.replace(f'%a, %b{i},', f'%b{i}, %a,')
     source = source.replace('%r1 = arith.addf', '%r1 = arith.mulf')
     original = run(source)
-    prefetch = '--frisk-thread-prefetch-paired-lds=distance=4 window=register'
+    prefetch = '--weft-thread-prefetch-paired-lds=distance=4 window=register'
     result = run(original, prefetch)
-    assert 'frisk.lds_pair' in result, result
+    assert 'weft.lds_pair' in result, result
     assert graph(result) == graph(original)
     assert run(result, prefetch) == result
     cases += 1
@@ -109,7 +109,7 @@ def main():
     seed, scalar = returned.groups()
     extra = []
     for i in range(4):
-        extra.append(f'%newb{i} = frisk.lds_load {sm}[{index}] '
+        extra.append(f'%newb{i} = weft.lds_load {sm}[{index}] '
                      f'{{alignment = 8 : i64, byte_offset = {32768+i*128} : i64}} : '
                      'memref<65536xf16, 3> -> vector<4xf16>')
         previous = seed if i == 0 else f'%newm{i-1}'
@@ -121,7 +121,7 @@ def main():
         result[returned.start():].replace(f'return {seed}, {scalar}', f'return %newm3, {scalar}', 1)
     original = run(augmented)
     replayed = run(original, prefetch)
-    pairs = re.findall(r'frisk.lds_pair = (\d+) : i64', replayed)
+    pairs = re.findall(r'weft.lds_pair = (\d+) : i64', replayed)
     assert sorted(set(map(int, pairs))) == [0, 1, 2, 3, 4, 5], replayed
     assert all(pairs.count(str(i)) == 2 for i in range(6)), replayed
     assert graph(replayed) == graph(original)
@@ -135,7 +135,7 @@ def main():
         cases += 1
     for bad in ['operand-source=unknown', 'load-motion=unknown']:
         run(register_chains(), interleave+' '+bad, ok=False)
-    run(paired(), '--frisk-thread-prefetch-paired-lds=distance=4 window=unknown', ok=False)
+    run(paired(), '--weft-thread-prefetch-paired-lds=distance=4 window=unknown', ok=False)
     cases += 3
     print(f'PASS {cases} generic scheduling contracts (ordinary GEMM, SSA, budgets, boundaries, replay)')
 

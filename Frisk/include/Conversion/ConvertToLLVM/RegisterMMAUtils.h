@@ -5,7 +5,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 // Match the complete register-only instruction with NOP padding. Padding count
 // and delay are target tuning choices, independent of the asm's memory effects.
 // This recognizer does not validate hardware latency or change the padding.
@@ -49,5 +49,5 @@ inline bool isRegisterMMA(llvm::StringRef assembly, llvm::StringRef constraints)
           assembly.trim() == "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3") ||
          isPaddedRegisterMMA(assembly, constraints);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft
 #endif

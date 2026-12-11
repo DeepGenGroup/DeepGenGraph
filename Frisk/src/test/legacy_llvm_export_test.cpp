@@ -44,9 +44,9 @@ int main(int argc, char **argv) {
   bool softmaxCvtPack = false;
   bool nanGuards = false;
   llvm::StringRef localReduce;
-  mlir::frisk::LocalReductionOptions localReductionOptions;
+  mlir::weft::LocalReductionOptions localReductionOptions;
   llvm::StringRef deferLaneSum;
-  mlir::frisk::DeferLaneSumOptions deferLaneSumOptions;
+  mlir::weft::DeferLaneSumOptions deferLaneSumOptions;
   llvm::SmallVector<char *> positional{argv[0]};
   for (int i = 1; i < argc; ++i) {
     llvm::StringRef option(argv[i]);
@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
       llvm::errs() << "paired LDS/softmax scheduling moved to ThreadIR; use MyTest or ThreadTilingTest\n";
       return 1;
     }
-    if (!mlir::frisk::parseCrossBNK0Option(option, crossBNK0, consumed)) {
+    if (!mlir::weft::parseCrossBNK0Option(option, crossBNK0, consumed)) {
       llvm::errs() << "use --cross-bn-k0=0|1\n"; return 1;
     }
     if (consumed) { crossBNK0Specified = true; continue; }
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
       llvm::errs() << "lazy softmax base moved to ThreadIR; use MyTest or ThreadTilingTest\n";
       return 1;
     }
-    if (!mlir::frisk::parseSoftmaxCvtPackOption(option, softmaxCvtPack, consumed)) {
+    if (!mlir::weft::parseSoftmaxCvtPackOption(option, softmaxCvtPack, consumed)) {
       llvm::errs() << "use --softmax-cvt-pack=off|rtz (rtz changes rounding)\n"; return 1;
     }
     if (consumed) {
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (option.starts_with("--k-dma")) {
-      llvm::errs() << "DMA/layout planning moved to Frisk Base IR; use MyTest --shared-copy-constraints\n";
+      llvm::errs() << "DMA/layout planning moved to Weft Base IR; use MyTest --shared-copy-constraints\n";
       return 1;
     }
     if (option.starts_with("--v-double-buffer")) {
@@ -89,18 +89,18 @@ int main(int argc, char **argv) {
       llvm::errs() << "PV interleaving moved to Thread IR; use MyTest --pv-interleave=0|1|2|4\n";
       return 1;
     }
-    if (!mlir::frisk::parseDeferLaneSumOption(option, deferLaneSum, deferLaneSumOptions, consumed)) {
+    if (!mlir::weft::parseDeferLaneSumOption(option, deferLaneSum, deferLaneSumOptions, consumed)) {
       llvm::errs() << "invalid defer-lane-sum option: " << option << "\n";
       return 1;
     }
     if (consumed) continue;
-    if (!mlir::frisk::parseLocalReductionOption(option, localReduce, localReductionOptions, consumed)) {
+    if (!mlir::weft::parseLocalReductionOption(option, localReduce, localReductionOptions, consumed)) {
       llvm::errs() << "invalid local-reduce option: " << option << "\n";
       return 1;
     }
     if (consumed) continue;
     if (option.starts_with("--mask-add-bypass")) {
-      llvm::errs() << "mask-add-bypass moved to ThreadIR; use MyTest --mask-add-bypass=off|approx or ThreadTilingTest --frisk-bypass-mask-adds\n";
+      llvm::errs() << "mask-add-bypass moved to ThreadIR; use MyTest --mask-add-bypass=off|approx or ThreadTilingTest --weft-bypass-mask-adds\n";
       return 1;
     } else {
       positional.push_back(argv[i]);
@@ -127,11 +127,11 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (!localReduce.empty() && localReduce != "off")
-      mlir::frisk::optimizeLocalReductions(*module, localReductionOptions);
+      mlir::weft::optimizeLocalReductions(*module, localReductionOptions);
     if (!deferLaneSum.empty() && deferLaneSum != "off")
-      mlir::frisk::deferLaneSums(*module, deferLaneSumOptions);
-    mlir::frisk::prefetchNextK(*module, crossBNK0);
-    if (nanGuards) mlir::frisk::scalarizeVectorGuards(*module);
+      mlir::weft::deferLaneSums(*module, deferLaneSumOptions);
+    mlir::weft::prefetchNextK(*module, crossBNK0);
+    if (nanGuards) mlir::weft::scalarizeVectorGuards(*module);
     if (llvm::verifyModule(*module, &llvm::errs())) return 1;
     module->print(llvm::outs(), nullptr);
     return 0;
@@ -145,9 +145,9 @@ int main(int argc, char **argv) {
     }
     std::string text = (*buffer)->getBuffer().str();
     if (llvm::StringRef(argv[1]) == "--llvm22-text")
-      mlir::frisk::legalizeLLVMTextForLLVM22(text);
+      mlir::weft::legalizeLLVMTextForLLVM22(text);
     else
-      mlir::frisk::legalizeLLVMTextForLegacyLLVM(text);
+      mlir::weft::legalizeLLVMTextForLegacyLLVM(text);
     llvm::outs() << text;
     return 0;
   }
@@ -182,8 +182,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (contractsOnly || cleanupOnly) {
-    if (contractsOnly) mlir::frisk::prepareLLVMExportContracts(*module);
-    else mlir::frisk::cleanupLLVMInstructions(*module, /*simplifyCFG=*/true);
+    if (contractsOnly) mlir::weft::prepareLLVMExportContracts(*module);
+    else mlir::weft::cleanupLLVMInstructions(*module, /*simplifyCFG=*/true);
     if (llvm::verifyModule(*module, &llvm::errs())) return 1;
     module->print(llvm::outs(), nullptr);
     return 0;
@@ -191,36 +191,36 @@ int main(int argc, char **argv) {
   // A standalone A/B entry point: do not alter MMAC attributes, shared-memory
   // constants or fragment scheduling as part of an LDS address experiment.
   if (ldsGepsOnly) {
-    mlir::frisk::canonicalizeLDSGEPs(*module);
+    mlir::weft::canonicalizeLDSGEPs(*module);
     if (llvm::verifyModule(*module, &llvm::errs())) return 1;
     module->print(llvm::outs(), nullptr);
     return 0;
   }
-  mlir::frisk::prepareLLVMExportContracts(*module);
+  mlir::weft::prepareLLVMExportContracts(*module);
   if (approximate || nativeExp2)
     replaceLegacyExp2(*module);
   if (ldsGeps)
-    mlir::frisk::canonicalizeLDSGEPs(*module);
+    mlir::weft::canonicalizeLDSGEPs(*module);
   else if (approximate)
-    mlir::frisk::optimizeApproximateRegisterMath(*module);
+    mlir::weft::optimizeApproximateRegisterMath(*module);
   else if (cleanupMMA)
-    mlir::frisk::cleanupLLVMInstructions(*module, /*simplifyCFG=*/true);
+    mlir::weft::cleanupLLVMInstructions(*module, /*simplifyCFG=*/true);
   else if (lifetimes)
-    mlir::frisk::optimizeRegisterLifetimes(*module, scheduledLifetimes);
+    mlir::weft::optimizeRegisterLifetimes(*module, scheduledLifetimes);
   else if (nativeExp2 || reciprocal)
-    mlir::frisk::optimizeRegisterMath(*module, reciprocal);
+    mlir::weft::optimizeRegisterMath(*module, reciprocal);
   else if (prefetch)
-    mlir::frisk::prefetchGlobalPackets(*module);
+    mlir::weft::prefetchGlobalPackets(*module);
   else if (ldsReuse)
-    mlir::frisk::reuseLDSFragments(*module);
+    mlir::weft::reuseLDSFragments(*module);
   else if (guardDMA)
-    mlir::frisk::protectAsyncDMASourceAddresses(*module);
+    mlir::weft::protectAsyncDMASourceAddresses(*module);
   else if (splitDMA)
-    mlir::frisk::splitFullWaveAsyncDMAToDwords(*module);
+    mlir::weft::splitFullWaveAsyncDMAToDwords(*module);
   else if (dynamicDMA)
-    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, {}, false, {8192, 8192, 8192});
+    mlir::weft::lowerWideAsyncDMAToBufferAsm(*module, {}, false, {8192, 8192, 8192});
   else if (asmDMA || unboundedDMA) {
-    mlir::frisk::StaticDMAInputSizes sizes;
+    mlir::weft::StaticDMAInputSizes sizes;
     for (const auto &function : *module) {
       if (function.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL) continue;
       auto &bytes = sizes[function.getName()];
@@ -230,12 +230,12 @@ int main(int argc, char **argv) {
         if (!unboundedDMA && arg.getArgNo() < bytes.size() && arg.getDereferenceableBytes())
           bytes[arg.getArgNo()] = static_cast<uint32_t>(arg.getDereferenceableBytes());
     }
-    mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, sizes);
+    mlir::weft::lowerWideAsyncDMAToBufferAsm(*module, sizes);
   } else if (hcuDMA) {
-    mlir::frisk::protectAsyncDMASourceAddresses(*module);
-    mlir::frisk::lowerWideAsyncDMAToHCU(*module);
+    mlir::weft::protectAsyncDMASourceAddresses(*module);
+    mlir::weft::lowerWideAsyncDMAToHCU(*module);
   }
-  mlir::frisk::prepareSharedMemoryForLegacyLLVM(*module);
+  mlir::weft::prepareSharedMemoryForLegacyLLVM(*module);
   if (llvm::verifyModule(*module, &llvm::errs()))
     return 1;
   module->print(llvm::outs(), nullptr);

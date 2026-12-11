@@ -3,7 +3,7 @@
 ## FragmentIR read-ahead in the heuristic MyTest pipeline
 
 MyTest now interprets `--k-lds-prefetch=N` and `--k-tail-prefetch=M` as
-FragmentIR read-ahead distances. `frisk-prefetch-fragment-lds` runs after
+FragmentIR read-ahead distances. `weft-prefetch-fragment-lds` runs after
 invariant fragment retention and before async-copy scheduling. It exposes
 small static MMA fragment loops, folds coordinates and deduplicates reads,
 then advances shared `load_frag` operations before independent `gemm_frag`
@@ -34,10 +34,10 @@ budget and a 256-iteration limit. Distances bound read-ahead, but are not a
 physical VGPR budget; register allocation and performance require target
 validation.
 
-FragmentIR records MMA anchors using `frisk.lds_prefetch_anchor`. Fragment
+FragmentIR records MMA anchors using `weft.lds_prefetch_anchor`. Fragment
 lowering and MMA legalization preserve those anchors. After physical LDS
 address canonicalization, MyTest runs
-`frisk-thread-prefetch-paired-lds window=fragment distance=0` before the
+`weft-thread-prefetch-paired-lds window=fragment distance=0` before the
 remaining ThreadIR compute schedules. This mode closes encodable b64 pairs
 inside the FragmentIR issue window and then inserts compiler guards around
 the planned anchors. With a FragmentIR plan, a later read can join an earlier
@@ -47,7 +47,7 @@ read and proven integer address dependencies move; no new prefetch anchor or
 distance is selected. Without a FragmentIR plan, closure stays between MMAs.
 Logical issue slots emptied by pair closure no longer need a guard; other
 anchors, including those for unsupported reads, remain protected.
-For register inline-asm anchors, ThreadIR also records `frisk.scheduled_mma`.
+For register inline-asm anchors, ThreadIR also records `weft.scheduled_mma`.
 LLVM translation preserves their sideeffect bit and gives them an artificial
 inaccessible-memory effect matching the compiler guards. Export-contract
 completion preserves that annotation. Ordinary unanchored register MMAs keep
@@ -87,7 +87,7 @@ Regression: `python3 test/unittest/check_fragment_lds_prefetch.py`.
 
 ## Standalone ThreadIR scheduling modes
 
-The canonical pass is `frisk-thread-prefetch-paired-lds`, with
+The canonical pass is `weft-thread-prefetch-paired-lds`, with
 `distance=0..8 window=address|register|reduction`. The default register window
 accepts ordinary speculatable register ALU, including independent add/mul/select
 operations. It does not require an attention reduction or a loop-tail position.
@@ -95,7 +95,7 @@ Supported aligned 64-bit reads may feed either MMA A or B operands.
 
 ```sh
 build/test/ThreadTilingTest input.mlir \
-  '--frisk-thread-prefetch-paired-lds=distance=4 window=register'
+  '--weft-thread-prefetch-paired-lds=distance=4 window=register'
 ```
 
 `address` retains the conservative address/view/MMA window. `reduction`
@@ -103,8 +103,8 @@ retains the older reduction-aware selection and is used by the legacy tail
 pipeline alias. These modes remain standalone compatibility entry points;
 MyTest uses the FragmentIR path described above. No separate tail pass exists.
 
-New pairs use `frisk.lds_pair`, with unique identifiers across repeated runs.
-Function attributes `frisk.lds_prefetch.<window>` record distance and are
+New pairs use `weft.lds_pair`, with unique identifiers across repeated runs.
+Function attributes `weft.lds_prefetch.<window>` record distance and are
 preserved in LLVM passthrough attributes. Existing pairs and guards remain
 boundaries; another run may schedule newly introduced unprotected regions.
 Reapplying the same configuration without new opportunities is a no-op; a
@@ -116,12 +116,12 @@ Before FragmentIR read-ahead, MyTest performed all three schedules before async/
 physical LDS address canonicalization, thread unrolling, local reductions,
 deferred lane sums and PV interleaving:
 
-1. `frisk-thread-prefetch-paired-lds` (`distance=0..8 window=address`).
-2. `frisk-thread-schedule-softmax-fragments` (`mode=off|fragment|pv`).
-3. `frisk-thread-prefetch-paired-lds` (`distance=0..8 window=reduction`).
+1. `weft-thread-prefetch-paired-lds` (`distance=0..8 window=address`).
+2. `weft-thread-schedule-softmax-fragments` (`mode=off|fragment|pv`).
+3. `weft-thread-prefetch-paired-lds` (`distance=0..8 window=reduction`).
 
 The existing MyTest CLI options retain their meanings and defaults. The LDS
-passes compare explicit `frisk.lds_load` storage/anchor/byte offsets and
+passes compare explicit `weft.lds_load` storage/anchor/byte offsets and
 alignment, fold exact vector extract/reassemble identities, and deduplicate
 ordinary reads only within a write-free epoch. Pairing, distance, SSA checks,
 same-block motion and synchronization boundaries follow the LLVM design below.
@@ -195,7 +195,7 @@ All selected pairs in a region are first closed by hoisting the later
 read and its pure address dependencies. Complete pairs are then hoisted
 before an independent MMAC, without delaying any load. Before committing,
 the pass checks SSA order and that no scheduling hint splits any selected
-pair. It brackets each anchor with a `frisk.sched_barrier`, lowered to
+pair. It brackets each anchor with a `weft.sched_barrier`, lowered to
 `llvm.amdgcn.sched.barrier(mask)`. Ordinary windows protect memory and MATRIX
 with allow mask `0x406`; reduction windows also protect VALU with `0x404`.
 Finalized Fragment anchors use `0x404` because their shared marker includes
@@ -209,7 +209,7 @@ assembly-derived pairing table. The optimization implements paired prefetch
 and protection, not a promise of bit-identical target assembly. Target
 code generation still decides read2 selection, waits, registers and speed.
 
-The function attribute `frisk.k_lds_prefetch` records the applied distance.
+The function attribute `weft.k_lds_prefetch` records the applied distance.
 Repeated application with the same distance is a no-op. Conflicting explicit
 reapplication fails instead of silently stacking scheduling hints.
 
@@ -240,16 +240,16 @@ softmax layout is required. Supported MMAC operand types and aligned LDS
 load types still follow the b64 register-MMAC matcher described above.
 
 Unlike the original entry point, completion does not run CSE/InstCombine
-or rebuild an already measured IR. Existing `frisk.k_lds_pair` and
-`frisk.k_tail_pair` loads are boundaries, as are all existing scheduling
+or rebuild an already measured IR. Existing `weft.k_lds_pair` and
+`weft.k_tail_pair` loads are boundaries, as are all existing scheduling
 hints, other memory accesses, DMA, fences, waits, hardware barriers, wave
 operations, constrained FP and unknown calls, even unknown readnone calls.
 Regions without a recognized local reduction are not scheduled. `strictfp`
 and `optnone` functions are skipped. The pass adds no hardware synchronization
 and does not move instructions across basic blocks.
 
-New pairs use `frisk.k_tail_pair`; new scheduling guards and the applied
-function distance use `frisk.k_tail_prefetch`. Successful repeated application
+New pairs use `weft.k_tail_pair`; new scheduling guards and the applied
+function distance use `weft.k_tail_prefetch`. Successful repeated application
 with the same distance is a no-op; a conflicting distance is rejected by the
 module entry point. To compare distances, start from the original input.
 Skipped functions are not marked. Diagnostics report successful regions,
@@ -323,8 +323,8 @@ No extra iteration, global load, workgroup barrier or LDS allocation is added.
 The sum constraints are discovered by walking loop-carried SSA values back
 through arithmetic/aggregate wrappers, stopping at loop PHIs and MMAC/exp/max
 calls. They do not depend on temporary names or local-reduction metadata.
-Successful application is marked `frisk.cross_bn_k0="sum-anchor-v1"`; repeated
-application is a no-op. New constraints carry `frisk.cross_bn_sum_anchor`.
+Successful application is marked `weft.cross_bn_k0="sum-anchor-v1"`; repeated
+application is a no-op. New constraints carry `weft.cross_bn_sum_anchor`.
 Failed matching does not mark or partially rewrite the function.
 
 Tests: `python3 3rd/test/check_cross_bn_k0.py`, the V-double-buffer,

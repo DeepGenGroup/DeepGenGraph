@@ -5,16 +5,16 @@
 // Grid (x,y,z) = (32,32,1): query-block, head, batch.
 // This function describes one logical GPU block, which writes only its O tile.
 // The caller provides Q/K/V/O in global memory (space 1); O must not alias inputs.
-// memref.subview selects storage without copying; friskgraph.load/store transfer
+// memref.subview selects storage without copying; weftgraph.load/store transfer
 // whole views between storage and tensor values. Tensors have no fixed physical
 // placement and loaded tensors are snapshots, not aliases of their source.
 // alloc_shm creates block-local storage (space 3), reused across loop iterations.
 // Lowering supplies thread distribution and any required shared-memory barriers
 // to preserve these synchronous, block-level operations and buffer reuse.
 //
-// FriskGraphOps.td is not yet registered by the project's Frisk build.
+// WeftGraphOps.td is not yet registered by the project's Weft build.
 // Generic syntax preserves its op names, operands, attributes and result types.
-// Syntax/standard-op verification (FriskGraph custom verifiers are not run):
+// Syntax/standard-op verification (WeftGraph custom verifiers are not run):
 //   mlir-opt --allow-unregistered-dialect test_graph.mlir -o /dev/null
 
 module {
@@ -45,17 +45,17 @@ module {
         [1, 1, 128, 128] [1, 1, 1, 1]
         : memref<1x32x4096x128xf16, 1>
           to memref<128x128xf16, strided<[128, 1], offset: ?>, 1>
-    %q_tile = "friskgraph.load"(%q_view)
+    %q_tile = "weftgraph.load"(%q_view)
         : (memref<128x128xf16, strided<[128, 1], offset: ?>, 1>)
           -> tensor<128x128xf16>
     %q_scaled = arith.mulf %q_tile, %scale : tensor<128x128xf16>
 
     // Two independent 32 KiB shared buffers, allocated once per block.
     // Allocation does not initialize memory; every iteration stores before load.
-    %k_shm = "friskgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
-    %v_shm = "friskgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
+    %k_shm = "weftgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
+    %v_shm = "weftgraph.alloc_shm"() : () -> memref<128x128xf16, 3>
 
-    // FriskGraph online_softmax uses rank-one row state [BM].
+    // WeftGraph online_softmax uses rank-one row state [BM].
     %init_max = tensor.splat %neg_inf : tensor<128xf32>
     %init_sum = tensor.splat %zero : tensor<128xf32>
     %init_acc = tensor.splat %zero : tensor<128x128xf32>
@@ -76,19 +76,19 @@ module {
 
       // Global -> tensor value -> shared storage. A lowering may fuse each
       // load/store pair into a copy while preserving the graph's ordering.
-      %k_global = "friskgraph.load"(%k_view)
+      %k_global = "weftgraph.load"(%k_view)
           : (memref<128x128xf16, strided<[128, 1], offset: ?>, 1>)
             -> tensor<128x128xf16>
-      %v_global = "friskgraph.load"(%v_view)
+      %v_global = "weftgraph.load"(%v_view)
           : (memref<128x128xf16, strided<[128, 1], offset: ?>, 1>)
             -> tensor<128x128xf16>
-      "friskgraph.store"(%k_global, %k_shm)
+      "weftgraph.store"(%k_global, %k_shm)
           : (tensor<128x128xf16>, memref<128x128xf16, 3>) -> ()
-      "friskgraph.store"(%v_global, %v_shm)
+      "weftgraph.store"(%v_global, %v_shm)
           : (tensor<128x128xf16>, memref<128x128xf16, 3>) -> ()
-      %k_tile = "friskgraph.load"(%k_shm)
+      %k_tile = "weftgraph.load"(%k_shm)
           : (memref<128x128xf16, 3>) -> tensor<128x128xf16>
-      %v_tile = "friskgraph.load"(%v_shm)
+      %v_tile = "weftgraph.load"(%v_shm)
           : (memref<128x128xf16, 3>) -> tensor<128x128xf16>
 
       %k_t_empty = tensor.empty() : tensor<128x128xf16>
@@ -96,7 +96,7 @@ module {
           outs(%k_t_empty : tensor<128x128xf16>) permutation = [1, 0]
 
       // S = (Q * scale) @ K^T, with f32 accumulation.
-      %scores = "friskgraph.matmul"(%q_scaled, %k_tile_t)
+      %scores = "weftgraph.matmul"(%q_scaled, %k_tile_t)
           : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
 
       // mask[i,j] = -inf if global_key > global_query, otherwise zero.
@@ -113,7 +113,7 @@ module {
       // m' = max(m, rowmax(S)); alpha = exp2(m-m'); P = exp2(S-m').
       // l' = alpha*l + rowsum(P). P is unnormalized.
       %next_max, %next_sum, %weights, %rescale =
-          "friskgraph.online_softmax"(%masked_scores, %row_max, %row_sum)
+          "weftgraph.online_softmax"(%masked_scores, %row_max, %row_sum)
           {exp_base = "2"}
           : (tensor<128x128xf32>, tensor<128xf32>, tensor<128xf32>)
             -> (tensor<128xf32>, tensor<128xf32>, tensor<128x128xf32>, tensor<128xf32>)
@@ -124,7 +124,7 @@ module {
           outs(%rescale_empty : tensor<128x128xf32>) dimensions = [1]
       %scaled_acc = arith.mulf %acc, %rescale_2d : tensor<128x128xf32>
       %p = arith.truncf %weights : tensor<128x128xf32> to tensor<128x128xf16>
-      %pv = "friskgraph.matmul"(%p, %v_tile)
+      %pv = "weftgraph.matmul"(%p, %v_tile)
           : (tensor<128x128xf16>, tensor<128x128xf16>) -> tensor<128x128xf32>
       %next_acc = arith.addf %scaled_acc, %pv : tensor<128x128xf32>
       scf.yield %next_acc, %next_max, %next_sum
@@ -142,7 +142,7 @@ module {
         [1, 1, 128, 128] [1, 1, 1, 1]
         : memref<1x32x4096x128xf16, 1>
           to memref<128x128xf16, strided<[128, 1], offset: ?>, 1>
-    "friskgraph.store"(%o_tile, %o_view)
+    "weftgraph.store"(%o_tile, %o_view)
         : (tensor<128x128xf16>,
            memref<128x128xf16, strided<[128, 1], offset: ?>, 1>) -> ()
     return

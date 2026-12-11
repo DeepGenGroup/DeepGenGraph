@@ -1,6 +1,6 @@
 // ===========================================================================
 // Legacy LLVM-only compatibility for LegacyLLVMExportTest.
-// MyTest performs reciprocal sharing in frisk-approximate-thread-math.
+// MyTest performs reciprocal sharing in weft-approximate-thread-math.
 //
 // 作用：
 //   1. 分别补齐导出契约并执行通用 LLVM 指令清理。
@@ -16,7 +16,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 void optimizeRegisterMath(llvm::Module &module, bool reciprocalMode) {
   prepareLLVMExportContracts(module);
   cleanupLLVMInstructions(module);
@@ -74,4 +74,4 @@ void optimizeRegisterMath(llvm::Module &module, bool reciprocalMode) {
 void optimizeApproximateRegisterMath(llvm::Module &module) {
   optimizeRegisterMath(module, true);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

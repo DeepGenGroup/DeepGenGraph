@@ -1,7 +1,7 @@
 """End-to-end JSON/solver/materializer checks, including delayed-DMA CPU execution.
 
 Run from the repository root: python -m unittest discover -s python/smt -v
-Build FriskScheduleJSONTest first. No GPU is required.
+Build WeftScheduleJSONTest first. No GPU is required.
 """
 from copy import deepcopy
 import json
@@ -20,7 +20,7 @@ from schedule_schema import baseline_schedule, read_problem, validate_schedule, 
 from shm_liveness import analyze_shm
 
 ROOT = Path(__file__).resolve().parents[2]
-BRIDGE = ROOT / "build/src/Pipeline/FriskScheduleJSONTest"
+BRIDGE = ROOT / "build/src/Pipeline/WeftScheduleJSONTest"
 
 
 def fixture(trips=5, name="probe"):
@@ -28,11 +28,11 @@ def fixture(trips=5, name="probe"):
   %zero = arith.constant 0.0 : f32
   %two = arith.constant 2.0 : f32
   %c0 = arith.constant 0 : index
-  %shared = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1xf32, 3>
+  %shared = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1xf32, 3>
   %result = affine.for %i = 0 to {trips} iter_args(%acc = %zero) -> (f32) {{
     %view = memref.subview %src[%i] [1] [1] : memref<16xf32, 1> to memref<1xf32, strided<[1], offset: ?>, 1>
-    %task = frisk.async_copy_gm_to_shm %view to %shared : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task : !frisk.async_task
+    %task = weft.async_copy_gm_to_shm %view to %shared : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task : !weft.async_task
     %x = memref.load %shared[%c0] : memref<1xf32, 3>
     %product = arith.mulf %acc, %two : f32
     %sum = arith.addf %product, %x : f32
@@ -65,7 +65,7 @@ def main_function():
 class SchedulerTests(unittest.TestCase):
     def setUp(self):
         if not BRIDGE.exists():
-            self.fail("build FriskScheduleJSONTest before running the integration suite")
+            self.fail("build WeftScheduleJSONTest before running the integration suite")
         self.temp = tempfile.TemporaryDirectory(prefix="cpsat-test-")
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
@@ -108,13 +108,13 @@ class SchedulerTests(unittest.TestCase):
                 work.mkdir()
                 flags = list(metadata['mytest_arguments_after_output'])
                 env = dict(os.environ, **metadata['environment'])
-                env.pop('FRISK_GM_TO_SHM_MODE', None)
+                env.pop('WEFT_GM_TO_SHM_MODE', None)
                 if copy_mode != 'default':
-                    env['FRISK_GM_TO_SHM_MODE'] = copy_mode
+                    env['WEFT_GM_TO_SHM_MODE'] = copy_mode
                     flags[11:13] = ['legacy', 'split32']  # positional DMA pack/export
                     flags = [f for f in flags if not f.startswith(('--k-dma=', '--swizzle-k='))]
                     flags += ['--k-dma=128', '--swizzle-k=off']
-                command = [str(ROOT / 'build/src/FriskExe'),
+                command = [str(ROOT / 'build/bin/WeftExe'),
                            str(base / 'input.mlir'), '0', str(work / 'unused.ll'), *flags,
                            f'--cpsat-export={work / "problem.json"}',
                            f'--cpsat-dump-ir={work / "base.mlir"}', '--cpsat-stop-after=1']
@@ -127,16 +127,16 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(stats['direct_issues'], count)
                 self.assertEqual(stats['direct_waits'], count)
                 self.assertEqual(stats['nested_issues'], 0)
-                self.assertEqual(p['phase'], 'frisk-fragment-after-layout')
+                self.assertEqual(p['phase'], 'weft-fragment-after-layout')
                 text = (work / 'base.mlir').read_text()
-                self.assertIn('!frisk.fragment', text)
-                self.assertIn('frisk.gemm_frag', text)
-                self.assertNotIn('frisk.gemm(', text)
+                self.assertIn('!weft.fragment', text)
+                self.assertIn('weft.gemm_frag', text)
+                self.assertNotIn('weft.gemm(', text)
                 self.assertIn('cpsat.unroll_all', text)
                 if copy_mode == 'default':
-                    self.assertIn('frisk.retained_words = 32', text)
+                    self.assertIn('weft.retained_words = 32', text)
                     self.assertEqual(p['register_liveness']['invariant_words'], 32)
-                self.assertNotIn('frisk.pipeline_stage', text)
+                self.assertNotIn('weft.pipeline_stage', text)
                 self.assertTrue(all(o['name'] != 'affine.for' for o in p['operations']))
                 self.assertTrue(all(b['bytes'] <= 16384 for b in p['buffers'] if b['memory_space'] == 3))
 
@@ -148,7 +148,7 @@ class SchedulerTests(unittest.TestCase):
         path.write_text(source)
         self.bridge(path, '--fragment', '--loop=main:2', f'--export={problem_path}')
         p = read_problem(problem_path)
-        self.assertEqual(p['phase'], 'frisk-fragment-after-layout')
+        self.assertEqual(p['phase'], 'weft-fragment-after-layout')
         self.assertFalse(any(o['name'] == 'affine.for' for o in p['operations']))
         schedule = solve(p, time_limit=5)
         solution, reordered = self.work / 'solution.json', self.work / 'reordered.mlir'
@@ -223,7 +223,7 @@ class SchedulerTests(unittest.TestCase):
                 after = self.apply(source, schedule)
                 if trips > 1:
                     self.assertIn("pipeline.slots = 2", after)
-                    self.assertEqual(after.count("frisk.alloc_buffer"), 3)
+                    self.assertEqual(after.count("weft.alloc_buffer"), 3)
                 cpu.execute_cpu(after, self.work, f"numeric-{trips}")
 
     def test_fragment_memref_alloc_cross_iteration_numeric(self):
@@ -231,7 +231,7 @@ class SchedulerTests(unittest.TestCase):
         import check_auto_pipeline as cpu
         cpu.LLVM = Path(os.environ.get("LLVM_BIN", "/data2/xsl/install/bin"))
         source = "module {\n" + fixture(7) + fixture(7, "reference") + main_function() + "}\n"
-        source = source.replace('frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<1xf32, 3>',
+        source = source.replace('weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<1xf32, 3>',
                                 'memref.alloc() alignment = 16 : memref<1xf32, 3>')
         path, exported = self.work / 'input.mlir', self.work / 'problem.json'
         path.write_text(source)
@@ -256,12 +256,12 @@ class SchedulerTests(unittest.TestCase):
                 source = 'module {\n' + fixture(upper) + fixture(upper, 'reference') + main_function() + '}\n'
                 source = source.replace(f'affine.for %i = 0 to {upper} iter_args',
                                         f'affine.for %i = {lower} to {upper} step {step} iter_args')
-                source = source.replace('frisk.alloc_buffer {scope = "shared", alignment = 16} ->',
+                source = source.replace('weft.alloc_buffer {scope = "shared", alignment = 16} ->',
                                         'memref.alloc() alignment = 16 :')
                 source = source.replace('  %result = affine.for',
                     '  %other = memref.alloc() alignment = 16 : memref<1xf32, 3>\n  %result = affine.for')
-                source = source.replace('    affine.yield %sum : f32', '''    %task_b = frisk.async_copy_gm_to_shm %view to %other : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task_b : !frisk.async_task
+                source = source.replace('    affine.yield %sum : f32', '''    %task_b = weft.async_copy_gm_to_shm %view to %other : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task_b : !weft.async_task
     %y = memref.load %other[%c0] : memref<1xf32, 3>
     %sum_b = arith.addf %sum, %y : f32
     affine.yield %sum_b : f32''')
@@ -272,8 +272,8 @@ class SchedulerTests(unittest.TestCase):
                     # without adding another 16 bytes to the physical budget.
                     source = source.replace('  %shared = memref.alloc()', '''  %prelude = memref.alloc() alignment = 16 : memref<4xf32, 3>
   %qview = memref.subview %src[0] [4] [1] : memref<16xf32, 1> to memref<4xf32, strided<[1]>, 1>
-  %qtask = frisk.async_copy_gm_to_shm %qview to %prelude : memref<4xf32, strided<[1]>, 1>, memref<4xf32, 3> -> !frisk.async_task
-  frisk.wait_buffer_ready %qtask : !frisk.async_task
+  %qtask = weft.async_copy_gm_to_shm %qview to %prelude : memref<4xf32, strided<[1]>, 1>, memref<4xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %qtask : !weft.async_task
   %initial = memref.load %prelude[%c0] : memref<4xf32, 3>
   %shared = memref.alloc()''')
                     source = source.replace('iter_args(%acc = %zero)', 'iter_args(%acc = %initial)')
@@ -286,7 +286,7 @@ class SchedulerTests(unittest.TestCase):
                 solution, output, packed = (self.work / name for name in ('pool-plan.json', 'pool-after.mlir', 'pool-packed.mlir'))
                 write_json(solution, plan)
                 self.bridge(path, '--fragment', '--loop=probe:0', f'--import={solution}', f'--ir={output}')
-                result = subprocess.run([str(tool), str(output), '--lower-frisk-fragments', '-o', str(packed)],
+                result = subprocess.run([str(tool), str(output), '--lower-weft-fragments', '-o', str(packed)],
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr[-4000:])
                 text = packed.read_text()
@@ -344,13 +344,13 @@ class SchedulerTests(unittest.TestCase):
 
     def test_dma_requires_wait_before_access(self):
         invalid = fixture().replace(
-            "    frisk.wait_buffer_ready %task : !frisk.async_task\n", "").replace(
-            "    %product =", "    frisk.wait_buffer_ready %task : !frisk.async_task\n    %product =")
+            "    weft.wait_buffer_ready %task : !weft.async_task\n", "").replace(
+            "    %product =", "    weft.wait_buffer_ready %task : !weft.async_task\n    %product =")
         path = self.work / "invalid.mlir"
         path.write_text(invalid)
         result = self.bridge(path, f"--export={self.work / 'bad.json'}", success=False)
         self.assertIn("access before DMA completion", result.stderr)
-        path.write_text(fixture().replace("    frisk.wait_buffer_ready %task : !frisk.async_task\n", ""))
+        path.write_text(fixture().replace("    weft.wait_buffer_ready %task : !weft.async_task\n", ""))
         self.assertIn("one local wait", self.bridge(path, "--loop=probe:0", success=False).stderr)
 
     def test_unknown_descriptor_alias_and_nonlocal_wait(self):
@@ -366,8 +366,8 @@ class SchedulerTests(unittest.TestCase):
         load = [o['id'] for o in p['operations'] if o['name'] == 'memref.load'][-1]
         self.assertTrue(any(e['src'] == stores[0] and e['dst'] == load and e['kind'] == 'raw'
                             for e in p['dependencies']))
-        text = fixture().replace("  %result =", "  %done = frisk.async_task_completed : !frisk.async_task\n  %result =")
-        text = text.replace("    %product =", "    frisk.wait_buffer_ready %done : !frisk.async_task\n    %product =")
+        text = fixture().replace("  %result =", "  %done = weft.async_task_completed : !weft.async_task\n  %result =")
+        text = text.replace("    %product =", "    weft.wait_buffer_ready %done : !weft.async_task\n    %product =")
         _, p = self.export(text)
         self.assertFalse(p['loop']['pipeline_eligible'])
         fences = [o['id'] for o in p['operations'] if o['opaque']]
@@ -451,7 +451,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(any(b['slots'] == 2 for b in plan['buffers']))
 
     def test_nonversioned_scratch_allocation_cannot_advance_alone(self):
-        source = fixture().replace('    %product =', '''    %scratch = frisk.alloc_buffer {scope = "shared"} -> memref<1xf32, 3>
+        source = fixture().replace('    %product =', '''    %scratch = weft.alloc_buffer {scope = "shared"} -> memref<1xf32, 3>
     memref.store %x, %scratch[%c0] : memref<1xf32, 3>
     %product =''')
         _, problem = self.export(source)
@@ -481,13 +481,13 @@ class SchedulerTests(unittest.TestCase):
   %c0 = arith.constant 0 : index
   %zero = arith.constant dense<0.0> : vector<1xf32>
   %two = arith.constant 2.0 : f32
-  %shared = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<1xf32, 3>
-  %ta = frisk.alloc_buffer {scope = "local"} -> memref<1xf32>
-  %tb = frisk.alloc_buffer {scope = "local"} -> memref<1xf32>
+  %shared = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<1xf32, 3>
+  %ta = weft.alloc_buffer {scope = "local"} -> memref<1xf32>
+  %tb = weft.alloc_buffer {scope = "local"} -> memref<1xf32>
   %result:2 = affine.for %i = 0 to 7 iter_args(%a = %zero, %b = %zero) -> (vector<1xf32>, vector<1xf32>) {
     %view = memref.subview %src[%i] [1] [1] : memref<16xf32, 1> to memref<1xf32, strided<[1], offset: ?>, 1>
-    %task = frisk.async_copy_gm_to_shm %view to %shared : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task : !frisk.async_task
+    %task = weft.async_copy_gm_to_shm %view to %shared : memref<1xf32, strided<[1], offset: ?>, 1>, memref<1xf32, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task : !weft.async_task
     %x = memref.load %shared[%c0] : memref<1xf32, 3>
     %av = vector.extract %a[0] : f32 from vector<1xf32>
     %bv = vector.extract %b[0] : f32 from vector<1xf32>
@@ -496,8 +496,8 @@ class SchedulerTests(unittest.TestCase):
     %nextb = arith.addf %bv, %nexta : f32
     memref.store %nexta, %ta[%c0] : memref<1xf32>
     memref.store %nextb, %tb[%c0] : memref<1xf32>
-    frisk.copy %ta to %a [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>
-    frisk.copy %tb to %b [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>
+    weft.copy %ta to %a [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>
+    weft.copy %tb to %b [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>
     affine.yield %a, %b : vector<1xf32>, vector<1xf32>
   }
   %av = vector.extract %result#0[0] : f32 from vector<1xf32>
@@ -509,12 +509,12 @@ class SchedulerTests(unittest.TestCase):
         reference = probe.replace('@probe', '@reference')
         for name in ('a', 'b'):
             reference = reference.replace(
-                f'frisk.copy %t{name} to %{name} [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>',
+                f'weft.copy %t{name} to %{name} [affine_map<() -> (1)>] : memref<1xf32>, vector<1xf32>',
                 f'%v{name} = vector.load %t{name}[%c0] : memref<1xf32>, vector<1xf32>')
         reference = reference.replace('affine.yield %a, %b', 'affine.yield %va, %vb')
         for unsupported in (
-            probe.replace('frisk.copy %ta to %a [affine_map<() -> (1)>]',
-                          'frisk.copy %ta to %a [affine_map<() -> (0)>]'),
+            probe.replace('weft.copy %ta to %a [affine_map<() -> (1)>]',
+                          'weft.copy %ta to %a [affine_map<() -> (0)>]'),
             probe.replace('    affine.yield %a, %b',
                           '    %late = vector.extract %a[0] : f32 from vector<1xf32>\n'
                           '    affine.yield %a, %b'),
@@ -543,7 +543,7 @@ class SchedulerTests(unittest.TestCase):
             zero = '%cpu_zero_' + result[1:]
             return (f'{zero} = arith.constant 0 : index\n'
                     f'{result} = vector.load {src}[{zero}] : memref<1xf32>, vector<1xf32>')
-        text = re.sub(r'(%\w+) = frisk.copy_to_reg (%\w+) \[#[\w]+\] : memref<1xf32> -> vector<1xf32>',
+        text = re.sub(r'(%\w+) = weft.copy_to_reg (%\w+) \[#[\w]+\] : memref<1xf32> -> vector<1xf32>',
                       load, text)
         after.write_text(cpu.cpu_ir(text))
         low, ll = self.work / 'vector.low.mlir', self.work / 'vector.ll'
@@ -561,7 +561,7 @@ class SchedulerTests(unittest.TestCase):
                          "set CPSAT_TEST_ATTENTION=1 for full attention LLVM lowering")
     def test_attention_solved_plans_lower_to_verified_llvm(self):
         # Re-export at the current Fragment boundary; saved Base JSON is historical.
-        mytest = ROOT / "build/src/FriskExe"
+        mytest = ROOT / "build/bin/WeftExe"
         llvm_bin = Path(os.environ.get("LLVM_BIN", "/data2/xsl/install/bin"))
         for case in ("causal", "noncausal"):
             with self.subTest(case=case):

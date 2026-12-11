@@ -27,7 +27,7 @@ def run(args, text=None):
 
 
 def function(name, predicate, count=8, opcode='or', side='rhs',
-             attrs='"frisk.register_lifetimes"="1"'):
+             attrs='"weft.register_lifetimes"="1"'):
     lines = [f'define i32 @{name}(i64 %a, i64 %b, float %x, ptr %out) {attrs} {{']
     for i in range(count):
         a, b = '%a', '%b'
@@ -80,7 +80,7 @@ def main():
         ('disabled', dict(attrs='noinline optnone')),
         # Already-exported IR must receive this new optimization without
         # repeating the unrelated address/math lifetime transformations.
-        ('existing', dict(attrs='"frisk.register_lifetimes"="1"')),
+        ('existing', dict(attrs='"weft.register_lifetimes"="1"')),
         ('fresh', dict(attrs='')),
     ]:
         source += function(name, 'ugt', **options)

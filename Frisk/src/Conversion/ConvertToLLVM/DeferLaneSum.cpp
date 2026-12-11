@@ -39,7 +39,7 @@
 #include <vector>
 
 using namespace llvm;
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 // Path：聚合类型内的字段路径。Slice：(值, 路径)，表示这个值里的某个字段。
 using Path = std::vector<unsigned>;
@@ -623,4 +623,4 @@ void deferLaneSums(Module &module, DeferLaneSumOptions options) {
   FunctionPassManager pipeline; pipeline.addPass(DeferLaneSumPass(options));
   for (auto &function : module) if (!function.isDeclaration()) pipeline.run(function, analyses);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

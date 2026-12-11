@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Check fixed-shape HCU matrix reads through Frisk, LLVM dialect and LLVM IR.
+"""Check fixed-shape HCU matrix reads through Weft, LLVM dialect and LLVM IR.
 
 The upstream LLVM verifier checks the exported ABI, not HCU instruction
 selection or the hardware's per-lane matrix layout.
 """
 import re
 
-from check_frisk_async_copy import LLVM, command, lower, llvm_ir
+from check_weft_async_copy import LLVM, command, lower, llvm_ir
 
 
 VARIANTS = [
@@ -29,7 +29,7 @@ def fixture(variant=VARIANTS[2], result='vector<4xi32>', storage='memref<4096xi8
     return f'''func.func @read_matrix(%src: {storage}, %out: memref<64x{element}, 1>)
         attributes {{thread_num = 64 : i32}} {{
       %z = arith.constant 0 : index
-      %r = frisk.read_matrix_from_shm %src[%z] {{
+      %r = weft.read_matrix_from_shm %src[%z] {{
         m = {m} : i64, n = {n} : i64, element_bit_width = {bits} : i64,
         transpose = {str(transpose).lower()}, alt = {alt} : i64, offset = 16 : i32
       }} : {storage} -> {result}

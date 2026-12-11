@@ -23,10 +23,10 @@ def fixture(threads=64, stages=3, rounds=1, reserve=True):
                   f'to memref<{elements}xf16, strided<[1], offset: 0>, 1>']
         for n in (0, 1):
             lines += [f'%warm{n} = memref.alloc() alignment = 16 : {ty}',
-                      f'%warmtask{n} = frisk.async_copy_gm_to_shm %init to %warm{n} '
-                      f'{{alignment = 16 : i64, frisk.dma_bytes = 16 : i64}} : '
-                      f'memref<{elements}xf16, strided<[1], offset: 0>, 1>, {ty} -> !frisk.async_task',
-                      f'frisk.wait_buffer_ready %warmtask{n} : !frisk.async_task']
+                      f'%warmtask{n} = weft.async_copy_gm_to_shm %init to %warm{n} '
+                      f'{{alignment = 16 : i64, weft.dma_bytes = 16 : i64}} : '
+                      f'memref<{elements}xf16, strided<[1], offset: 0>, 1>, {ty} -> !weft.async_task',
+                      f'weft.wait_buffer_ready %warmtask{n} : !weft.async_task']
         for n in (0, 1):
             lines += [f'%old{n} = memref.load %warm{n}[%idx] : {ty}']
         lines += ['gpu.barrier']
@@ -35,12 +35,12 @@ def fixture(threads=64, stages=3, rounds=1, reserve=True):
         source = f'memref<{elements}xf16, strided<[1], offset: {i * elements}>, 1>'
         lines += [f'%slot{i} = memref.alloc() alignment = 16 : {ty}',
                   f'%src{i} = memref.subview %gm[{i}, 0] [1, {elements}] [1, 1] : {gm} to {source}',
-                  f'%task{i} = frisk.async_copy_gm_to_shm %src{i} to %slot{i} '
-                      f'{{alignment = 16 : i64, frisk.dma_bytes = 16 : i64, '
-                      f'frisk.shared_buffer_plan = array<i64: {i}, {stages}, 2, {i % 2}>, '
-                      f'frisk.shared_pipeline_plan = array<i64: {i}, {stages}, {i - 1}>}} : {source}, {ty} -> !frisk.async_task',
-                  f'frisk.wait_buffer_ready %task{i} : !frisk.async_task',
-                  f'%read{i} = frisk.read_matrix_from_shm %slot{i}[%idx] '
+                  f'%task{i} = weft.async_copy_gm_to_shm %src{i} to %slot{i} '
+                      f'{{alignment = 16 : i64, weft.dma_bytes = 16 : i64, '
+                      f'weft.shared_buffer_plan = array<i64: {i}, {stages}, 2, {i % 2}>, '
+                      f'weft.shared_pipeline_plan = array<i64: {i}, {stages}, {i - 1}>}} : {source}, {ty} -> !weft.async_task',
+                  f'weft.wait_buffer_ready %task{i} : !weft.async_task',
+                  f'%read{i} = weft.read_matrix_from_shm %slot{i}[%idx] '
                   f'{{m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64}} : {ty} -> vector<4xi32>']
     lines += ['gpu.barrier', f'vector.store %read{stages-1}, %out[%c0] : memref<4xi32, 1>, vector<4xi32>',
               '}', 'return', '} }']
@@ -71,17 +71,17 @@ def simulate(text, stages, size):
     def execute(lines, expected_reads):
         reads = 0
         for line in lines.splitlines():
-            if m := re.search(r'(%\w+) = frisk.async_copy_gm_to_shm (%\w+) to (%\w+)', line):
+            if m := re.search(r'(%\w+) = weft.async_copy_gm_to_shm (%\w+) to (%\w+)', line):
                 offset = views[m[3]]
                 assert 0 <= offset <= capacity - size
                 assert not any(overlaps(offset, r) for r in readers), 'overwrite before reader handoff'
                 assert not any(overlaps(offset, p[0]) for p in pending.values()), 'overlapping in-flight writes'
                 pending[m[1]] = (offset, sources[m[2]])
-            elif m := re.search(r'frisk.wait_buffer_ready (%\w+)', line):
+            elif m := re.search(r'weft.wait_buffer_ready (%\w+)', line):
                 offset, value = pending.pop(m[1])
                 memory[offset:offset+size] = [value] * size
                 readers.clear()
-            elif m := re.search(r'frisk.read_matrix_from_shm (%\w+)\[', line):
+            elif m := re.search(r'weft.read_matrix_from_shm (%\w+)\[', line):
                 offset = views[m[1]]
                 assert not any(overlaps(offset, p[0]) for p in pending.values()), 'read before DMA completion'
                 assert memory[offset:offset+size] == [reads] * size, 'wrong source/slot contents'
@@ -105,7 +105,7 @@ def main():
         def run(text, enabled=True):
             path.write_text(text)
             command = [str(args.optimizer), str(path),
-                       '--lower-frisk-fragments=double-buffer=' + str(enabled).lower(), '--verify-each']
+                       '--lower-weft-fragments=double-buffer=' + str(enabled).lower(), '--verify-each']
             result = subprocess.run(command, text=True, capture_output=True)
             assert result.returncode == 0, result.stderr
             return result.stdout, result.stderr
@@ -114,7 +114,7 @@ def main():
             result, log = run(text)
             assert ('Shared memory pipeline: stages=' in log) == accepted, log
             if accepted:
-                assert 'frisk.shared_pipeline' in result
+                assert 'weft.shared_pipeline' in result
                 assert f'slot-bytes={size}' in log and f'LDS={size*2}' in log, log
                 simulate(result, stages, size)
                 again, _ = run(result)
@@ -147,19 +147,19 @@ def main():
         assert result.returncode == 0, result.stdout + result.stderr
         print(result.stdout.strip())
         for width in (4, 8):
-            check(base.replace('frisk.dma_bytes = 16', f'frisk.dma_bytes = {width}'))
+            check(base.replace('weft.dma_bytes = 16', f'weft.dma_bytes = {width}'))
         check(fixture(reserve=False), False)
         check(fixture(stages=1), False)
-        check(re.sub(r', frisk.shared_buffer_plan = array<i64: [^>]*>', '', base), False)
-        check(re.sub(r', frisk.shared_pipeline_plan = array<i64: [^>]*>', '', base), False)
+        check(re.sub(r', weft.shared_buffer_plan = array<i64: [^>]*>', '', base), False)
+        check(re.sub(r', weft.shared_pipeline_plan = array<i64: [^>]*>', '', base), False)
         check(base.replace('array<i64: 1, 3, 2, 1>', 'array<i64: 1, 3, 2, 0>'), False)
         check(base.replace('array<i64: 2, 3, 1>', 'array<i64: 2, 3, 0>'), False)
         check(base.replace('array<i64: 1, 3, 0>', 'array<i64: 1, 4, 0>'), False)
-        check(base.replace(', frisk.shared_pipeline_plan = array<i64: 1, 3, 0>', ''), False)
+        check(base.replace(', weft.shared_pipeline_plan = array<i64: 1, 3, 0>', ''), False)
         check(base.replace('d0 * 8', 'd0 * 8 + 512'), False)
-        check(base.replace('frisk.dma_bytes = 16', 'frisk.dma_bytes = 3'), False)
+        check(base.replace('weft.dma_bytes = 16', 'weft.dma_bytes = 3'), False)
         check(base.replace('alignment = 16 : i64', 'alignment = 4 : i64'), False)
-        check(base.replace('frisk.dma_bytes = 16 : i64', 'frisk.dma_bytes = 16 : i64, frisk.force_sync'), False)
+        check(base.replace('weft.dma_bytes = 16 : i64', 'weft.dma_bytes = 16 : i64, weft.force_sync'), False)
         check(base.replace('affine.for %iv = 0 to 4', 'affine.for %iv = 0 to %tid'), False)
         check(base.replace('%slot1 =', 'gpu.barrier\n%slot1 ='), False)
         check(base.replace('func.func @kernel', 'func.func private @unknown()\nfunc.func @kernel').replace(

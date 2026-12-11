@@ -22,7 +22,7 @@ def run(args, **kwargs):
 
 
 CPU = r'''
-!frag = !frisk.fragment<vector<2x2xf32>, {}>
+!frag = !weft.fragment<vector<2x2xf32>, {}>
 module {
 func.func @main() -> i32 attributes {thread_num = 64 : i32} {
   %src = memref.alloca() : memref<4x4xf32>
@@ -38,13 +38,13 @@ func.func @main() -> i32 attributes {thread_num = 64 : i32} {
   %z = arith.constant dense<0.0> : vector<4x4xf32>
   %result = affine.for %i = 0 to 2 iter_args(%row = %z) -> vector<4x4xf32> {
     %next = affine.for %j = 0 to 2 iter_args(%tile = %row) -> vector<4x4xf32> {
-      %f = frisk.load_frag %src[%i,%j] {tile_type = vector<4x4xf32>} : memref<4x4xf32> -> !frag
+      %f = weft.load_frag %src[%i,%j] {tile_type = vector<4x4xf32>} : memref<4x4xf32> -> !frag
       %acc = affine.for %k = 0 to 2 iter_args(%a = %f) -> !frag {
-        %b = frisk.elementwise_frag "add" %a, %f : (!frag, !frag) -> !frag
+        %b = weft.elementwise_frag "add" %a, %f : (!frag, !frag) -> !frag
         affine.yield %b : !frag
       }
-      frisk.store_frag %acc, %dst[%i,%j] {tile_type = vector<4x4xf32>} : !frag, memref<4x4xf32>
-      %updated = frisk.insert_frag %acc, %tile[%i,%j] : !frag into vector<4x4xf32>
+      weft.store_frag %acc, %dst[%i,%j] {tile_type = vector<4x4xf32>} : !frag, memref<4x4xf32>
+      %updated = weft.insert_frag %acc, %tile[%i,%j] : !frag into vector<4x4xf32>
       affine.yield %updated : vector<4x4xf32>
     }
     affine.yield %next : vector<4x4xf32>
@@ -109,24 +109,24 @@ def main():
             src.write_text(source)
             run([TOOL, src, *passes, '-o', out])
             text = out.read_text()
-            assert not re.search(r'(?<!!)frisk\.fragment(?:\s|_yield\b)', text), name
+            assert not re.search(r'(?<!!)weft\.fragment(?:\s|_yield\b)', text), name
             return text
         cases = [(f'gemm-{m}-{n}-{k}-{t}', fixtures['gemm'](m,n,k,t))
                  for m,n,k,t in [(16,16,16,64), (32,64,32,128), (64,64,64,256), (64,128,32,256)]] + [('combined', fixtures['COMBINED'])]
         for name, source in cases:
-            typed = opt(source, name, '--convert-friskbase-to-fragment=matrix-loads=false')
-            assert 'frisk.gemm_frag' in typed and '!frisk.fragment<' in typed
-            assert 'frisk.load_frag' in typed and 'frisk.insert_frag' in typed
+            typed = opt(source, name, '--convert-weftbase-to-fragment=matrix-loads=false')
+            assert 'weft.gemm_frag' in typed and '!weft.fragment<' in typed
+            assert 'weft.load_frag' in typed and 'weft.insert_frag' in typed
             assert 'reuse_axes' in typed and 'calc_axes' in typed
-            assert 'frisk.warp_mma_rr' not in typed
+            assert 'weft.warp_mma_rr' not in typed
             if name == 'combined':
-                assert 'frisk.elementwise_frag' in typed and 'frisk.store_frag' in typed
+                assert 'weft.elementwise_frag' in typed and 'weft.store_frag' in typed
             reparsed = opt(typed, name + '-reparse')
-            twice = opt(typed, name + '-twice', '--convert-friskbase-to-fragment=matrix-loads=false')
+            twice = opt(typed, name + '-twice', '--convert-weftbase-to-fragment=matrix-loads=false')
             assert reparsed == twice, 'fragment tiling must be idempotent'
-            lowered = opt(typed, name + '-lower', '--convert-fragment-to-thread', '--lower-frisk-fragments', '--canonicalize', '--cse')
-            legacy = opt(source, name + '-legacy', '--convert-friskbase-to-thread=matrix-loads=false', '--lower-frisk-fragments', '--canonicalize', '--cse')
-            assert '!frisk.fragment<' not in lowered
+            lowered = opt(typed, name + '-lower', '--convert-fragment-to-thread', '--lower-weft-fragments', '--canonicalize', '--cse')
+            legacy = opt(source, name + '-legacy', '--convert-weftbase-to-thread=matrix-loads=false', '--lower-weft-fragments', '--canonicalize', '--cse')
+            assert '!weft.fragment<' not in lowered
             if name != 'combined':
                 assert normalized_graph(lowered) == normalized_graph(legacy), f'{name}: typed lowering differs from legacy thread IR\n' + '\n'.join(difflib.unified_diff(normalized_graph(legacy).splitlines(), normalized_graph(lowered).splitlines()))[-7000:]
             else:
@@ -135,11 +135,11 @@ def main():
                 # Graph identity is no longer the semantic contract for this
                 # fixture. Strict reduction/broadcast CPU checks live in
                 # check_semantic_fragments.py, alongside serialized replay.
-                assert 'frisk.reduce_frag' in typed and 'frisk.broadcast_frag' in typed
+                assert 'weft.reduce_frag' in typed and 'weft.broadcast_frag' in typed
                 assert 'gpu.shuffle' not in typed and 'reduce_axis_fragment' not in typed
                 for suffix, ir in [('typed', lowered), ('legacy', legacy)]:
                     final = opt(ir, 'combined-final-' + suffix, '--finalize-thread-tiling', '--canonicalize', '--cse')
-                    assert 'frisk.to_threadTile' not in final and 'frisk.from_threadTile' not in final
+                    assert 'weft.to_threadTile' not in final and 'weft.from_threadTile' not in final
 
             assert opt(lowered, name + '-lower-twice', '--convert-fragment-to-thread') == opt(lowered, name + '-normalized')
         bad = d / 'invalid.mlir'
@@ -151,13 +151,13 @@ def main():
         assert p.returncode != 0 and 'requires a serialized tile_layout' in p.stderr
         bad.write_text('''func.func @bad(%v: vector<4x4xf32>) {
           %i = arith.constant 2 : index
-          %f = frisk.extract_frag %v[%i,%i] : vector<4x4xf32> -> !frisk.fragment<vector<2x2xf32>, {}>
+          %f = weft.extract_frag %v[%i,%i] : vector<4x4xf32> -> !weft.fragment<vector<2x2xf32>, {}>
           return
         }''')
         p = subprocess.run([str(TOOL), str(bad)], capture_output=True, text=True)
         assert p.returncode != 0 and 'out of bounds' in p.stderr
-        native = opt(CPU, 'cpu', '--convert-fragment-to-thread', '--finalize-thread-tiling', '--lower-frisk-fragments', '--canonicalize')
-        assert '!frisk.fragment<' not in native
+        native = opt(CPU, 'cpu', '--convert-fragment-to-thread', '--finalize-thread-tiling', '--lower-weft-fragments', '--canonicalize')
+        assert '!weft.fragment<' not in native
         src = d / 'cpu.native.mlir'; src.write_text(native)
         lowered = d / 'cpu.llvm.mlir'
         unrolled = d / 'cpu.unrolled.mlir'

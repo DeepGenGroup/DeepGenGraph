@@ -21,8 +21,8 @@ func.func @{name}(%a: memref<256x{n}xf16, 1>, %b: memref<256x{n}xf16, 1>, %n: in
   {before}
   %result = affine.for %i = 0 to {upper} iter_args(%acc = %zero) -> vector<{n}xf16> {{
     %tile = memref.alloc() alignment = 16 : memref<256x{n}xf16, 3>
-    %task_tile = frisk.async_copy_gm_to_shm {source} to %tile {{alignment = 16 : i64}} : memref<256x{n}xf16, 1>, memref<256x{n}xf16, 3> -> !frisk.async_task
-    frisk.wait_buffer_ready %task_tile : !frisk.async_task
+    %task_tile = weft.async_copy_gm_to_shm {source} to %tile {{alignment = 16 : i64}} : memref<256x{n}xf16, 1>, memref<256x{n}xf16, 3> -> !weft.async_task
+    weft.wait_buffer_ready %task_tile : !weft.async_task
 {reads}
     %v = vector.from_elements {values} : vector<{n}xf16>
     %scaled = arith.mulf %v, %scale : vector<{n}xf16>
@@ -37,7 +37,7 @@ func.func @{name}(%a: memref<256x{n}xf16, 1>, %b: memref<256x{n}xf16, 1>, %n: in
 
 
 def run(text, words=8):
-    p = subprocess.run([str(TOOL), f'--frisk-retain-invariant-fragments=max-words={words}'],
+    p = subprocess.run([str(TOOL), f'--weft-retain-invariant-fragments=max-words={words}'],
                        input=text, text=True, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr
     return p.stdout
@@ -46,11 +46,11 @@ def run(text, words=8):
 def retained(text, words):
     out = run(text, words)
     before, body = out.split('affine.for', 1)
-    assert 'frisk.async_copy_gm_to_shm' in before, out
-    assert 'frisk.wait_buffer_ready' in before, out
+    assert 'weft.async_copy_gm_to_shm' in before, out
+    assert 'weft.wait_buffer_ready' in before, out
     assert 'arith.mulf' in before, out
-    assert 'frisk.async_copy_gm_to_shm' not in body, out
-    assert f'frisk.retained_words = {words} : i32' in out, out
+    assert 'weft.async_copy_gm_to_shm' not in body, out
+    assert f'weft.retained_words = {words} : i32' in out, out
     assert 'arith.addf' in body, out
     assert run(out, words) == out, 'not idempotent'
     return out
@@ -58,8 +58,8 @@ def retained(text, words):
 
 def rejected(text, words=8):
     out = run(text, words)
-    assert 'frisk.retained_words' not in out, out
-    assert 'frisk.async_copy_gm_to_shm' in out.split('affine.for', 1)[1], out
+    assert 'weft.retained_words' not in out, out
+    assert 'weft.async_copy_gm_to_shm' in out.split('affine.for', 1)[1], out
 
 
 def main():
@@ -79,9 +79,9 @@ def main():
     rejected(fixture(extra='%alias = memref.cast %tile : memref<256x16xf16, 3> to memref<?x16xf16, 3>'))
     rejected(fixture().replace('%tile[%tid, %c0]', '%tile[%i, %c0]'))
     # Readiness must precede every reader, and only one producer is permitted.
-    wait = '    frisk.wait_buffer_ready %task_tile : !frisk.async_task\n'
+    wait = '    weft.wait_buffer_ready %task_tile : !weft.async_task\n'
     rejected(fixture().replace(wait, '').replace('    %scaled =', wait+'    %scaled ='))
-    copy = '    %task_tile = frisk.async_copy_gm_to_shm %b to %tile {alignment = 16 : i64} : memref<256x16xf16, 1>, memref<256x16xf16, 3> -> !frisk.async_task\n'
+    copy = '    %task_tile = weft.async_copy_gm_to_shm %b to %tile {alignment = 16 : i64} : memref<256x16xf16, 1>, memref<256x16xf16, 3> -> !weft.async_task\n'
     rejected(fixture().replace(copy, copy+copy.replace('%task_tile', '%second_task')))
     # A thread-dependent trip count cannot justify collective prologue motion.
     rejected(fixture(upper='%bound', before='%bound = arith.addi %tid, %c1 : index'))
@@ -94,9 +94,9 @@ def main():
     read_body = nested[begin:end].replace('%v =', '%packed =')
     nested = nested[:begin] + '    %v = affine.for %j = 0 to 2 iter_args(%old = %zero) -> vector<16xf16> {\n' + read_body + '      affine.yield %packed : vector<16xf16>\n    }\n' + nested[end:]
     nested_out = run(nested, 8)
-    assert 'frisk.retained_words = 8 : i32' in nested_out, nested_out
-    assert nested_out.count('frisk.async_copy_gm_to_shm') == 1
-    assert nested_out.index('frisk.async_copy_gm_to_shm') < nested_out.index('affine.for')
+    assert 'weft.retained_words = 8 : i32' in nested_out, nested_out
+    assert nested_out.count('weft.async_copy_gm_to_shm') == 1
+    assert nested_out.index('weft.async_copy_gm_to_shm') < nested_out.index('affine.for')
     assert run(nested_out, 8) == nested_out
     rejected(nested.replace('%tile[%tid, %c0]', '%tile[%i, %c0]'))
     # Two arbitrary operands share one budget; do not spend max-words per copy.
@@ -108,9 +108,9 @@ def main():
     for budget, count in [(8,1), (16,2)]:
         out = run(two, budget)
         before, body = out.split('affine.for', 1)
-        assert before.count('frisk.async_copy_gm_to_shm') == count
-        assert body.count('frisk.async_copy_gm_to_shm') == 2-count
-        assert f'frisk.retained_words = {budget} : i32' in out
+        assert before.count('weft.async_copy_gm_to_shm') == count
+        assert body.count('weft.async_copy_gm_to_shm') == 2-count
+        assert f'weft.retained_words = {budget} : i32' in out
     unknown = fixture(extra='func.call @opaque() : () -> ()').replace('module {', 'module {\nfunc.func private @opaque()')
     rejected(unknown)
     cases += 5

@@ -45,7 +45,7 @@
 #include <limits>
 #include <optional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 #define GEN_PASS_DECL_IRDEEPOPTIMIZE
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
 namespace {
@@ -422,10 +422,10 @@ static void coalesceUnrolledSharedReads(func::FuncOp function) {
         affine::fullyComposeAffineMapAndOperands(&difference, &indices);
         affine::canonicalizeMapAndOperands(&difference, &indices);
         difference = simplifyAffineMap(difference);
-        std::optional<frisk::ThreadIdRange> threadRange;
+        std::optional<weft::ThreadIdRange> threadRange;
         if (indices.size() == 1)
           if (auto id = indices[0].getDefiningOp<gpu::ThreadIdOp>())
-            threadRange = frisk::getThreadIdRange(id, id.getDimension());
+            threadRange = weft::getThreadIdRange(id, id.getDimension());
         if (auto constant = dyn_cast<AffineConstantExpr>(difference.getResult(0))) {
           if (constant.getValue() != type.getNumElements())
             continue;
@@ -508,7 +508,7 @@ static std::optional<int64_t> sharedDisplacement(Value from, Value to,
     return constant.getValue();
   if (operands.size() == 1) {
     if (auto id = operands[0].getDefiningOp<gpu::ThreadIdOp>()) {
-      if (auto range = frisk::getThreadIdRange(id, id.getDimension())) {
+      if (auto range = weft::getThreadIdRange(id, id.getDimension())) {
         std::optional<int64_t> displacement;
         for (int64_t tid = range->lower; tid < range->upper; ++tid) {
           SmallVector<Attribute> folded;
@@ -1144,4 +1144,4 @@ std::unique_ptr<Pass> createBarrierOptimizePass() {
 }
 
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

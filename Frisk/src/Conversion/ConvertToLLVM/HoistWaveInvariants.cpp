@@ -1,5 +1,5 @@
 // ===========================================================================
-// Pass: HoistWaveInvariants (frisk-hoist-wave-invariants).
+// Pass: HoistWaveInvariants (weft-hoist-wave-invariants).
 //
 // 作用：把每轮重算的 LDS 基址和 lane 索引移到满足不变性条件的循环外。
 //   hoistBases         每条 DMA 的 LDS 基址（readfirstlane 链）。
@@ -59,7 +59,7 @@ Value getDMALDSPointer(Operation *op) {
   if (auto copy = dyn_cast<ROCDL::GlobalLoadAsyncLDSOp>(op))
     return copy.getLdsPtr();
   if (auto call = dyn_cast<LLVM::CallOp>(op);
-      call && call.getCallee() == frisk::PlannedAsyncDMA &&
+      call && call.getCallee() == weft::PlannedAsyncDMA &&
       call.getArgOperands().size() == 5)
     return call.getArgOperands()[1];
   return {};
@@ -153,7 +153,7 @@ bool uniformPredicate(Value value, unsigned depth = 0) {
       return value.getType().isIntOrIndex() || isa<FloatType>(value.getType());
     return arg.getArgNumber() == 0 &&
            isa<affine::AffineForOp, scf::ForOp>(owner) &&
-           frisk::isInBlockUniformControlFlow(arg.getOwner()->getTerminator());
+           weft::isInBlockUniformControlFlow(arg.getOwner()->getTerminator());
   }
   Operation *op = value.getDefiningOp();
   if (!op) return false;
@@ -275,7 +275,7 @@ struct HoistWaveInvariantsPass
   Option<bool> laneShuffles{*this, "lane-shuffles",
       llvm::cl::desc("Hoist mbcnt lane IDs and bpermute indices; keeps the indices in VGPRs"),
       llvm::cl::init(true)};
-  StringRef getArgument() const final { return "frisk-hoist-wave-invariants"; }
+  StringRef getArgument() const final { return "weft-hoist-wave-invariants"; }
   StringRef getDescription() const final {
     return "Hoist LDS wave bases and lane-shuffle setup out of uniform kernel loops";
   }
@@ -295,7 +295,7 @@ struct HoistWaveInvariantsPass
         body = affineLoop.getBody();
       else if (auto scfLoop = dyn_cast<scf::ForOp>(loop))
         body = scfLoop.getBody();
-      if (!body || !frisk::isInBlockUniformControlFlow(body->getTerminator())) return;
+      if (!body || !weft::isInBlockUniformControlFlow(body->getTerminator())) return;
       llvm::SetVector<Operation *> slice;
       if (ldsBases) {
         // Include copies in inner loops: their base may already have moved
@@ -475,6 +475,6 @@ struct HoistWaveInvariantsPass
 };
 } // namespace
 
-std::unique_ptr<Pass> mlir::frisk::createHoistWaveInvariantsPass(bool ldsBases, bool laneShuffles) {
+std::unique_ptr<Pass> mlir::weft::createHoistWaveInvariantsPass(bool ldsBases, bool laneShuffles) {
   return std::make_unique<HoistWaveInvariantsPass>(ldsBases, laneShuffles);
 }

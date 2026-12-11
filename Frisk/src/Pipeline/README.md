@@ -4,15 +4,15 @@
 
 默认启发式主流程按顺序运行三个独立 Pass：
 
-1. `frisk-prepare-pipeline`：展开有 `frisk.loopUnrollFull=true` 的有界内层循环，
+1. `weft-prepare-pipeline`：展开有 `weft.loopUnrollFull=true` 的有界内层循环，
    先规范化旧式 vector copy 的迭代依赖。上限为单循环 64 次、累计新增
    65536 个操作；已有 hint 或显式调度拥有的循环保持原样。
-2. `frisk-multiversion-buffer`：建立存储版本或存储契约，不提前 copy/wait。
-3. `frisk-auto-pipeline`：消费存储结果，只决定发射、等待和依赖关系。
+2. `weft-multiversion-buffer`：建立存储版本或存储契约，不提前 copy/wait。
+3. `weft-auto-pipeline`：消费存储结果，只决定发射、等待和依赖关系。
    不分配或增加 buffer 版本，不选择 V/K0 槽位，不展开内层循环。
 
-循环存储 Pass 使用 `frisk.pipeline_opt=N`、`frisk.buffer_slots=N`
-或兼容的 `frisk.pipeline_hint=N`，
+循环存储 Pass 使用 `weft.pipeline_opt=N`、`weft.buffer_slots=N`
+或兼容的 `weft.pipeline_hint=N`，
 `slots=N` 可以覆盖槽数；没有标记的循环不处理。它分配 N 个版本并建立
 `pipeline.buffer_family`、`pipeline_slot` 和基于迭代序号的选择器，保留原
 bounds、step、iter_args、copy/wait 顺序及显式读者释放。同步 copy 仍为同步。
@@ -27,17 +27,17 @@ bounds、step、iter_args、copy/wait 顺序及显式读者释放。同步 copy 
 ```bash
 # 单独版本化；可保存输出后，再用另一个进程调度。
 build/test/ThreadTilingTest input.mlir \
-  --frisk-multiversion-buffer='slots=4' -o storage.mlir
+  --weft-multiversion-buffer='slots=4' -o storage.mlir
 build/test/ThreadTilingTest storage.mlir \
-  --frisk-auto-pipeline='prefetch-distance=1' -o scheduled.mlir
+  --weft-auto-pipeline='prefetch-distance=1' -o scheduled.mlir
 
 # V 流与跨轮 K0：每个阶段可单独调用、检查和保存。
-build/test/ThreadTilingTest input.mlir --frisk-prepare-pipeline \
-  --frisk-multiversion-buffer='double-buffer=true cross-iteration=true' \
-  --frisk-auto-pipeline='double-buffer=true cross-iteration=true'
+build/test/ThreadTilingTest input.mlir --weft-prepare-pipeline \
+  --weft-multiversion-buffer='double-buffer=true cross-iteration=true' \
+  --weft-auto-pipeline='double-buffer=true cross-iteration=true'
 ```
 
-旧的 `frisk-auto-pipeline buffer-slots` 选项移至存储 Pass 的 `slots`。
+旧的 `weft-auto-pipeline buffer-slots` 选项移至存储 Pass 的 `slots`。
 MyTest 外部参数保持兼容：`--auto-pipeline-slots` 传给存储 Pass，
 `--auto-pipeline-distance` 传给调度 Pass。`--v-double-buffer`、`--cross-bn-k0`
 分别开启两者对应路径；任一开启时先运行 PreparePipeline。
@@ -46,15 +46,15 @@ CP-SAT 路径跳过这三个启发式 Pass。
 ## V 流与跨轮存储契约
 
 V 流存储在每个 DMA 上记录
-`frisk.shared_buffer_plan = array<i64: member, count, slots, slot>`。
+`weft.shared_buffer_plan = array<i64: member, count, slots, slot>`。
 当前选择一个合法的末尾流，使用两槽交替；保留独立逻辑 allocation 和串行
 顺序，等待物理验证。调度另外记录
-`frisk.shared_pipeline_plan = array<i64: stage, count, issueAfter>`，不含槽号。
+`weft.shared_pipeline_plan = array<i64: stage, count, issueAfter>`，不含槽号。
 `issueAfter=-1` 允许首 DMA 继续进行普通的依赖安全提前发射。
 
-跨轮 K0 存储记录 `frisk.cross_iteration_buffer = array<i64: 1, 0>`，表达
-读者释放后复用同一槽。调度通过 `frisk.cross_iteration_plan` 标记外层循环，
-`frisk.cross_iteration_issue` / `frisk.cross_iteration_anchor` 标记首 DMA 和
+跨轮 K0 存储记录 `weft.cross_iteration_buffer = array<i64: 1, 0>`，表达
+读者释放后复用同一槽。调度通过 `weft.cross_iteration_plan` 标记外层循环，
+`weft.cross_iteration_issue` / `weft.cross_iteration_anchor` 标记首 DMA 和
 末片 DMA。精确 readiness 通过各自的 task 恢复，不以相邻 wait 猜测。
 
 后端 SharedMemoryPlan.execution 同时校验独立的存储与调度契约，再依据真实
@@ -73,25 +73,25 @@ DMA、读者、循环生命周期及 LDS 预算落实物理布局与发射。任
 
 两个清理 Pass 独立于 attention 的尺寸、函数名和 Q/K/V 命名：
 
-* `frisk-simplify-loop-control`：对 `affine.for` / `scf.for` 的静态小循环
+* `weft-simplify-loop-control`：对 `affine.for` / `scf.for` 的静态小循环
   完整展开，然后折叠 IV、slot 取模、条件分支、selector 和地址表达式。
-  默认只处理带 `pipeline.scheduled` 或 `{frisk.simplify_loop}` 的循环。
+  默认只处理带 `pipeline.scheduled` 或 `{weft.simplify_loop}` 的循环。
   `only-marked=false` 可用于其他小循环；默认 `max-trip-count=8`、
   `max-expanded-ops=2048`（每个函数的展开操作总预算）。动态/unsigned
   bounds、末次增量溢出及超预算循环不展开。保留迭代顺序与 iter_args。
-  在 MyTest 中运行于 **FinalizeThreadTiling 之后、LowerFriskFragments
+  在 MyTest 中运行于 **FinalizeThreadTiling 之后、LowerWeftFragments
   的 physical packing 和共享内存生命周期规划之前**。过早展开会破坏旧
   layout inference 对循环 carrier 的假设，过晚则会错过存储复用。
-* `frisk-coalesce-waits-and-barriers`：在 named readiness 已降为
+* `weft-coalesce-waits-and-barriers`：在 named readiness 已降为
   `rocdl.wait.asyncmark 0` 和 `gpu.barrier` 后，合并同一 block 中重复的
   wait-all/publication。可以跨越无副作用、可推测执行的普通索引/算术操作，
   不跨越任何内存读写、调用、不透明 asm、新 async group、未知 target op、
-  partial wait、region 或 CFG 边界。不同任务 token 的 `frisk.wait_buffer_ready`
+  partial wait、region 或 CFG 边界。不同任务 token 的 `weft.wait_buffer_ready`
   **不会**在 Base 层被视为等价。单独的 `barrier; wait-all; barrier` 也不会
   错删后一个 publication barrier。MyTest 的 secondLowering 在同一次 Pass 调用中
   先合并重复同步，再按跨线程内存依赖删除 barrier。启发式路径设置
   `--coalesce-waits=0` 后只做依赖分析，CP-SAT 保序路径始终只合并重复同步。
-  独立命令 `frisk-coalesce-waits-and-barriers` 默认只合并重复同步，
+  独立命令 `weft-coalesce-waits-and-barriers` 默认只合并重复同步，
   `barrier-optimize` 仍可单独执行依赖分析。
 
 MyTest 默认开启，命名参数不改变原有位置参数：
@@ -108,9 +108,9 @@ MyTest 默认开启，命名参数不改变原有位置参数：
 
 ```bash
 build/test/ThreadTilingTest input.mlir \
-  --frisk-simplify-loop-control='only-marked=true max-trip-count=8 max-expanded-ops=2048'
-build/test/ThreadTilingTest lowered.mlir --frisk-coalesce-waits-and-barriers
-build/test/ThreadTilingTest lowered.mlir --frisk-coalesce-waits-and-barriers='analyze-dependencies=true'
+  --weft-simplify-loop-control='only-marked=true max-trip-count=8 max-expanded-ops=2048'
+build/test/ThreadTilingTest lowered.mlir --weft-coalesce-waits-and-barriers
+build/test/ThreadTilingTest lowered.mlir --weft-coalesce-waits-and-barriers='analyze-dependencies=true'
 python3 test/check_pipeline_cleanup.py build/test/ThreadTilingTest
 python3 test/check_pipeline_cleanup_attention.py --mytest build/test/MyTest
 ```
@@ -119,7 +119,7 @@ python3 test/check_pipeline_cleanup_attention.py --mytest build/test/MyTest
 `hasLocalCompletion` 只接受同一 block 内、同一 descriptor 的 issue→wait；
 `findIterationLocalLoops` 对多个 alias 保留整个循环的生命周期。环形流水线的
 prologue/guard/下一轮 wait 和 selector 不满足这些证明条件，所以 Q/K 槽被
-标记为 `unsupported or escaping use: frisk.async_copy_gm_to_shm`，V 单独池化。
+标记为 `unsupported or escaping use: weft.async_copy_gm_to_shm`，V 单独池化。
 这不是 `PackSharedMemory`（物理布局变换）没做地址合并，也不是只需要调整
 buffer 大小。循环展开后，固定槽位、发射、等待和最后读者可以落入同一
 顺序 block，让现有 `reuseSharedMemory` 重新证明异步完成和不重叠的生命周期。
@@ -140,18 +140,18 @@ CPU 延迟 DMA 模型检查所有异步写在 wait 前不可读取/覆盖，并�
 第二个和最后一个 query block 的数值。它不能证明独立 wave 时序或实际 GPU
 性能；用相同编译选项和 launch 参数对四份导出做上机 A/B。
 
-## 自动 tile 预取：`frisk-auto-pipeline`
+## 自动 tile 预取：`weft-auto-pipeline`
 
 Python DSL 中由用户显式设置循环属性，无需修改生成的 IR：
 
 ```python
 with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
-                   attrs={"frisk.pipeline_opt": 2}) as loop:
+                   attrs={"weft.pipeline_opt": 2}) as loop:
     ...
 ```
 
-`attrs` 支持同时指定 `frisk.buffer_slots` 等其他循环属性。`frisk.pipeline_opt`
-与旧的 `frisk.pipeline_hint` 使用相同的阶段数语义；同一循环不能同时指定两者。
+`attrs` 支持同时指定 `weft.buffer_slots` 等其他循环属性。`weft.pipeline_opt`
+与旧的 `weft.pipeline_hint` 使用相同的阶段数语义；同一循环不能同时指定两者。
 `None` 发出 unit 标记，表示默认 2 stages。提示开启合法性分析；不支持的
 依赖、别名或控制流仍保留串行执行。
 
@@ -167,7 +167,7 @@ with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
 行跨度及起点的 16-byte 对齐检查。仅受检查保护的 copy 获得 DMA 对齐属性；
 动态跨度的 DMA lowering 逐 packet 证明未知跨度轴坐标不变及已知部分连续。
 
-`gemm_dyn_shape.py` 的 `frisk.pipeline_opt=2` 因而生成 A/B 各两槽、预取距离 1
+`gemm_dyn_shape.py` 的 `weft.pipeline_opt=2` 因而生成 A/B 各两槽、预取距离 1
 的流水线，K 尾块和 M/N 边缘保持 checked IO。当前该例总 LDS 为 48 KiB
 （双缓冲 32 KiB，加保留的回退存储 16 KiB）；没有据此声称 GPU 性能提升。
 可运行 `python3 Frisk/src/test/unittest/check_dynamic_gemm_pipeline.py` 编译并验证
@@ -181,16 +181,16 @@ with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
   // block_load Q/K、计算并更新 acc
   ...
   scf.yield %next : tensor<128x128xf32>
-} {frisk.pipeline_opt = 2 : i64}
+} {weft.pipeline_opt = 2 : i64}
 ```
 
-`frisk.pipeline_opt`（或旧名 `frisk.pipeline_hint`）是循环上的整数属性，值是 `num_stages`。
-裸标记 `{frisk.pipeline_opt}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
+`weft.pipeline_opt`（或旧名 `weft.pipeline_hint`）是循环上的整数属性，值是 `num_stages`。
+裸标记 `{weft.pipeline_opt}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
 没有标记时不尝试优化。当前代码生成预算最多 64 stages，超过时保留原循环并输出
-remark。SCF→affine 和 tensor→Frisk 的转换会保留该标记。
+remark。SCF→affine 和 tensor→Weft 的转换会保留该标记。
 
-新 Pass 在 **Frisk Base、thread tiling 和物理 packing 之前**运行。它从循环中
-识别完整 tile 的 global→shared `frisk.copy` 或 `frisk.async_copy_gm_to_shm`，
+新 Pass 在 **Weft Base、thread tiling 和物理 packing 之前**运行。它从循环中
+识别完整 tile 的 global→shared `weft.copy` 或 `weft.async_copy_gm_to_shm`，
 分析地址依赖和内存副作用；不依赖函数名、attention 模式、矩阵尺寸或 GEMM 数量。
 `MyTest` 已自动接入，hint 本身就是开关，不受旧的命令行 `pipeline:0|1`
 控制；那个参数仍只控制手工 `pipeline.stage/order` 调度。
@@ -220,7 +220,7 @@ for tile i（原来的 bounds、step、iter_args）:
 * Base 层的 `affine.for`，常量正步长，静态或动态 affine 上下界；
   bounds 和外围控制流必须能证明 block-uniform。
 * 完整、同形状/元素类型、静态大小的 global tile，目标是循环内独占的
-  `frisk.alloc_buffer`；支持同步 copy 的 destination-alias 返回句柄。
+  `weft.alloc_buffer`；支持同步 copy 的 destination-alias 返回句柄。
 * scalar/vector 累加器和多个 iter_args，多个独立带标记的循环。
 * 预取地址不能依赖本循环累加器或内存读取。存在未知副作用、外部写入、
   未支持的同步、目标 buffer 别名/逃逸/额外写入、memref iter_args 等情况会跳过。
@@ -246,9 +246,9 @@ for tile i（原来的 bounds、step、iter_args）:
 
 ```bash
 cmake --build 3rd/build --target MyTest ThreadTilingTest -j2
-# 单独处理 Frisk Base IR：
+# 单独处理 Weft Base IR：
 3rd/build/test/ThreadTilingTest base.mlir \
-  --frisk-auto-pipeline --verify-each
+  --weft-auto-pipeline --verify-each
 
 python 3rd/test/check_auto_pipeline.py
 OPENBLAS_NUM_THREADS=1 python \
@@ -273,17 +273,17 @@ buffer 上做多槽化。
 
 | 文件 | 作用 |
 | --- | --- |
-| `include/Pipeline/Passes.td` | `frisk-pipeline-schedule` pass 声明 |
+| `include/Pipeline/Passes.td` | `weft-pipeline-schedule` pass 声明 |
 | `include/Pipeline/PipelineSchedule.h` | `PipelineScheduleOptions` + 入口 |
 | `lib/Pipeline/PipelineSchedule.cpp` | 分析与重写实现 |
-| `lib/Pipeline/test/pipeline_schedule_test.cpp` | 结构自检（`FriskPipelineTest`） |
-| `lib/Pipeline/test/attn_p2_pipeline_scheme.mlir` | 输入：`test/test_friskBaseDebug.mlir` + 2-stage/2-buffer 方案 |
+| `lib/Pipeline/test/pipeline_schedule_test.cpp` | 结构自检（`WeftPipelineTest`） |
+| `lib/Pipeline/test/attn_p2_pipeline_scheme.mlir` | 输入：`test/test_weftBaseDebug.mlir` + 2-stage/2-buffer 方案 |
 
-输入文件是 `test/test_friskBaseDebug.mlir`（`createConvertFriskToBasePass` 在
+输入文件是 `test/test_weftBaseDebug.mlir`（`createConvertWeftToBasePass` 在
 `@Attn_p2` 上的输出）**逐字复制**，op 一个都没改，只在 `affine.for` 上加了
 方案标记。循环体有 22 个顶层 op。
 
-为此顺手修了 `lib/Dialect/Frisk/IR/FriskOps.cpp` 里 `frisk.buffer_view` 的
+为此顺手修了 `lib/Dialect/Weft/IR/WeftOps.cpp` 里 `weft.buffer_view` 的
 parser：它的 printer 把下标打印成 SSA 名字代入后的 affine map
 （`%arg2[0, (%i + 4) floordiv 8, %j]`），原来的 parser 却按裸操作数列表解析，
 导致这种写法根本无法回读。现在改成 `parseAffineMapOfSSAIds`，同时把
@@ -372,11 +372,11 @@ epilogue:   barrier + 选槽 + 最后一个 tile 的 PV + 原 tail（div / trunc
   // 奇块：写者和读者互换
   scf.yield %kSlot1, %vSlot0, %kSlot0, %vSlot1, %pSlot1, %pSlot0
 }
-scf.if %guard { frisk.copy ... to %44#0 }   // K load -> 槽
-frisk.copy ... to %44#1                     // V load -> 槽
-%qk = frisk.gemm(%qtileScale, %44#2)        // QK 读 K 槽
-%pv = frisk.gemm(%44#4, %44#3)              // PV 读 P 槽 / V 槽
-frisk.copy %qkme to %44#5                   // softmax 写 P 槽
+scf.if %guard { weft.copy ... to %44#0 }   // K load -> 槽
+weft.copy ... to %44#1                     // V load -> 槽
+%qk = weft.gemm(%qtileScale, %44#2)        // QK 读 K 槽
+%pv = weft.gemm(%44#4, %44#3)              // PV 读 P 槽 / V 槽
+weft.copy %qkme to %44#5                   // softmax 写 P 槽
 ```
 
 每个槽只归约到 `(buffer, offset % slots)` 这个键上：槽位是
@@ -384,10 +384,10 @@ frisk.copy %qkme to %44#5                   // softmax 写 P 槽
 倍槽数的语句共用同一个句柄。后序语句照常只发射一遍、直接用这些槽句柄。
 epilogue 同理，只是那边只剩 `offset == 0` 的语句有活干，所以只选 V/P 两个槽。
 
-### `frisk.copy` 的 SSA 句柄就是它写入的 buffer
+### `weft.copy` 的 SSA 句柄就是它写入的 buffer
 
-这一版 Frisk IR 不给 `frisk.copy` 单独写一行了，而是用它的返回值当 buffer 句柄
-往下传（`%ktile = frisk.copy %view to %ktile_slot`，gemm 读 `%ktile`）。这种句柄
+这一版 Weft IR 不给 `weft.copy` 单独写一行了，而是用它的返回值当 buffer 句柄
+往下传（`%ktile = weft.copy %view to %ktile_slot`，gemm 读 `%ktile`）。这种句柄
 和它的 dst 指向同一份存储，所以 pass 里凡是处理 buffer 的地方都跟着走：
 
 * 依赖分析把句柄上的 use 算成对 buffer 的 use——否则 K/V/P 的 `maxLead` 会算成 0，
@@ -395,32 +395,32 @@ epilogue 同理，只是那边只剩 `offset == 0` 的语句有活干，所以�
 * `statementTouches` 认句柄，`(buffer, offset)` 的槽才会被选中；
 * 发射语句时句柄和 buffer 一起绑到选出来的槽，读句柄的 gemm 才读到正确的槽。
 
-因此「`frisk.copy` 的结果 = 它的 dst」是本模块的一条基本假设；这也是回写
-iter_arg 的写法（`%oAcc_next = frisk.copy %22 to %oAcc`），prologue 里同一套逻辑
+因此「`weft.copy` 的结果 = 它的 dst」是本模块的一条基本假设；这也是回写
+iter_arg 的写法（`%oAcc_next = weft.copy %22 to %oAcc`），prologue 里同一套逻辑
 把它折成稳态循环的初值。
 
 ## 使用
 
 ```bash
-cmake -S . -B build && cmake --build build --target FriskPipelineTest -j8
-./build/lib/Pipeline/FriskPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir
-./build/lib/Pipeline/FriskPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --idempotence
-./build/lib/Pipeline/FriskPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --bad-annotation
+cmake -S . -B build && cmake --build build --target WeftPipelineTest -j8
+./build/lib/Pipeline/WeftPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir
+./build/lib/Pipeline/WeftPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --idempotence
+./build/lib/Pipeline/WeftPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --bad-annotation
 ```
 
 默认模式打印变换后的 IR 并做结构自检；`--idempotence` 验证跑第二遍无变化；
 `--bad-annotation` 验证非法标注（重复 order）被拒绝。
 
-默认模式还会做一次**同步检查**：解析输入和 `test/test_friskBaseDebug.mlir`（从输入
+默认模式还会做一次**同步检查**：解析输入和 `test/test_weftBaseDebug.mlir`（从输入
 文件往上找），把输入上的 `pipeline.stage`/`pipeline.order` 去掉后逐行比对打印出
 来的 module，所以注释和排版不影响结果，只有真正的 IR 改动会被报出来（会指出第
 一行差异）。做法是「输入 = 冻结 IR 逐字复制 + 循环标记」，这条检查保证两边不会
 悄悄漂移。也可以单独跑：
 
 ```bash
-./build/lib/Pipeline/FriskPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --sync-check
+./build/lib/Pipeline/WeftPipelineTest lib/Pipeline/test/attn_p2_pipeline_scheme.mlir --sync-check
 # 或指定基准文件
-./build/lib/Pipeline/FriskPipelineTest <input.mlir> --sync-check test/test_friskBaseDebug.mlir
+./build/lib/Pipeline/WeftPipelineTest <input.mlir> --sync-check test/test_weftBaseDebug.mlir
 ```
 
 在代码里作为普通 pass 用：
@@ -433,19 +433,19 @@ pm.addNestedPass<func::FuncOp>(mlir::pipeline::createPipelineSchedulePass());
 ## 限制
 
 * 只支持 2 槽（`maxSlots = 2`），即一个流水级的距离；
-* 跨流水级的值必须是 `frisk.alloc_buffer` 的结果，否则报错；
-* 语句之间的 SSA 依赖只认「buffer + 它的 `frisk.copy` 句柄」；跨语句直接传一个
+* 跨流水级的值必须是 `weft.alloc_buffer` 的结果，否则报错；
+* 语句之间的 SSA 依赖只认「buffer + 它的 `weft.copy` 句柄」；跨语句直接传一个
   中间 memref（例如某条语句的 gemm 结果被另一条语句当输入）时，只能靠同 `stage`
-  的 slot 折叠，跨级则要求它是 `frisk.alloc_buffer`；
+  的 slot 折叠，跨级则要求它是 `weft.alloc_buffer`；
 * 稳态/epilogue 的槽句柄是由 `scf.if` 选出来的 **memref** 值，语句通过它引用
   buffer；下游要能把 memref 类型的 `scf.if` 结果一路处理下去（这种值的
-  defining op 已经不是 `frisk.alloc_buffer` 了）；
+  defining op 已经不是 `weft.alloc_buffer` 了）；
 * 循环必须带 `iter_args`；
 * 每次运行只重写 func 里第一个被标注的循环（想处理多个就多跑几次）。
 
 ## 下游 shared 布局与寄存器直传
 
-`FriskToBase/SharedBufferAliases.h` 将完整、同类型的 owned shared allocation
+`WeftToBase/SharedBufferAliases.h` 将完整、同类型的 owned shared allocation
 与其 `scf.if`、`arith.select`、SCF/affine 循环携带值和 copy 返回句柄组成别名组。
 这表示可能引用哪些存储，不表示槽位里的数据相同。分析不依赖 attention 名称、
 tile 尺寸或 pipeline 属性，也用于普通 GEMM 和控制流。
@@ -482,7 +482,7 @@ LDS 49,408 → 40,960 B，稳态 LLVM barrier 调用点 8 → 4，K 读取
 
 ### Async task SSA
 
-`async_copy_gm_to_shm` 返回 `!frisk.async_task`（C++ `friskAsyncTaskType`），
+`async_copy_gm_to_shm` 返回 `!weft.async_task`（C++ `weftAsyncTaskType`），
 `wait_buffer_ready` 的 operand 是该 token。自动流水线通过 iter_args 传递
 预取任务队列；显式 stage 调度按 issue/wait 的迭代距离传递 token。
 无效的预取分支 yield `async_task_completed`。buffer 轮转和 token 队列分别

@@ -4,7 +4,7 @@
 #include <set>
 
 using namespace mlir;
-using namespace mlir::frisk;
+using namespace mlir::weft;
 
 static void check(bool ok, const char *message) {
   if (!ok) {

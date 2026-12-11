@@ -69,7 +69,7 @@ amdhsa.version: [1, 1]
     def test_success_reuses_arguments_environment_and_isolates_artifacts(self):
         provenance = self.root / "provenance.json"
         provenance.write_text(json.dumps({"mytest_arguments_after_output": ["1", "1"],
-                                         "environment": {"FRISK_GM_TO_SHM_MODE": "sync"}}))
+                                         "environment": {"WEFT_GM_TO_SHM_MODE": "sync"}}))
         status = self.invoke(extra=["--provenance", str(provenance), "--loop", "Attn_p2:0",
                                     "--unroll-max-trip-count", "16", "--mode", "pipeline",
                                     "--require-cross-iteration",
@@ -93,7 +93,7 @@ amdhsa.version: [1, 1]
             self.assertIn("--cpsat-unroll-max-trip-count=16", command)
             self.assertIn("--cpsat-unroll-max-expanded-ops=2048", command)
         self.assertEqual(self.environments[0], self.environments[2])
-        self.assertEqual(self.environments[0]["FRISK_GM_TO_SHM_MODE"], "sync")
+        self.assertEqual(self.environments[0]["WEFT_GM_TO_SHM_MODE"], "sync")
         for stage in ("export", "solve", "lower"):
             self.assertTrue((self.work / f"{stage}.log").is_file())
 

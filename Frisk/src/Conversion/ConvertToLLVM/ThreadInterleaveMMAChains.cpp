@@ -4,7 +4,7 @@
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
 #include "ThreadSchedulePlan.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -14,7 +14,7 @@
 #include <functional>
 #include <map>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 constexpr StringLiteral Marker = thread_schedule::MMAInterleaveMarker;
 // Keep accumulator groups and fixed memory/DMA ordinals. Independent address
@@ -84,8 +84,8 @@ bool fixed(Operation *op) {
   // These operations retain their original MMAC ordinal, including task
   // dependencies. Additional loads/stores/calls and region control reject.
   return isa<gpu::BarrierOp, SyncThreadsInBlockOp>(op) ||
-         op->getName().getStringRef() == "frisk.async_copy_gm_to_shm" ||
-         op->getName().getStringRef() == "frisk.wait_buffer_ready";
+         op->getName().getStringRef() == "weft.async_copy_gm_to_shm" ||
+         op->getName().getStringRef() == "weft.wait_buffer_ready";
 }
 
 struct Chain {
@@ -96,7 +96,7 @@ Chain getChain(Operation *root, StringRef source) {
   Chain chain;
   for (Operation *mma = root; mma;) {
     if (chain.mmas.size() == 32 || mma->hasAttr(Marker) ||
-        mma->hasAttr("frisk.pv_interleave") || mma->hasAttr("frisk.qk_interleave")) return {};
+        mma->hasAttr("weft.pv_interleave") || mma->hasAttr("weft.qk_interleave")) return {};
     auto origin = operandOrigin(mma->getOperand(1));
     if (!origin || !matchesSource(origin->kind, source)) return {};
     auto *packet = origin->packet;
@@ -258,10 +258,10 @@ public:
       llvm::cl::desc("Select any, register, lds, or matrix operands")};
   Pass::Option<std::string> loadMotion{*this, "load-motion", llvm::cl::init("none"),
       llvm::cl::desc("none requires ready operands; bounded may preload ordinary LDS operands")};
-  StringRef getArgument() const final { return "frisk-thread-interleave-mma-chains"; }
+  StringRef getArgument() const final { return "weft-thread-interleave-mma-chains"; }
   StringRef getDescription() const final { return "Interleave independent MMA accumulators in Thread IR"; }
   void getDependentDialects(DialectRegistry &registry) const final {
-    registry.insert<FriskDialect, LLVM::LLVMDialect>();
+    registry.insert<WeftDialect, LLVM::LLVMDialect>();
   }
   void runOnOperation() final {
     if (width != 0 && width != 1 && width != 2 && width != 4) {
@@ -374,4 +374,4 @@ public:
 std::unique_ptr<Pass> createThreadInterleaveMMAChainsPass(const MMAChainInterleaveOptions &options) {
   return std::make_unique<ThreadInterleaveMMAChainsPass>(options);
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

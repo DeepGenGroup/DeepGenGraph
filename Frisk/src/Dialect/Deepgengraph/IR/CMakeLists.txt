@@ -1,4 +1,4 @@
-add_frisk_library(DeepgengraphIR
+add_weft_library(DeepgengraphIR
   DeepgengraphOps.cpp
   DeepgengraphTypes.cpp
 

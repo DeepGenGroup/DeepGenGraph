@@ -22,11 +22,11 @@ def fixture(axis=1):
         %low = affine.apply affine_map<(d0) -> ((d0 floordiv 8) * 8)>(%end)
         affine.for %iv = affine_map<(d0) -> (d0)>(%low)
                      to affine_map<(d0) -> (d0)>(%end) step 8 {{
-          %mask = frisk.mem_mask({origins}, {limits}) : tensor<{shape}xi1>
-          %tile = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<{shape}xf16, 3>
-          %view = frisk.buffer_view %src[{offsets}], ranges = [{shape.replace('x', ', ')}]
+          %mask = weft.mem_mask({origins}, {limits}) : tensor<{shape}xi1>
+          %tile = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<{shape}xf16, 3>
+          %view = weft.buffer_view %src[{offsets}], ranges = [{shape.replace('x', ', ')}]
             : memref<{source_shape}xf16, 1> -> memref<{shape}xf16, 1>
-          frisk.copy %view to %tile [affine_map<() -> (2)>] mask %mask : tensor<{shape}xi1> other %zero
+          weft.copy %view to %tile [affine_map<() -> (2)>] mask %mask : tensor<{shape}xi1> other %zero
             : memref<{shape}xf16, 1>, memref<{shape}xf16, 3>
         }}
         return
@@ -40,14 +40,14 @@ def check(source, count):
     assert ' mask %' in result, 'logical mask must survive'
     assert 'other %' in result, 'padding value must survive'
     if count:
-        assert 'frisk.incomplete_tile_io' in result
-        assert 'frisk.tail_copy' in result
+        assert 'weft.incomplete_tile_io' in result
+        assert 'weft.tail_copy' in result
         assert run(TOOL, result, SPECIALIZE)[0] == result
-        lowered, lower_log = run(TOOL, result, '--convert-friskbase-to-fragment', '--canonicalize')
+        lowered, lower_log = run(TOOL, result, '--convert-weftbase-to-fragment', '--canonicalize')
         assert 'Incomplete tile IO: 1 planned alternatives folded' in lower_log, lower_log
         final = lowered[lowered.rindex('module {'):]
-        assert 'frisk.incomplete_tile_io' not in final
-        assert 'frisk.full_tile_io' not in final
+        assert 'weft.incomplete_tile_io' not in final
+        assert 'weft.full_tile_io' not in final
     return result
 
 
@@ -79,7 +79,7 @@ def main():
         check(bad, 0)
     # A forged marker cannot substitute for proof of the bounds.
     forged = negatives[3].replace('        }\n        return',
-                                  '        } {frisk.peeled_tail}\n        return')
+                                  '        } {weft.peeled_tail}\n        return')
     assert forged != negatives[3]
     check(forged, 0)
     print('PASS row/column partial tiles, identity min, idempotence; reject causal '

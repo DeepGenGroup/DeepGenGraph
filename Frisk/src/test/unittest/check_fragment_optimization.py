@@ -28,7 +28,7 @@ def fixture(reverse=False, offsets=((0, 0), (0, 4), (1, 0), (1, 4)),
         dest = '%zero' if i == 0 else f'%t{i-1}'
         body.append(f'%t{i} = vector.insert_strided_slice %d{i}, {dest} '
                     f'offsets = [{row}, {col}], strides = [1, 1] '
-                    '{frisk.mma_fragment} : vector<1x4xf32> into vector<2x8xf32>')
+                    '{weft.mma_fragment} : vector<1x4xf32> into vector<2x8xf32>')
     last = f'%t{len(offsets)-1}'
     old = '%old'
     if late_accumulator:
@@ -112,7 +112,7 @@ def main():
     fuse = [binary, '--pass-pipeline=builtin.module(func.func(fuse-fragment-accumulator))']
     for reverse in (False, True):
         result = run(fuse, fixture(reverse=reverse))
-        assert result.count('frisk.fragment_accumulate') == 4, result
+        assert result.count('weft.fragment_accumulate') == 4, result
         assert not re.search(r'arith.addf[^\n]*: vector<2x8xf32>', result), result
         print(f'PASS fusion operand order reverse={reverse}')
     cases = {
@@ -123,7 +123,7 @@ def main():
     }
     for name, args in cases.items():
         result = run(fuse, fixture(**args))
-        assert 'frisk.fragment_accumulate' not in result, result
+        assert 'weft.fragment_accumulate' not in result, result
         print(f'PASS reject {name}')
     result = run([binary, '--pass-pipeline=builtin.module(func.func(ir-deep-optimize))'], STATIC)
     static, dynamic = result.split('func.func @dynamic_indices', 1)
@@ -138,7 +138,7 @@ def main():
         for reverse in (False, True):
             source = run([llvm_bin / 'mlir-opt', '--inline'], fixture(reverse=reverse) + MAIN)
             optimized = run(fuse, source)
-            assert optimized.count('frisk.fragment_accumulate') >= 4
+            assert optimized.count('weft.fragment_accumulate') >= 4
             for name, ir in [('baseline', source), ('fused', optimized)]:
                 lowered = run([llvm_bin / 'mlir-opt', '--lower-affine', '--convert-scf-to-cf',
                                '--convert-vector-to-llvm', '--convert-arith-to-llvm',

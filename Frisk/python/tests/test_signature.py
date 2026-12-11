@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import frisk.language as fr
-from frisk import KernelMetadata, build_launcher, parse_and_get_ast
+import weft.language as fr
+from weft import KernelMetadata, build_launcher, parse_and_get_ast
 
 ROOT = Path(__file__).resolve().parents[3]
 TOOL = ROOT / 'Frisk/build/src/test/ThreadTilingTest'
@@ -27,8 +27,8 @@ class SignatureTests(unittest.TestCase):
 
     def kernel(self, source):
         self.path.write_text('from __future__ import annotations\n'
-                             'import frisk.language as fr\n'
-                             'from frisk import kernel_global\n' + textwrap.dedent(source))
+                             'import weft.language as fr\n'
+                             'from weft import kernel_global\n' + textwrap.dedent(source))
         return runpy.run_path(str(self.path))['test']
 
     def test_signature_resolves_annotations_without_executing_body(self):
@@ -125,7 +125,7 @@ class SignatureTests(unittest.TestCase):
 
         source, output = Tensor((3, 5), (8, 1)), Tensor((15, 1), (1, 1))
         launcher = build_launcher(kernel)
-        with patch('frisk.runtime._torch', return_value=SimpleNamespace(Tensor=Tensor, float32='float32')):
+        with patch('weft.runtime._torch', return_value=SimpleNamespace(Tensor=Tensor, float32='float32')):
             bound, config = launcher.bind(2.0, output, 5, source, 3)
             self.assertIs(bound[1], output)
             self.assertIs(bound[3], source)
@@ -145,7 +145,7 @@ class SignatureTests(unittest.TestCase):
                 pass
         ''')
         text = fr.compile(kernel, verify=False, locations=False).text
-        self.assertNotIn('frisk.seq_len_args', text)
+        self.assertNotIn('weft.seq_len_args', text)
         # Exercise descriptor reconstruction with live loads/stores, including
         # a padded source and a flattened output whose extent is N*M.
         text = text.replace('    return', '''
@@ -172,7 +172,7 @@ class SignatureTests(unittest.TestCase):
                                  'i64', 'f16', 'f64', 'bf16'])
         self.assertIn('llvm.load', result.stdout)
         self.assertIn('llvm.store', result.stdout)
-        self.assertNotIn('frisk.kernel_signature', result.stdout)
+        self.assertNotIn('weft.kernel_signature', result.stdout)
 
     @unittest.skipUnless(TOOL.is_file(), 'requires ThreadTilingTest')
     def test_malformed_signature_is_rejected(self):

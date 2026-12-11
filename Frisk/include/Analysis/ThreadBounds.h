@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace mlir::frisk {
+namespace mlir::weft {
 struct ThreadIdRange {
   int64_t lower;
   int64_t upper; // Exclusive.
@@ -17,6 +17,6 @@ struct ThreadIdRange {
 /// Missing/malformed thread_num or a size outside [1, 1024] yields no range.
 std::optional<ThreadIdRange> getThreadIdRange(Operation *scope,
                                              gpu::Dimension dimension);
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif

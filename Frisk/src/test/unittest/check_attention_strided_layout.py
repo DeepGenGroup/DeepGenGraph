@@ -38,7 +38,7 @@ def main():
                        "--fuse-mask-add=0", "--uniform-masks=0"]
             with log.open("w") as stream:
                 result = subprocess.run(command, cwd=directory,
-                    env={**os.environ, "FRISK_GM_TO_SHM_MODE": mode, "FRISK_GM_TO_SHM_ALIGNMENT": "16"},
+                    env={**os.environ, "WEFT_GM_TO_SHM_MODE": mode, "WEFT_GM_TO_SHM_ALIGNMENT": "16"},
                     stdout=stream, stderr=subprocess.STDOUT, timeout=180)
             diagnostics = log.read_text()
             assert result.returncode == 0, diagnostics[-6000:]
@@ -46,7 +46,7 @@ def main():
             assert "memref.transpose" not in diagnostics
             assert f"memref<{b}x{h}x{d}x{s}xf16, strided<[{h*s*d}, {s*d}, 1, {d}]>, 1>" in diagnostics
             for role in ("q", "k", "v"):
-                assert f'frisk.shared_role = "{role}"' in diagnostics
+                assert f'weft.shared_role = "{role}"' in diagnostics
             assert not re.search(r"error:|Assertion .*failed|LLVM ERROR", diagnostics)
             check(out.read_text(), s, bm, d, b, h, causal)
             print(f"PASS explicit strides: S={s}, causal={causal}, B={b}, H={h}, copy={mode}", flush=True)

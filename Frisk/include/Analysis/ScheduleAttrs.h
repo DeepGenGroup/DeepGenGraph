@@ -4,7 +4,7 @@
 
 #include "mlir/IR/Operation.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 // 手动指定或软流水生成的调度。
 inline bool hasPipelineScheduleAttr(Operation *op) {
@@ -14,12 +14,12 @@ inline bool hasPipelineScheduleAttr(Operation *op) {
   return false;
 }
 
-// 上面的调度，或 FriskFragIRReorder 生成的 fragment 流水。
+// 上面的调度，或 WeftFragIRReorder 生成的 fragment 流水。
 inline bool hasAnyScheduleAttr(Operation *op) {
-  return hasPipelineScheduleAttr(op) || op->hasAttr("frisk.pipelined") ||
-         op->hasAttr("frisk.pipeline_stage") || op->hasAttr("frisk.shared_pipeline");
+  return hasPipelineScheduleAttr(op) || op->hasAttr("weft.pipelined") ||
+         op->hasAttr("weft.pipeline_stage") || op->hasAttr("weft.shared_pipeline");
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft
 
 #endif // DEEPGENGRAPH_ANALYSIS_SCHEDULEATTRS_H

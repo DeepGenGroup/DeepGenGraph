@@ -9,8 +9,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 TOOL = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE.parent / "build/test/ThreadTilingTest"
 LLVM = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/data2/xsl/install/bin")
-SYNC = "--frisk-coalesce-waits-and-barriers"
-LOOP = "--frisk-simplify-loop-control"
+SYNC = "--weft-coalesce-waits-and-barriers"
+LOOP = "--weft-simplify-loop-control"
 
 
 def run(source, *args, ok=True):
@@ -63,7 +63,7 @@ def sync_checks():
         ("opaque assembly", 'llvm.inline_asm has_side_effects "", "" : () -> ()\n'),
         ("LLVM read", '%p = llvm.mlir.zero : !llvm.ptr<3>\n%v = llvm.load %p : !llvm.ptr<3> -> i32\n'),
         ("LLVM fence", 'llvm.fence syncscope("workgroup") seq_cst\n'),
-        ("task wait", "%task = frisk.async_task_completed : !frisk.async_task\nfrisk.wait_buffer_ready %task : !frisk.async_task\n"),
+        ("task wait", "%task = weft.async_task_completed : !weft.async_task\nweft.wait_buffer_ready %task : !weft.async_task\n"),
         ("conditional", "scf.if %cond { rocdl.asyncmark }\n"),
     ]:
         check(label, wait("a") + barrier("b") + middle +
@@ -126,7 +126,7 @@ def loop_fixture(kind, lb=2, ub=13, step=3, marker=True, name="probe"):
         %p = arith.muli %acc, %three : i64
         %next = arith.addi %p, %v : i64
         {kind}.yield %next : i64
-      }}{ " {frisk.simplify_loop}" if marker else ""}
+      }}{ " {weft.simplify_loop}" if marker else ""}
       return %r : i64
     }}"""
 
@@ -189,7 +189,7 @@ def loop_checks():
       %step = arith.constant 3 : i8
       scf.for %i = %lb to %ub step %step : i8 {
         "test.effect"(%i) : (i8) -> ()
-      } {frisk.simplify_loop}
+      } {weft.simplify_loop}
       return
     }"""
     assert "scf.for" in run(narrow, LOOP)
@@ -197,8 +197,8 @@ def loop_checks():
       affine.for %i = 0 to 4 {
         affine.for %j = 1 to 9 step 2 {
           "test.effect"(%i, %j) : (index, index) -> ()
-        } {frisk.simplify_loop}
-      } {frisk.simplify_loop}
+        } {weft.simplify_loop}
+      } {weft.simplify_loop}
       return
     }"""
     out = run(nested, LOOP)

@@ -24,9 +24,9 @@ def async_gemm(rows=32, cols=64, reduction=32):
     src = f'memref<{reduction}x{cols}xf16, 1>'
     dst = f'memref<{reduction}x{cols}xf16, 3>'
     source = source.replace(
-        f'frisk.copy %global to %b [affine_map<() -> (2)>] : {src}, {dst}',
-        f'%task = frisk.async_copy_gm_to_shm %global to %b {{alignment = 16 : i64}} : {src}, {dst} -> !frisk.async_task\n'
-        '  frisk.wait_buffer_ready %task : !frisk.async_task')
+        f'weft.copy %global to %b [affine_map<() -> (2)>] : {src}, {dst}',
+        f'%task = weft.async_copy_gm_to_shm %global to %b {{alignment = 16 : i64}} : {src}, {dst} -> !weft.async_task\n'
+        '  weft.wait_buffer_ready %task : !weft.async_task')
     return source
 
 
@@ -35,24 +35,24 @@ def main():
         work = Path(path)
         source = async_gemm()
         analysis_file = work / 'analysis.mlir'
-        analyzed = run(source, ['--convert-friskbase-to-thread=shared-memory-planning=analyze matrix-loads=false'], analysis_file)
+        analyzed = run(source, ['--convert-weftbase-to-thread=shared-memory-planning=analyze matrix-loads=false'], analysis_file)
         assert 'Shared group 0' in analyzed.stderr and ' selected' in analyzed.stderr
         assert 'bytes=8' in analyzed.stderr and 'exportable=0' in analyzed.stderr
-        assert 'frisk.shared_plan' not in analysis_file.read_text()
-        assert 'frisk.shared_pack' not in analysis_file.read_text()
+        assert 'weft.shared_plan' not in analysis_file.read_text()
+        assert 'weft.shared_pack' not in analysis_file.read_text()
         renamed = source.replace('@matmul', '@unrelated_kernel').replace('%global', '%input_tensor').replace('%b', '%scratch')
-        other = run(renamed, ['--convert-friskbase-to-thread=shared-memory-planning=analyze matrix-loads=false'], work/'renamed.mlir')
+        other = run(renamed, ['--convert-weftbase-to-thread=shared-memory-planning=analyze matrix-loads=false'], work/'renamed.mlir')
         assert other.stderr == analyzed.stderr, 'planning must not depend on names or roles'
         print('PASS computation boundary, read-only planning, generic names, exporter capabilities')
 
         for matrix in ('false', 'true'):
             result = work/f'auto-{matrix}.mlir'
-            run(source, [f'--convert-friskbase-to-thread=shared-memory-planning=auto matrix-loads={matrix}',
+            run(source, [f'--convert-weftbase-to-thread=shared-memory-planning=auto matrix-loads={matrix}',
                          '--finalize-thread-tiling', '--pack-shared-memory'], result)
             text = result.read_text()
-            assert 'frisk.packed_width' in text and 'frisk.source_map' in text
-            assert 'frisk.dma_bytes = 8' not in text
-            run(text, ['--frisk-lower-async-copy'], work/f'lowered-{matrix}.mlir')
+            assert 'weft.packed_width' in text and 'weft.source_map' in text
+            assert 'weft.dma_bytes = 8' not in text
+            run(text, ['--weft-lower-async-copy'], work/f'lowered-{matrix}.mlir')
         print('PASS ordinary GEMM and matrix readers consume published plans through DMA lowering')
 
         # A matrix read's collective bank cost remains unknown, but its packet
@@ -65,27 +65,27 @@ def main():
                 for xor_option in ('', ' swizzle-v=off swizzle-v-arg=1'):
                     options = 'dma-pack-mode=useKPack' + xor_option
                     analysis = run(matrix_source, [
-                        '--convert-friskbase-to-thread=shared-memory-planning=analyze ' + options],
+                        '--convert-weftbase-to-thread=shared-memory-planning=analyze ' + options],
                         work/'matrix-analysis.mlir')
                     selected = next(line for line in analysis.stderr.splitlines() if ' selected' in line)
                     assert f'rows={expected} ' in selected and 'banks=unknown' in selected, selected
                     assert 'packet-cost=' in analysis.stderr
                     result = work/'matrix-packets.mlir'
-                    run(matrix_source, ['--convert-friskbase-to-thread=' + options,
+                    run(matrix_source, ['--convert-weftbase-to-thread=' + options,
                         '--finalize-thread-tiling', '--pack-shared-memory'], result)
                     text = result.read_text()
-                    assert f'frisk.packed_packet_rows = {expected}' in text
-                    assert 'frisk.dma_bytes = 16' in text and 'frisk.source_map' in text
+                    assert f'weft.packed_packet_rows = {expected}' in text
+                    assert 'weft.dma_bytes = 16' in text and 'weft.source_map' in text
                     if xor_option:
-                        assert not re.search(r'frisk\.(?:shared_swizzle|packed_swizzle)', text)
+                        assert not re.search(r'weft\.(?:shared_swizzle|packed_swizzle)', text)
         print('PASS matrix packet cost, row-major candidate, explicit XOR off and 16B DMA')
 
         # Existing scalar execution oracle verifies actual stores and reloads.
         # Test dependent XORs too: their inverse must reverse operation order.
         for bits in ('8, 6, 9, 3', '8, 6, 6, 3'):
             scalar = packing.fixture(32, 64, 4, 1).replace(
-                'frisk.shared_pack = 4 : i64',
-                f'frisk.shared_pack = 4 : i64, frisk.shared_plan, frisk.shared_swizzles = array<i64: {bits}>')
+                'weft.shared_pack = 4 : i64',
+                f'weft.shared_pack = 4 : i64, weft.shared_plan, weft.shared_swizzles = array<i64: {bits}>')
             packed_file = work/'packed.mlir'
             run(scalar, ['--pack-shared-memory'], packed_file)
             packing.cpu(packed_file.read_text(), work, 'composed-' + bits.replace(', ', '-'))
@@ -101,14 +101,14 @@ def main():
           %loaded = affine.load %data[0, %tid] : memref<2x64xf32, 3>
           return %loaded : f32
         }"""
-        scalar_analysis = run(scalar_kernel, ['--convert-friskbase-to-thread=shared-memory-planning=analyze'], work/'scalar-analysis.mlir')
+        scalar_analysis = run(scalar_kernel, ['--convert-weftbase-to-thread=shared-memory-planning=analyze'], work/'scalar-analysis.mlir')
         assert 'complete=1' in scalar_analysis.stderr and ' selected' in scalar_analysis.stderr
-        run(scalar_kernel, ['--convert-friskbase-to-thread=shared-memory-planning=auto', '--pack-shared-memory'], work/'scalar-auto.mlir')
+        run(scalar_kernel, ['--convert-weftbase-to-thread=shared-memory-planning=auto', '--pack-shared-memory'], work/'scalar-auto.mlir')
         assert 'memref<128xf32, 3>' in (work/'scalar-auto.mlir').read_text()
         print('PASS explicit scalar read/write kernels need no GEMM layout anchor')
 
-        forced = source.replace('alignment = 16 : i64}', 'alignment = 16 : i64, frisk.dma_bytes = 8 : i64}')
-        failure = run(forced, ['--convert-friskbase-to-thread=shared-memory-planning=auto matrix-loads=false'], ok=False)
+        forced = source.replace('alignment = 16 : i64}', 'alignment = 16 : i64, weft.dma_bytes = 8 : i64}')
+        failure = run(forced, ['--convert-weftbase-to-thread=shared-memory-planning=auto matrix-loads=false'], ok=False)
         assert 'no exportable candidate' in failure.stderr
         print('PASS unsupported explicit DMA export fails instead of silently narrowing')
 
@@ -118,17 +118,17 @@ def main():
                                    '%global: memref<32x64xf16, 1>, %a: memref<32x32xf16, 3>')
         for fixture, argument in ((source, 1), (renamed, 1), (reordered, 0)):
             planned = work/'planned8.mlir'
-            run(fixture, [f'--convert-friskbase-to-thread=matrix-loads=false dma-export-widths=4,8,16 shared-copy-constraints={argument}:8:9:3',
+            run(fixture, [f'--convert-weftbase-to-thread=matrix-loads=false dma-export-widths=4,8,16 shared-copy-constraints={argument}:8:9:3',
                           '--finalize-thread-tiling', '--pack-shared-memory'], planned)
             text = planned.read_text()
-            assert 'frisk.dma_bytes = 8' in text and 'frisk.dma_destination_map' in text
-            assert 'frisk.dma_source_map' in text and 'frisk.source_map' in text
+            assert 'weft.dma_bytes = 8' in text and 'weft.dma_destination_map' in text
+            assert 'weft.dma_source_map' in text and 'weft.source_map' in text
             lowered = work/'emitted8.mlir'
-            run(text, ['--frisk-lower-async-copy'], lowered)
-            assert 'llvm.call @__frisk_async_load_lds' in lowered.read_text()
+            run(text, ['--weft-lower-async-copy'], lowered)
+            assert 'llvm.call @__weft_async_load_lds' in lowered.read_text()
             assert 'llvm.mlir.constant(8 : i32)' in lowered.read_text()
-            invalid = text.replace('frisk.dma_total_elements = 2048', 'frisk.dma_total_elements = 1024')
-            failure = run(invalid, ['--frisk-lower-async-copy'], ok=False)
+            invalid = text.replace('weft.dma_total_elements = 2048', 'weft.dma_total_elements = 1024')
+            failure = run(invalid, ['--weft-lower-async-copy'], ok=False)
             assert 'plan invalidated' in failure.stderr
         print('PASS planned 8B DMA emits operations and rejects stale plans without fallback')
 

@@ -3,7 +3,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 template<bool Reads>
 struct LegacyMMAOptions : PassPipelineOptions<LegacyMMAOptions<Reads>> {
@@ -30,17 +30,17 @@ std::unique_ptr<Pass> createThreadPrefetchPairedLDSTailPass(unsigned distance) {
 }
 void registerLegacyThreadSchedulingPipelines() {
   static PassPipelineRegistration<LegacyMMAOptions<false>> pv(
-      "frisk-thread-interleave-pv", "Compatibility alias for matrix-fed MMA interleaving",
+      "weft-thread-interleave-pv", "Compatibility alias for matrix-fed MMA interleaving",
       [](OpPassManager &pm, const LegacyMMAOptions<false> &o) {
         pm.addPass(createThreadInterleavePVPass(o.width, o.guardGroup));
       });
   static PassPipelineRegistration<LegacyMMAOptions<true>> qk(
-      "frisk-thread-interleave-qk", "Compatibility alias for bounded LDS-fed MMA interleaving",
+      "weft-thread-interleave-qk", "Compatibility alias for bounded LDS-fed MMA interleaving",
       [](OpPassManager &pm, const LegacyMMAOptions<true> &o) {
         pm.addPass(createThreadInterleaveQKPass(o.width, o.guardGroup, o.prefetchWords));
       });
   static PassPipelineRegistration<LegacyLDSOptions> tail(
-      "frisk-thread-prefetch-paired-lds-tail", "Compatibility alias for reduction-window LDS pairing",
+      "weft-thread-prefetch-paired-lds-tail", "Compatibility alias for reduction-window LDS pairing",
       [](OpPassManager &pm, const LegacyLDSOptions &o) {
         pm.addPass(createThreadPrefetchPairedLDSTailPass(o.distance));
       });
@@ -79,4 +79,4 @@ bool parseMMAChainScheduleOption(llvm::StringRef argument,
   return true;
 }
 
-} // namespace mlir::frisk
+} // namespace mlir::weft

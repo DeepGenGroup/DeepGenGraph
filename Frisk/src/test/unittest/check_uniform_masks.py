@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 tool = Path(sys.argv[1]).resolve()
-source = Path(__file__).with_name('test_friskBase.mlir').read_text()
+source = Path(__file__).with_name('test_weftBase.mlir').read_text()
 source = re.sub(r'%25 = scf.if %24 -> \(f32\) \{.*?\} else \{.*?\n        \}',
                 '%25 = arith.select %24, %cst_0, %cst : f32', source, flags=re.S)
 assert 'arith.select %24' in source
@@ -20,11 +20,11 @@ with tempfile.TemporaryDirectory() as directory:
                                              '%c1 = arith.constant -1 : index'), True, False)]:
         path.write_text(text)
         result = subprocess.run([str(tool), str(path),
-            '--convert-friskbase-to-thread=fuse-mask-add=false uniform-masks=' + str(enabled).lower(),
+            '--convert-weftbase-to-thread=fuse-mask-add=false uniform-masks=' + str(enabled).lower(),
             '--verify-each', '-o', str(out)], capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stderr[-4000:]
         transformed = out.read_text()
-        assert ('frisk.uniform_mask' in transformed) == expected, name
+        assert ('weft.uniform_mask' in transformed) == expected, name
         if expected:
             assert transformed.count('arith.cmpi uge') >= 3  # wrapping spans must fall back
             assert 'vector.broadcast' in transformed

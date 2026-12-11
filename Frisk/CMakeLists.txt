@@ -7,7 +7,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 
-project(Frisk LANGUAGES CXX C)
+project(Weft LANGUAGES CXX C)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 message(STATUS "MLIR_DIR=${MLIR_DIR}")
 message(STATUS "LLVM_DIR=${LLVM_DIR}")
@@ -36,7 +36,7 @@ add_definitions(${LLVM_DEFINITIONS})
 
 
 # Utilities
-function(add_frisk_object name)
+function(add_weft_object name)
   cmake_parse_arguments(ARG "" "" "DEPENDS;LINK_LIBS" ${ARGN})
   add_library(${name} OBJECT)
   target_sources(${name}
@@ -49,14 +49,14 @@ function(add_frisk_object name)
   if(ARG_LINK_LIBS)
     target_link_libraries(${name} PUBLIC ${ARG_LINK_LIBS})
   endif()
-endfunction(add_frisk_object)
+endfunction(add_weft_object)
 
-set_property(GLOBAL PROPERTY FRISK_LIBS "")
-function(add_frisk_library name)
-  set_property(GLOBAL APPEND PROPERTY FRISK_LIBS ${name})
-  add_frisk_object(${name} ${ARGN})
+set_property(GLOBAL PROPERTY WEFT_LIBS "")
+function(add_weft_library name)
+  set_property(GLOBAL APPEND PROPERTY WEFT_LIBS ${name})
+  add_weft_object(${name} ${ARGN})
   llvm_update_compile_flags(${name})
-endfunction(add_frisk_library)
+endfunction(add_weft_library)
 
 # tablegen
 include_directories(${PROJECT_BINARY_DIR}/include)

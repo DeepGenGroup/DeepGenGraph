@@ -6,10 +6,10 @@ import numpy as np
 
 
 def check(source, expected):
-    promoted = run(source, '--frisk-promote-gm-to-shm-async=assume-alignment=16')
-    count = promoted.count('frisk.async_copy_gm_to_shm')
+    promoted = run(source, '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    count = promoted.count('weft.async_copy_gm_to_shm')
     assert count == expected, promoted
-    assert promoted.count('frisk.wait_buffer_ready') == expected, promoted
+    assert promoted.count('weft.wait_buffer_ready') == expected, promoted
     return promoted
 
 
@@ -21,11 +21,11 @@ def loop_fixture(end=32, limit=32, capacity=32, step=8):
         %limit = arith.constant {limit} : index
         %other = arith.constant -7.0 : f16
         affine.for %iv = 0 to {end} step {step} {{
-          %mask = frisk.mem_mask(%zero, %iv, %one, %limit) : tensor<1x8xi1>
-          %tile = frisk.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1x8xf16, 3>
-          %view = frisk.buffer_view %src[0, %iv], ranges = [1, 8]
+          %mask = weft.mem_mask(%zero, %iv, %one, %limit) : tensor<1x8xi1>
+          %tile = weft.alloc_buffer {{scope = "shared", alignment = 16}} -> memref<1x8xf16, 3>
+          %view = weft.buffer_view %src[0, %iv], ranges = [1, 8]
             : memref<1x{capacity}xf16, 1> -> memref<1x8xf16, 1>
-          frisk.copy %view to %tile [affine_map<() -> (2)>]
+          weft.copy %view to %tile [affine_map<() -> (2)>]
             mask %mask : tensor<1x8xi1> other %other
             : memref<1x8xf16, 1>, memref<1x8xf16, 3>
         }}
@@ -49,7 +49,7 @@ def runtime_loop_fixture():
           %k: memref<1x1x8x?xf16, 1>, %v: memref<1x1x?x8xf16, 1>,
           %o: memref<1x1x?x8xf16, 1>, %qLen: index, %kvLen: index)
           attributes {thread_num = 64 : i32,
-                      frisk.seq_len_args = array<i64: 4, 5, 5, 4>} {
+                      weft.seq_len_args = array<i64: 4, 5, 5, 4>} {
         %zero = arith.constant 0 : index
         %eight = arith.constant 8 : index
         %other = arith.constant -7.0 : f16
@@ -57,11 +57,11 @@ def runtime_loop_fixture():
         %positive = arith.maxsi %end, %zero : index
         %full = affine.apply affine_map<()[s0] -> ((s0 floordiv 8) * 8)>()[%positive]
         affine.for %iv = 0 to %full step 8 {
-          %mask = frisk.mem_mask(%iv, %zero, %kvLen, %eight) : tensor<8x8xi1>
-          %tile = frisk.alloc_buffer {scope = "shared", alignment = 16} -> memref<8x8xf16, 3>
-          %view = frisk.buffer_view %v[0, 0, %iv, 0], ranges = [8, 8]
+          %mask = weft.mem_mask(%iv, %zero, %kvLen, %eight) : tensor<8x8xi1>
+          %tile = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<8x8xf16, 3>
+          %view = weft.buffer_view %v[0, 0, %iv, 0], ranges = [8, 8]
             : memref<1x1x?x8xf16, 1> -> memref<8x8xf16, 1>
-          frisk.copy %view to %tile [affine_map<() -> (2)>]
+          weft.copy %view to %tile [affine_map<() -> (2)>]
             mask %mask : tensor<8x8xi1> other %other
             : memref<8x8xf16, 1>, memref<8x8xf16, 3>
         }
@@ -74,7 +74,7 @@ def main():
     # The nonzero fallback is irrelevant only if every lane is proven valid.
     full = fixture(limit=8).replace('memref<1x5xf16, 1>', 'memref<1x8xf16, 1>')
     check(full, 1)
-    assert 'frisk.async_copy_gm_to_shm' not in run(full, '--frisk-promote-gm-to-shm-async')
+    assert 'weft.async_copy_gm_to_shm' not in run(full, '--weft-promote-gm-to-shm-async')
     check(fixture(limit=8), 0)  # True logical mask but physical capacity is 5.
     check(full.replace('constant 8 : index', 'constant 7 : index'), 0)
     check(full.replace('constant 0 : index\n        %base_limit',
@@ -131,9 +131,9 @@ def main():
     check(runtime.replace('%v[0, 0, %iv, 0]', '%v[0, 0, %iv + 1, 0]'), 0)
     check(runtime.replace('-> (s0, s1)>', '-> (s0)>'), 0)
     check(runtime.replace('4, 5, 5, 4', '4, 5, 4, 4'), 0)
-    check(runtime.replace(',\n                      frisk.seq_len_args = array<i64: 4, 5, 5, 4>', ''), 0)
-    specialized_loop = run(dynamic_loop, '--frisk-specialize-block-io')
-    assert ' mask %' not in specialized_loop and 'frisk.full_tile_io' not in specialized_loop
+    check(runtime.replace(',\n                      weft.seq_len_args = array<i64: 4, 5, 5, 4>', ''), 0)
+    specialized_loop = run(dynamic_loop, '--weft-specialize-block-io')
+    assert ' mask %' not in specialized_loop and 'weft.full_tile_io' not in specialized_loop
     # Large expression arithmetic must not wrap into a bogus proof.
     overflow = full.replace('%limit = arith.addi %base_limit, %block : index',
         '%huge = arith.constant 9223372036854775807 : index\n'
@@ -143,56 +143,56 @@ def main():
     causal = (ROOT / 'blockIR_causal.mlir').read_text()
     check(causal, 3)
     causal_tiled = run(causal,
-        '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
-        '--frisk-reorder-workgroups=group-size=4 reverse=true query-axis=x head-axis=y',
-        '--frisk-specialize-block-io',
-        '--frisk-promote-gm-to-shm-async=assume-alignment=16')
-    assert causal_tiled.count('frisk.async_copy_gm_to_shm') == 6, causal_tiled
-    assert ' mask %' not in causal_tiled and 'frisk.full_tile_io' not in causal_tiled
-    assert 'frisk.mask starts' in causal_tiled  # Preserve the causal score mask.
+        '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
+        '--weft-reorder-workgroups=group-size=4 reverse=true query-axis=x head-axis=y',
+        '--weft-specialize-block-io',
+        '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    assert causal_tiled.count('weft.async_copy_gm_to_shm') == 6, causal_tiled
+    assert ' mask %' not in causal_tiled and 'weft.full_tile_io' not in causal_tiled
+    assert 'weft.mask starts' in causal_tiled  # Preserve the causal score mask.
 
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()
     promoted = check(source, 3)
     assert 'mask %' in promoted  # Output stores retain their own predicate.
     tiled = run(source,
-        '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
-        '--frisk-reorder-workgroups=group-size=32 query-axis=x head-axis=y',
-        '--frisk-promote-gm-to-shm-async=assume-alignment=16')
-    assert tiled.count('frisk.async_copy_gm_to_shm') == 6, tiled
-    specialized = run(source, '--frisk-specialize-block-io')
-    assert 'frisk.mem_mask' not in specialized and ' mask %' not in specialized
-    assert 'frisk.mask starts' not in specialized and 'scf.if' not in specialized
-    bypass_pass = '--frisk-specialize-block-io=bypass-zero-score-add=true'
+        '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
+        '--weft-reorder-workgroups=group-size=32 query-axis=x head-axis=y',
+        '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    assert tiled.count('weft.async_copy_gm_to_shm') == 6, tiled
+    specialized = run(source, '--weft-specialize-block-io')
+    assert 'weft.mem_mask' not in specialized and ' mask %' not in specialized
+    assert 'weft.mask starts' not in specialized and 'scf.if' not in specialized
+    bypass_pass = '--weft-specialize-block-io=bypass-zero-score-add=true'
     bypassed = run(source, bypass_pass)
-    assert bypassed.count('frisk.add ') == specialized.count('frisk.add ') - 1
+    assert bypassed.count('weft.add ') == specialized.count('weft.add ') - 1
     # An all-zero mask permits signed-zero changes only when requested.
-    assert run(source, '--frisk-specialize-block-io=bypass-zero-score-add=false') == specialized
+    assert run(source, '--weft-specialize-block-io=bypass-zero-score-add=false') == specialized
     protected = source.replace('attributes {', 'attributes {strictfp,', 1)
-    assert run(protected, bypass_pass).count('frisk.add ') == specialized.count('frisk.add ')
+    assert run(protected, bypass_pass).count('weft.add ') == specialized.count('weft.add ')
     # Nonzero score biases and real key tails must retain their addition.
     nonzero = source.replace('%score_zero = arith.constant 0.0 : f32',
                              '%score_zero = arith.constant 2.0 : f32')
     assert nonzero != source
-    assert run(nonzero, bypass_pass).count('frisk.add ') == specialized.count('frisk.add ')
+    assert run(nonzero, bypass_pass).count('weft.add ') == specialized.count('weft.add ')
     partial = source.replace('%mem_seq_len = arith.constant 4096 : index',
                              '%mem_seq_len = arith.constant 4095 : index')
     assert partial != source
-    assert 'frisk.mask starts' in run(partial, bypass_pass)
-    assert run(partial, bypass_pass).count('frisk.add ') == specialized.count('frisk.add ')
+    assert 'weft.mask starts' in run(partial, bypass_pass)
+    assert run(partial, bypass_pass).count('weft.add ') == specialized.count('weft.add ')
     # Repeated application must not nest tail branches or change predicates.
     dynamic = fixture(limit=7).replace('memref<1x5xf16, 1>', 'memref<1x8xf16, 1>')
-    split = run(dynamic, '--frisk-specialize-block-io')
-    assert split.count('frisk.full_tile_io') == 1, split
-    assert split.count('frisk.tail_copy') == 1, split
-    again = run(split, '--frisk-specialize-block-io')
-    assert again.count('frisk.full_tile_io') == 1
-    promoted = run(split, '--frisk-promote-gm-to-shm-async=assume-alignment=16')
-    assert promoted.count('frisk.async_copy_gm_to_shm') == 1
-    assert promoted.count('frisk.tail_copy') == 1
+    split = run(dynamic, '--weft-specialize-block-io')
+    assert split.count('weft.full_tile_io') == 1, split
+    assert split.count('weft.tail_copy') == 1, split
+    again = run(split, '--weft-specialize-block-io')
+    assert again.count('weft.full_tile_io') == 1
+    promoted = run(split, '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    assert promoted.count('weft.async_copy_gm_to_shm') == 1
+    assert promoted.count('weft.tail_copy') == 1
     # Execute both arms, preserving the nonzero fill and independent raw load.
-    lowered = run(split, '--convert-friskbase-to-thread',
+    lowered = run(split, '--convert-weftbase-to-thread',
         '--finalize-thread-tiling', '--canonicalize', '--cse',
-        '--lower-frisk-fragments', '--thread-ir-legalize', '--test-async-to-llvm')
+        '--lower-weft-fragments', '--thread-ir-legalize', '--test-async-to-llvm')
     proc = subprocess.run([str(TRANSLATE), '--mlir-to-llvmir'], input=lowered,
                           text=True, capture_output=True, check=True)
     zeros = np.zeros((1, 16), dtype=np.float16)

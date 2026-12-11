@@ -19,7 +19,7 @@ def fixture(chains=4, steps=3, dynamic=False, warp=False, distinct_packets=False
     for c in range(chains if distinct_packets else 1):
         for k in range(steps):
             packet = f'{c}_{k}' if distinct_packets else str(k)
-            lines += [f'%r{packet} = frisk.read_matrix_from_shm %sm[%i] {{m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64, offset = {(c*steps+k)*256} : i32}} : memref<4096xf16, 3> -> vector<4xi32>',
+            lines += [f'%r{packet} = weft.read_matrix_from_shm %sm[%i] {{m = 32 : i64, n = 16 : i64, element_bit_width = 16 : i64, offset = {(c*steps+k)*256} : i32}} : memref<4096xf16, 3> -> vector<4xi32>',
                       f'%v{packet} = vector.bitcast %r{packet} : vector<4xi32> to vector<8xf16>']
     for c in range(chains):
         for k in range(steps):
@@ -31,7 +31,7 @@ def fixture(chains=4, steps=3, dynamic=False, warp=False, distinct_packets=False
             prev = '%seed' if k == 0 else f'%s{c}_{k-1}'
             tag = f'test.id = "{c}:{k}"'
             if warp:
-                lines += [f'%s{c}_{k} = frisk.warp_mma_rr %a, %b{c}_{k}, {prev} {{inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", inst_constraints = "=v,v,v,0", {tag}}} : vector<4xf16>, vector<4xf16>, {vt} -> {vt}']
+                lines += [f'%s{c}_{k} = weft.warp_mma_rr %a, %b{c}_{k}, {prev} {{inst_name = "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", inst_constraints = "=v,v,v,0", {tag}}} : vector<4xf16>, vector<4xf16>, {vt} -> {vt}']
             else:
                 lines += [f'%s{c}_{k} = llvm.inline_asm has_side_effects convergent {{{tag}}} "v_mmac_f32_16x16x16_f16 $0, $1, $2, $3", "=v,v,v,0" %a, %b{c}_{k}, {prev} : (vector<4xf16>, vector<4xf16>, {vt}) -> {vt}']
             if c == 0 and k == 0:
@@ -55,7 +55,7 @@ def result_graph(text):
         definition = re.match(r'\s*(%[\w]+) = (.*)', line)
         if definition:
             name, body = definition.groups()
-            body = re.sub(r'frisk\.(?:(?:pv|qk)_interleave|mma_interleave) = \d+ : i32,? ?', '', body)
+            body = re.sub(r'weft\.(?:(?:pv|qk)_interleave|mma_interleave) = \d+ : i32,? ?', '', body)
             body = re.sub(r'%\w+', resolve, body)
             digest = hashlib.sha256(body.encode()).hexdigest()
             values[name] = digest
@@ -80,7 +80,7 @@ def main():
         return p.stdout if ok else p.stderr
 
     def transform(source, width=4):
-        return run(source, f'--frisk-thread-interleave-pv=width={width}')
+        return run(source, f'--weft-thread-interleave-pv=width={width}')
 
     def reject(source, width=4):
         assert transform(source, width) == run(source)
@@ -96,14 +96,14 @@ def main():
                 expected = [f'{c}:{k}' for group in range(0, 4, w)
                             for k in range(3) for c in range(group, group+w)]
                 assert ids(out) == expected, ids(out)
-                assert out.count('frisk.sched_barrier') == (24 if width else 0)
+                assert out.count('weft.sched_barrier') == (24 if width else 0)
                 # Real barriers retain their original MMAC ordinal.
                 assert len(ids(out.split('gpu.barrier')[0])) == 1
                 assert transform(out, width) == out, 'not idempotent'
                 # Canonicalization / CSE must retain guards and MMAC order.
                 cleaned = run(out, '--canonicalize', '--cse')
                 assert ids(cleaned) == expected
-                assert cleaned.count('frisk.sched_barrier') == (24 if width else 0)
+                assert cleaned.count('weft.sched_barrier') == (24 if width else 0)
                 cases += 1
 
     for chains in (4, 8, 16):
@@ -178,10 +178,10 @@ def main():
     reject(base.replace('%a, %b3_0, %seed', '%a, %b3_0, %s2_2'))
     cases += 1
     for width in (3, 8, -1):
-        run(base, f'--frisk-thread-interleave-pv=width={width}', ok=False)
+        run(base, f'--weft-thread-interleave-pv=width={width}', ok=False)
         cases += 1
     conflict = base.replace('module {', 'module {\nllvm.func @llvm.amdgcn.sched.barrier(i64)')
-    assert 'conflicting declaration' in run(conflict, '--frisk-thread-interleave-pv=width=4', ok=False)
+    assert 'conflicting declaration' in run(conflict, '--weft-thread-interleave-pv=width=4', ok=False)
     cases += 1
 
     # Export through production lowering; verify callsite effects, barrier count

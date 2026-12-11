@@ -6,7 +6,7 @@
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 namespace {
 #define GEN_PASS_DEF_APPROXIMATETHREADMATH
 #include "Conversion/ConvertToLLVM/Passes.h.inc"
@@ -82,4 +82,4 @@ class ApproximateThreadMathPass
 std::unique_ptr<Pass> createApproximateThreadMathPass() {
   return std::make_unique<ApproximateThreadMathPass>();
 }
-} // namespace mlir::frisk
+} // namespace mlir::weft

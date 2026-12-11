@@ -1,8 +1,8 @@
-#ifndef FRISK_ANALYSIS_INFERLOWERINFO_H
-#define FRISK_ANALYSIS_INFERLOWERINFO_H
+#ifndef WEFT_ANALYSIS_INFERLOWERINFO_H
+#define WEFT_ANALYSIS_INFERLOWERINFO_H
 
 #include "Analysis/HardwareSpecification.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AffineExpr.h"
@@ -18,12 +18,12 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
-#include "Dialect/Frisk/Utils/Utils.h"
+#include "Dialect/Weft/Utils/Utils.h"
 #include "mlir/Support/LLVM.h"
 
 struct HWSpecification;
 
-namespace mlir::frisk {
+namespace mlir::weft {
 
 #define TID  "threadIdx"
 
@@ -479,7 +479,7 @@ public:
   // 添加 lowerinfo（info中已经含有buffer）
   void addLowerInfo(mlir::Operation* op, LowerInfo info, bool isConflict=false);
   // 当添加 ConvertLayoutOp 进行layout转换时，将op 的arg 的lowerInfo链条断开，将其后的Layout作为 result ssa值的Layout信息
-  void updateLowerInfoForLayoutConvertOp(frisk::ConvertLayoutOp op, LowerInfo newInfo);
+  void updateLowerInfoForLayoutConvertOp(weft::ConvertLayoutOp op, LowerInfo newInfo);
 
   void conflictResolve();
   // 记录保留逻辑轴的传播边；广播轴和规约消去的轴不参与传播。

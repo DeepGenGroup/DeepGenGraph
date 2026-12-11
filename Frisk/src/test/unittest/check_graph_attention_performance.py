@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Graph attention: SSA rebase/layouts, dynamic IO scheduling and LLVM numerics.
 
-Build FriskGraphOpt/ThreadTilingTest first. --llvm accepts the noncausal example's
+Build WeftGraphOpt/ThreadTilingTest first. --llvm accepts the noncausal example's
 256-thread kernel (group-size=32, reverse=0). The delayed-DMA model checks values
 and readiness, not GPU timing or independently scheduled waves.
 """
@@ -13,8 +13,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[4]
 BUILD = ROOT / 'Frisk/build/src'
-LAZY = '--frisk-block-lazy-softmax-base'
-SPECIALIZE = '--frisk-specialize-block-io=bypass-zero-score-add=true'
+LAZY = '--weft-block-lazy-softmax-base'
+SPECIALIZE = '--weft-specialize-block-io=bypass-zero-score-add=true'
 
 
 def run(tool, source, *passes):
@@ -25,7 +25,7 @@ def run(tool, source, *passes):
 
 
 def contracts():
-    source = (ROOT / 'Frisk/src/test/frisk_graph_causal_dynshape.mlir').read_text()
+    source = (ROOT / 'Frisk/src/test/weft_graph_causal_dynshape.mlir').read_text()
     source = source.replace('to min affine_map<()[s0, s1, s2] -> (s0 * 128 + 128, s1, s2)>()[%bx, %qLen, %kvLen]',
                             'to affine_map<(d0) -> (d0)>(%kvLen)')
     source = source.replace('        %next_q = arith.addi %qi, %c1 : index\n'
@@ -33,23 +33,23 @@ def contracts():
     source = source.replace('        %masked = arith.ori %future, %tail : i1\n', '')
     source = source.replace('scf.if %masked', 'scf.if %tail')
     tool = BUILD / 'test/ThreadTilingTest'
-    block, _ = run(BUILD / 'test/FriskGraphOpt', source, '--cse', '--lower-frisk-graph')
-    tiled, _ = run(tool, block, '--frisk-op-fuse=allow-reassociation=true',
-                   '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true')
+    block, _ = run(BUILD / 'test/WeftGraphOpt', source, '--cse', '--lower-weft-graph')
+    tiled, _ = run(tool, block, '--weft-op-fuse=allow-reassociation=true',
+                   '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true')
     optimized, log = run(tool, tiled, LAZY)
     assert 'scaled-state=5' in log, log
-    assert 'frisk.lazy_softmax_base' in optimized
+    assert 'weft.lazy_softmax_base' in optimized
     assert 'Whole softmax NaN elimination: row-max=1' in log, log
-    assert 'frisk.nan_propagate' not in optimized
+    assert 'weft.nan_propagate' not in optimized
     preserved, preserved_log = run(tool, tiled, LAZY + '=eliminate-nan-guards=false')
-    assert preserved.count('frisk.nan_propagate') == 1
+    assert preserved.count('weft.nan_propagate') == 1
     assert 'Whole softmax NaN elimination:' not in preserved_log
     assert run(tool, optimized, LAZY)[0] == run(tool, optimized)[0]
 
     # A whole-softmax proof cannot tolerate observers of intermediate weights
     # (including after f32 -> f16 conversion) or unnormalized PV products.
-    for pattern in (r'(%\w+) = frisk.cast .*? -> (memref<128x128xf16[^>]*>)',
-                    r'(%\w+) = frisk.gemm\(.*? -> (memref<128x32xf32[^>]*>)'):
+    for pattern in (r'(%\w+) = weft.cast .*? -> (memref<128x128xf16[^>]*>)',
+                    r'(%\w+) = weft.gemm\(.*? -> (memref<128x32xf32[^>]*>)'):
         observations = list(re.finditer(pattern, tiled))
         assert observations, pattern
         observed = observations[-1]
@@ -58,18 +58,18 @@ def contracts():
                               f'\nfunc.call @observe({observed[1]}) : ({observed[2]}) -> ()', 1)
         rejected, rejected_log = run(tool, extra, LAZY)
         assert 'scaled-state=' not in rejected_log and 'Whole softmax NaN elimination:' not in rejected_log
-        assert rejected.count('frisk.nan_propagate') == tiled.count('frisk.nan_propagate')
+        assert rejected.count('weft.nan_propagate') == tiled.count('weft.nan_propagate')
     for attr in ('strictfp', 'llvm.optnone'):
         protected = tiled.replace('thread_num = 256 : i32', f'thread_num = 256 : i32, {attr}')
         assert protected != tiled
         rejected, rejected_log = run(tool, protected, LAZY)
         assert 'Whole softmax NaN elimination:' not in rejected_log
-        assert rejected.count('frisk.nan_propagate') == tiled.count('frisk.nan_propagate')
-    unnormalized = tiled.replace('frisk.div', 'frisk.add')
+        assert rejected.count('weft.nan_propagate') == tiled.count('weft.nan_propagate')
+    unnormalized = tiled.replace('weft.div', 'weft.add')
     assert unnormalized != tiled
     rejected, rejected_log = run(tool, unnormalized, LAZY)
     assert 'Whole softmax NaN elimination:' not in rejected_log
-    assert rejected.count('frisk.nan_propagate') == tiled.count('frisk.nan_propagate')
+    assert rejected.count('weft.nan_propagate') == tiled.count('weft.nan_propagate')
     print('PASS whole-softmax NaN proof, opt-out, intermediate observers, '
           'normalization requirement and protected functions', flush=True)
 
@@ -86,11 +86,11 @@ def contracts():
                 tiled.replace('module {', 'module {\nfunc.func private @observe(vector<128x1xf32>)')
                      .replace(line, f'      func.call @observe({operands[-1]}) : (vector<128x1xf32>) -> ()\n{line}')]:
         rejected, log = run(tool, bad, LAZY)
-        assert 'scaled-state=' not in log and 'frisk.lazy_softmax_base' not in rejected, log
+        assert 'scaled-state=' not in log and 'weft.lazy_softmax_base' not in rejected, log
     # Existing mutable-carrier BlockIR must continue to match.
     legacy, log = run(tool, (ROOT / 'blockIR_noncausal.mlir').read_text(),
-                      '--frisk-op-fuse=allow-reassociation=true',
-                      '--frisk-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', LAZY)
+                      '--weft-op-fuse=allow-reassociation=true',
+                      '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', LAZY)
     assert 'scaled-state=5' in log, log
     print('PASS SSA/legacy lazy rebase, swapped states, escaped maximum and idempotence', flush=True)
 
@@ -99,11 +99,11 @@ def contracts():
             r'(%\w+) = scf.if (%\w+) -> \(f32\) \{\s*scf.yield (%\w+) : f32\s*'
             r'} else \{\s*scf.yield (%\w+) : f32\s*}',
             r'\1 = arith.select \2, \3, \4 : f32', optimized))]:
-        peeled, _ = run(tool, text, '--frisk-peel-masked-loop-tails')
+        peeled, _ = run(tool, text, '--weft-peel-masked-loop-tails')
         cleared, log = run(tool, peeled, SPECIALIZE)
         assert 'score-masks-folded=1' in log and 'zero-score-adds-bypassed=1' in log, log
         assert 'Incomplete tile IO: 5 full-copy alternatives proven unreachable' in log, log
-        assert cleared.count('frisk.mask starts') == 1, 'tail mask must survive'
+        assert cleared.count('weft.mask starts') == 1, 'tail mask must survive'
         unchanged, log = run(tool, text, SPECIALIZE)
         assert 'score-masks-folded=0' in log, 'unpeeled dynamic loop is not complete'
         # A score limit unrelated to the KV loop cannot use the IO proof.
@@ -111,7 +111,7 @@ def contracts():
         assert wrong_limit != peeled
         _, log = run(tool, wrong_limit, SPECIALIZE)
         assert 'score-masks-folded=0' in log, log
-        _, log = run(tool, peeled, '--frisk-specialize-block-io=bypass-zero-score-add=false')
+        _, log = run(tool, peeled, '--weft-specialize-block-io=bypass-zero-score-add=false')
         assert 'score-masks-folded=1' in log and 'zero-score-adds-bypassed=0' in log, log
         print(f'PASS {name} complete-key mask, tail/unrelated-length rejection and strict +0', flush=True)
 
@@ -120,7 +120,7 @@ def contracts():
     effectful = optimized.replace('scf.yield %cst_1 : f32',
                                  'gpu.barrier\n          scf.yield %cst_1 : f32')
     assert effectful != optimized
-    _, log = run(tool, effectful, '--frisk-peel-masked-loop-tails', SPECIALIZE)
+    _, log = run(tool, effectful, '--weft-peel-masked-loop-tails', SPECIALIZE)
     assert 'score-masks-folded=0' in log, log
     print('PASS effectful mask is not discarded', flush=True)
 

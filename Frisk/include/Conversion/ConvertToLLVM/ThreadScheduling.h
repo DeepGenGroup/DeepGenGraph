@@ -5,7 +5,7 @@
 
 namespace mlir {
 class Pass;
-namespace frisk {
+namespace weft {
 struct MMAChainInterleaveOptions {
   unsigned width = 0;
   int guardGroup = 2;
@@ -22,6 +22,6 @@ std::unique_ptr<Pass> createThreadInterleaveMMAChainsPass(
 std::unique_ptr<Pass> createThreadPrefetchPairedLDSPass(
     const PairedLDSPrefetchOptions &options = {});
 void registerLegacyThreadSchedulingPipelines();
-} // namespace frisk
+} // namespace weft
 } // namespace mlir
 #endif

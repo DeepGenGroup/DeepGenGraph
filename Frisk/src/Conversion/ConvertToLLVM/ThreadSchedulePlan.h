@@ -3,12 +3,12 @@
 #include "ThreadScheduleUtils.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
-namespace mlir::frisk::thread_schedule {
-inline constexpr StringLiteral MMAInterleaveMarker = "frisk.mma_interleave";
-inline constexpr StringLiteral LDSPairMarker = "frisk.lds_pair";
+namespace mlir::weft::thread_schedule {
+inline constexpr StringLiteral MMAInterleaveMarker = "weft.mma_interleave";
+inline constexpr StringLiteral LDSPairMarker = "weft.lds_pair";
 inline bool protectedLDSPair(Operation *op) {
-  return op->hasAttr(LDSPairMarker) || op->hasAttr("frisk.k_lds_pair") ||
-         op->hasAttr("frisk.k_tail_pair");
+  return op->hasAttr(LDSPairMarker) || op->hasAttr("weft.k_lds_pair") ||
+         op->hasAttr("weft.k_tail_pair");
 }
 // Clients prove effects, readiness, participation and budgets. This final
 // check covers membership and SSA availability in a contiguous window.
@@ -46,5 +46,5 @@ struct LocalSchedulePlan {
     for (Operation *op : order) op->moveBefore(end);
   }
 };
-} // namespace mlir::frisk::thread_schedule
+} // namespace mlir::weft::thread_schedule
 #endif

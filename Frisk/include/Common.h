@@ -1,10 +1,10 @@
-#ifndef FRISK_COMMON_H
-#define FRISK_COMMON_H
+#ifndef WEFT_COMMON_H
+#define WEFT_COMMON_H
 
 #include "Dialect/Deepgengraph/IR/DeepgengraphDialect.h"
 #include "Dialect/DeepgengraphTriton/IR/DeepgengraphTritonDialect.h"
-#include "Dialect/Frisk/IR/FriskDialect.h"
-#include "Dialect/Frisk/Transforms/Passes.h"
+#include "Dialect/Weft/IR/WeftDialect.h"
+#include "Dialect/Weft/Transforms/Passes.h"
 #include "mlir/Analysis/FlatLinearValueConstraints.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -53,14 +53,14 @@
 #include "mlir/InitAllPasses.h"
 
 #include "Analysis/ThreadAnalysis.h"
-#include "Conversion/FriskToBase/Passes.h"
+#include "Conversion/WeftToBase/Passes.h"
 #include "Analysis/LowerInfo.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
 
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 
-namespace mlir::frisk {
+namespace mlir::weft {
 enum class Target : int32_t { ROCm = 1, CUDA = 2 };
 
 struct TargetInfo {
@@ -82,4 +82,4 @@ void AppendNameToLoc( mlir::Operation* targetOp);
 
 } // namespace mlir::firsk
 
-#endif  // FRISK_COMMON_H
+#endif  // WEFT_COMMON_H
