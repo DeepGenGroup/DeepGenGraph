@@ -1,4 +1,0 @@
-add_subdirectory(Deepgengraph)
-add_subdirectory(DeepgengraphTriton)
-add_subdirectory(Weft)
-add_subdirectory(WeftGraph)
