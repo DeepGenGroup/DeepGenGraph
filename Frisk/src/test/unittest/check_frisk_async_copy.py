@@ -212,6 +212,18 @@ def main():
         assert widths and set(map(int, widths)) == {expected}, widths
         execute_copy(ir, rows, cols, 16, strides, offset)
     print('PASS automatic DMA width: 16B packets, padded rows/view origins, alignment and partial-wave fallback')
+    # A dynamic pitch is usable only under an explicit stride-alignment
+    # contract. Packets must not cross rows or vary a dynamic-stride axis.
+    dynamic = fixture('64x32', 'i16', ', strided<[?, 1]>', 16)
+    assert 'rocdl.global.load.async.lds' not in lower(dynamic, '--frisk-lower-async-copy')
+    guarded = dynamic.replace('alignment = 16 : i64',
+        'alignment = 16 : i64, frisk.dynamic_stride_alignment = 16 : i64')
+    assert 'rocdl.global.load.async.lds' in lower(guarded, '--frisk-lower-async-copy')
+    for unsafe in (guarded.replace('64x32', '64x31'),
+                   guarded.replace('strided<[?, 1]>', 'strided<[1, ?]>'),
+                   guarded.replace('dynamic_stride_alignment = 16', 'dynamic_stride_alignment = 2')):
+        assert 'rocdl.global.load.async.lds' not in lower(unsafe, '--frisk-lower-async-copy')
+    print('PASS dynamic pitch: guarded alignment, row/packet boundaries and transpose rejection')
     for mode in (True, False):
         execute_copy(llvm_ir(fixture('3x130', 'i16'), mode), 3, 130, 16)
         execute_copy(llvm_ir(fixture('3x130', 'i16', ', strided<[134, 1], offset: 4>'), mode),
@@ -253,7 +265,7 @@ def main():
     dynamic_view = view.replace('@view(%src:', '@view(%row: index, %src:').replace('%src[1, 4]', '%src[%row, 4]')
     dynamic_final = lower(dynamic_view, '--finalize-thread-tiling', '--test-async-to-llvm')
     assert 'unrealized_conversion_cast' not in dynamic_final and 'memref.subview' not in dynamic_final
-    pipeline = (HERE / 'test_frisk_async_pipeline.mlir').read_text()
+    pipeline = (HERE.parent / 'test_frisk_async_pipeline.mlir').read_text()
     hybrid = lower(pipeline, '--convert-friskbase-to-thread=async-direct-only=true matrix-loads=false')
     # The joint planner can choose a direct layout for both buffers; the
     # old source-axis heuristic no longer forces the second copy synchronous.

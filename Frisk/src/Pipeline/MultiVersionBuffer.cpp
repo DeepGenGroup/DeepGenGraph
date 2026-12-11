@@ -157,7 +157,7 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
 static void planCrossIterationStorage(func::FuncOp kernel, Operation *loop) {
   using namespace frisk;
   using namespace pipeline;
-  if (hasAnyScheduleAttr(loop) || loop->hasAttr(loopPipelineHintAttr) ||
+  if (hasAnyScheduleAttr(loop) || hasLoopPipelineHint(loop) ||
       loop->hasAttr(loopBufferSlotsAttr)) return;
   Block *body;
   Value iv;

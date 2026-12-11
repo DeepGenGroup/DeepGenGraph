@@ -68,6 +68,44 @@ its legacy ABI path. Attention-specific tuning/DMA optimizations can still
 require their own layouts and bindings; the general ABI does not imply that
 every backend optimization supports every kernel.
 
+## User-authored loop attributes
+
+Set optimization hints on the loop in the DSL; no MLIR API calls or generated-IR
+edits are needed:
+
+```python
+with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
+                   attrs={"frisk.pipeline_opt": 2,
+                          "frisk.buffer_slots": 2}) as loop:
+    # Load tiles, compute, and yield the next accumulator as usual.
+    ...
+```
+
+`attrs` accepts a literal dictionary or a module-level dictionary of compile-time
+values. Keys must be dialect-qualified names. Values may be signed i64 integers,
+booleans, strings, integer lists/tuples (dense i64 arrays), or `None` (a unit
+marker). Runtime SSA values and dictionary expansion are rejected. Attributes
+are emitted on that `affine.for` and preserved by GraphIR-to-BlockIR lowering;
+omitting `attrs` adds no optimization hint.
+
+`frisk.pipeline_opt = N` opts into the existing MultiVersionBuffer/AutoPipeline
+analysis with N stages and a default prefetch distance of N-1. N must be a
+positive integer; 1 disables this automatic loop pipeline, and `None` requests
+the default two stages. `frisk.buffer_slots` optionally specifies independent
+storage capacity, which must exceed a positive prefetch distance. The legacy
+`frisk.pipeline_hint` spelling remains supported, but cannot be combined with
+`frisk.pipeline_opt` on one loop. Boolean values are not stage counts.
+
+Hints authorize analysis, not unsafe transformations: unsupported copies,
+control flow, aliases or dependencies keep their serial implementation.
+For dynamic GEMM, the compiler peels the K tail at runtime and versions the
+full-tile loop on invariant M/N bounds and DMA alignment. The eligible branch
+uses A/B double buffering; boundary blocks and unaligned pitches retain checked
+copies, and the K tail consumes the main loop's accumulator. The user does not
+need to compute `full_k`/`tail_k` or attach attributes through MLIR APIs.
+This opt-in path does not require `pipeline=1`,
+which selects the separate explicit `pipeline.stage/order` scheduler.
+
 ## Compile locally, launch on a separate GPU machine
 
 All four attention examples support `--stage compile` on a CPU host. To also

@@ -354,6 +354,14 @@ bool isBlockUniform(Value value, Block *entry) {
   Operation *op = value.getDefiningOp();
   if (!op)
     return false;
+  // Descriptor metadata of a kernel argument is identical across the block.
+  if (isa<memref::DimOp, memref::ExtractStridedMetadataOp,
+          memref::ExtractAlignedPointerAsIndexOp>(op)) {
+    auto source = dyn_cast<BlockArgument>(op->getOperand(0));
+    return source && source.getOwner() == entry &&
+        llvm::all_of(op->getOperands().drop_front(),
+                     [&](Value input) { return isBlockUniform(input, entry); });
+  }
   if (op->hasTrait<OpTrait::ConstantLike>() ||
       isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op))
     return true;
@@ -367,11 +375,13 @@ bool isBlockUniform(Value value, Block *entry) {
 
 // 循环边界 uniform，且所有外层也是集合循环。只有这样所有线程才执行相同次数的 barrier。
 bool isCollectiveLoop(Operation *op, Block *entry) {
-  if (!getLoopBody(op))
+  if (!getLoopBody(op) && !isa<scf::IfOp>(op))
     return false;
   if (op->getBlock() != entry &&
       !isCollectiveLoop(op->getParentOp(), entry))
-    return false; // Never enter a conditional or unsupported region.
+    return false;
+  if (auto branch = dyn_cast<scf::IfOp>(op))
+    return isBlockUniform(branch.getCondition(), entry);
   if (auto loop = dyn_cast<scf::ForOp>(op))
     return isBlockUniform(loop.getLowerBound(), entry) &&
            isBlockUniform(loop.getUpperBound(), entry) &&

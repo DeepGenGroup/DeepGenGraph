@@ -38,7 +38,7 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
   if (!sourceMap && mapAttr) sourceMap = mapAttr.getValue();
   if (dst.getNumElements() > (1 << 20) ||
       llvm::any_of(srcStrides, [](int64_t s) {
-        return ShapedType::isDynamic(s) || s <= 0;
+        return !ShapedType::isDynamic(s) && s <= 0;
       })) return 0;
   if (!sourceMap) {
     SmallVector<AffineExpr> coords(src.getRank());
@@ -52,9 +52,42 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
   if (sourceMap.getNumDims() != 1 || sourceMap.getNumSymbols() ||
       sourceMap.getNumResults() != unsigned(src.getRank())) return 0;
   auto address = getAffineConstantExpr(0, op.getContext());
+  SmallVector<unsigned> dynamicAxes;
   for (unsigned dim = 0; dim < unsigned(src.getRank()); ++dim)
-    address = address + sourceMap.getResult(dim) * srcStrides[dim];
+    if (ShapedType::isDynamic(srcStrides[dim])) dynamicAxes.push_back(dim);
+    else address = address + sourceMap.getResult(dim) * srcStrides[dim];
   auto offsets = AffineMap::get(1, 0, address);
+  if (!dynamicAxes.empty()) {
+    // A guarded contract supplies only stride alignment, never a fake static
+    // pitch. Unknown-stride coordinates must remain constant within EVERY
+    // packet; the known-stride contribution must be contiguous and aligned.
+    auto contract = op->getAttrOfType<IntegerAttr>("frisk.dynamic_stride_alignment");
+    if (!contract || contract.getInt() <= 0) return 0;
+    unsigned best = 0;
+    for (const auto &dma : hw->dataCopyInfo.dmaTransfers) {
+      unsigned bytes = dma.bytesPerLane;
+      if (bytes <= best || (requestedBytes && bytes != requestedBytes) ||
+          !dma.alignmentBytes || contract.getInt() % dma.alignmentBytes ||
+          bytes % (bits / 8)) continue;
+      int64_t elements = bytes * 8 / bits;
+      if (!requestedBytes && bytes > 4 &&
+          dst.getNumElements() % (hw->getWarpsize() * elements)) continue;
+      if (!frisk::ShmDataIODesc::selectDMATransferBytes(
+              *hw, offsets, dst.getNumElements(), bits / 8, op.getAlignment(), bytes))
+        continue;
+      bool legal = true;
+      for (int64_t base = 0; base < dst.getNumElements() && legal; base += elements) {
+        auto start = sourceMap.compose({base});
+        for (int64_t lane = 1; lane < elements && legal; ++lane) {
+          auto next = sourceMap.compose({base + lane});
+          for (unsigned axis : dynamicAxes)
+            if (start[axis] != next[axis]) { legal = false; break; }
+        }
+      }
+      if (legal) best = bytes;
+    }
+    return best;
+  }
   unsigned bytes = frisk::ShmDataIODesc::selectDMATransferBytes(
       *hw, offsets, dst.getNumElements(), bits / 8, op.getAlignment(), requestedBytes);
   // Automatic wide DMA uses complete waves, including the final round. This

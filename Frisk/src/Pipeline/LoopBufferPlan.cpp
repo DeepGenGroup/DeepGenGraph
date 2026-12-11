@@ -155,6 +155,8 @@ bool LoopBufferPlan::analyze() {
       if (async->hasAttr("frisk.source_map"))
         return reject("run automatic pipelining before physical packing");
     } else if (auto copy = dyn_cast<frisk::CopyOp>(op)) {
+      if (copy.getMask())
+        return reject("masked transfer requires full-tile specialization before prefetch");
       source = copy.getSrc();
       destination = copy.getDst();
       auto map = copy.getOffsetMap();
@@ -284,8 +286,11 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
         alignment = 1;
       if (auto attr = transfer.op->getAttrOfType<IntegerAttr>("alignment"))
         alignment = attr.getInt();
-      tasks.push_back(b.create<frisk::AsyncCopyGmToShmOp>(
-          transfer.op->getLoc(), source, slots[i], alignment).getToken());
+      auto issue = b.create<frisk::AsyncCopyGmToShmOp>(
+          transfer.op->getLoc(), source, slots[i], alignment);
+      if (Attribute strideAlignment = transfer.op->getAttr("frisk.dynamic_stride_alignment"))
+        issue->setAttr("frisk.dynamic_stride_alignment", strideAlignment);
+      tasks.push_back(issue.getToken());
     }
   }
   return tasks;
@@ -338,7 +343,8 @@ void LoopBufferPlan::buildPrefetchLoop() {
       loop.getUpperBoundOperands(), loop.getUpperBoundMap(),
       loop.getStepAsInt(), inits);
   for (NamedAttribute attr : loop->getDiscardableAttrs())
-    if (attr.getName() != pipeline::loopPipelineHintAttr &&
+    if (attr.getName() != pipeline::loopPipelineOptAttr &&
+        attr.getName() != pipeline::loopPipelineHintAttr &&
         attr.getName() != pipeline::loopBufferSlotsAttr &&
         attr.getName() != pipeline::bufferVersionedAttr)
       steady->setAttr(attr.getName(), attr.getValue());
@@ -425,7 +431,18 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
   function.walk<WalkOrder::PostOrder>([&](Operation *op) {
     if (op->hasAttr("pipeline.scheduled") ||
         (!schedule && op->hasAttr(bufferVersionedAttr))) return;
-    auto hint = op->getAttr(loopPipelineHintAttr);
+    auto hint = op->getAttr(loopPipelineOptAttr);
+    StringRef hintName = loopPipelineOptAttr;
+    auto legacyHint = op->getAttr(loopPipelineHintAttr);
+    if (hint && legacyHint) {
+      op->emitError("use only one of frisk.pipeline_opt and frisk.pipeline_hint");
+      invalid = true;
+      return;
+    }
+    if (!hint) {
+      hint = legacyHint;
+      hintName = loopPipelineHintAttr;
+    }
     auto storage = op->getAttr(loopBufferSlotsAttr);
     if (!hint && !storage) return;
     auto positive = [&](Attribute attr, StringRef name, int64_t &value,
@@ -449,7 +466,7 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
       return true;
     };
     int64_t stages = 1, slots = 1;
-    if (hint && !positive(hint, loopPipelineHintAttr, stages, true)) return;
+    if (hint && !positive(hint, hintName, stages, true)) return;
     slots = stages;
     if (storage && !positive(storage, loopBufferSlotsAttr, slots, false)) return;
     if (stages == 1 && !storage) return; // Legacy hint=1 remains disabled.

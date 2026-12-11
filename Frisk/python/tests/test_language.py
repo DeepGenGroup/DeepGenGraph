@@ -12,6 +12,7 @@ import frisk.language as fr
 
 ROOT = Path(__file__).resolve().parents[3]
 TOOL = ROOT / "Frisk/build/src/test/FriskGraphOpt"
+PIPELINE_TOOL = ROOT / "Frisk/build/src/test/ThreadTilingTest"
 
 
 class LanguageTests(unittest.TestCase):
@@ -230,6 +231,107 @@ class LanguageTests(unittest.TestCase):
         self.assertIn("floordiv 128", text)
         self.assertIn(" to min affine_map<", text)
         self.assertIn(" = 128 to 256", text)
+
+    def test_loop_attributes_survive_graph_lowering(self):
+        module = self.compile('''
+            STAGES = 2
+            INNER_ATTRS = {"frisk.loopUnrollFull": True, "frisk.test_marker": None}
+            @kernel_global()
+            def test(N: fr.index):
+                init = fr.zeros((2, 3), fr.f32)
+                with fr.affine_for(0, N, iter_args=(init,), attrs={
+                        "frisk.pipeline_opt": STAGES,
+                        "frisk.buffer_slots": 3,
+                        "frisk.test_label": 'a"b',
+                        "frisk.test_order": [0, 1]}) as outer:
+                    with fr.affine_for(0, 2, attrs=INNER_ATTRS) as inner:
+                        pass
+                    fr.yield_(fr.add(outer.iter_args[0], 1.0))
+        ''')
+        texts = [module.text]
+        if TOOL.is_file():
+            result = subprocess.run([str(TOOL), "--lower-frisk-graph", "--verify-each"],
+                                    input=module.text, text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            texts.append(result.stdout)
+        for text in texts:
+            for attribute in ("frisk.pipeline_opt = 2 : i64", "frisk.buffer_slots = 3 : i64",
+                              "frisk.loopUnrollFull = true", "frisk.test_marker",
+                              'frisk.test_label = "a\\22b"',
+                              "frisk.test_order = array<i64: 0, 1>"):
+                self.assertIn(attribute, text)
+            self.assertEqual(text.count("frisk.pipeline_opt ="), 1)
+
+    @unittest.skipUnless(TOOL.is_file() and PIPELINE_TOOL.is_file(), "build GraphIR and pipeline tools")
+    def test_loop_pipeline_opt_reaches_backend(self):
+        graph = self.compile('''
+            @kernel_global()
+            def test(A: fr.global_mem((16, 64), fr.f16),
+                     B: fr.global_mem((64, 16), fr.f16)):
+                initial = fr.zeros((16, 16), fr.f32)
+                with fr.affine_for(0, 64, step=16, iter_args=(initial,),
+                                   attrs={"frisk.pipeline_opt": 2}) as loop:
+                    a = fr.load(A, starts=(0, loop.iv), shape=(16, 16))
+                    b = fr.load(B, starts=(loop.iv, 0), shape=(16, 16))
+                    fr.yield_(fr.gemm(a, b, loop.iter_args[0]))
+        ''')
+        block = subprocess.run([str(TOOL), "--lower-frisk-graph", "--verify-each"],
+                               input=graph.text, text=True, capture_output=True, timeout=60)
+        self.assertEqual(block.returncode, 0, block.stderr)
+        result = subprocess.run([str(PIPELINE_TOOL), "--frisk-multiversion-buffer",
+                                 "--frisk-auto-pipeline", "--verify-each"],
+                                input=block.stdout, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pipeline.scheduled", result.stdout)
+        self.assertIn("pipeline.slots = 2 : i64", result.stdout)
+        self.assertEqual(result.stdout.count("frisk.alloc_buffer"), 4)
+        self.assertNotIn("frisk.pipeline_opt", result.stdout)
+
+    def test_loop_unit_hint_and_no_implicit_hint(self):
+        for attrs, expected in (("None", None), ("{}", None),
+                                ('{"frisk.pipeline_opt": None}', "frisk.pipeline_opt}"),
+                                ('{"frisk.pipeline_opt": 1}', "frisk.pipeline_opt = 1 : i64")):
+            with self.subTest(attrs=attrs):
+                text = self.compile(f'''
+                    @kernel_global()
+                    def test(N: fr.index):
+                        with fr.affine_for(0, N, attrs={attrs}) as loop:
+                            pass
+                ''').text
+                if expected is None:
+                    self.assertNotIn("frisk.pipeline_opt", text)
+                else:
+                    self.assertIn(expected, text)
+
+    def test_invalid_loop_attributes(self):
+        cases = [
+            ('{"frisk.pipeline_opt": N}', "positive i64"),
+            ('{"frisk.pipeline_opt": True}', "positive i64"),
+            ('{"frisk.pipeline_opt": 0}', "positive i64"),
+            ('{"frisk.pipeline_opt": -1}', "positive i64"),
+            ('{"frisk.pipeline_opt": 9223372036854775808}', "positive i64"),
+            ('{"frisk.buffer_slots": None}', "positive i64"),
+            ('{"frisk.pipeline_opt": 2, "frisk.pipeline_hint": 2}', "only one"),
+            ('{"frisk.pipeline_opt": 2, "frisk.pipeline_opt": 3}', "duplicate"),
+            ('{1: 2}', "names must be strings"),
+            ('{"pipeline_opt": 2}', "dialect-qualified"),
+            ('{"frisk.bad} return": 2}', "dialect-qualified"),
+            ('{"frisk.test": N}', "compile-time"),
+            ('{"frisk.test": [N]}', "compile-time"),
+            ('{"frisk.test": 9223372036854775808}', "compile-time"),
+            ('{**{}}', "dictionary expansion"),
+            ('[]', "compile-time dictionary"),
+        ]
+        for attrs, message in cases:
+            with self.subTest(attrs=attrs):
+                kernel = self.kernel(f'''
+                    @kernel_global()
+                    def test(N: fr.index):
+                        with fr.affine_for(0, N, attrs={attrs}) as loop:
+                            pass
+                ''')
+                with self.assertRaisesRegex(fr.CompileError, message):
+                    fr.compile(kernel, verify=False)
 
     def test_mask_uses_global_indices_and_scf_if(self):
         text = self.compile("""

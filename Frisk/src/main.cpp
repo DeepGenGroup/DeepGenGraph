@@ -1102,10 +1102,15 @@ int readDeepgenGraphIRAndConvertToFriskPipeline(int argc, char ** argv) {
   if (!attention)
     attention = src->lookupSymbol<deepgengraph::KernelOp>("Attn_p2").getOperation();
   SmallVector<uint64_t> dynamicDMABytesPerSeq;
-  if (dmaExport == "asm128") {
-    auto function = src->lookupSymbol<func::FuncOp>("Attn");
-    if (!function) function = src->lookupSymbol<func::FuncOp>("Attn_p2");
-    bool dynamicABI = function && function->hasAttr("frisk.seq_len_args");
+  // DSL kernels carry their own validated bare-pointer signature. Dynamic
+  // allocations use packet-address guards at buffer-DMA export; they do not
+  // need the legacy attention Q/K/V/O,qLen,kvLen ABI.
+  bool hasKernelSignature = llvm::any_of(src->getOps<func::FuncOp>(),
+      [](func::FuncOp function) { return function->hasAttr("frisk.kernel_signature"); });
+  auto function = src->lookupSymbol<func::FuncOp>("Attn");
+  if (!function) function = src->lookupSymbol<func::FuncOp>("Attn_p2");
+  bool dynamicABI = function && function->hasAttr("frisk.seq_len_args");
+  if (dmaExport == "asm128" && (!hasKernelSignature || dynamicABI)) {
     auto boundsOwner = dyn_cast_or_null<FunctionOpInterface>(
         !dynamicABI && attention ? attention : function.getOperation());
     if (!boundsOwner || boundsOwner.getNumArguments() < 3) {

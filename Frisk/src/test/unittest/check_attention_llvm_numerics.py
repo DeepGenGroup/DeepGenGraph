@@ -18,7 +18,8 @@ from check_gemm_pv_addresses import split_args
 
 class LLVMWorkgroupModel:
 
-    def __init__(self, text, q, k, v, threads=256, head=0, block=0, scalar_args=()):
+    def __init__(self, text, q, k, v, threads=256, head=0, block=0, scalar_args=(),
+                 buffers=None, output_buffer=3):
         self.t = threads
         self.head = head
         self.block = block
@@ -36,13 +37,15 @@ class LLVMWorkgroupModel:
             end += 1
         arguments = split_args(header[start + 1:end - 1])
         names = [re.search(r'(%[\w.]+)$', arg)[1] for arg in arguments]
-        assert len(names) == 4 + len(scalar_args), 'kernel ABI does not match model inputs'
+        buffers = [q, k, v, np.full_like(q, np.nan)] if buffers is None else buffers
+        self.output_address = (output_buffer + 1) << 32
+        assert len(names) == len(buffers) + len(scalar_args), 'kernel ABI does not match model inputs'
         numeric = [int(name[1:]) for name in names if name[1:].isdigit()]
         self.entry = str(max(numeric, default=-1) + 1)
-        for i, x in enumerate([q, k, v, np.full_like(q, np.nan)]):
+        for i, x in enumerate(buffers):
             self.mem[i + 1 << 32] = x.ravel()
             self.values[names[i]] = np.full(threads, i + 1 << 32, dtype=np.int64)
-        for name, value in zip(names[4:], scalar_args):
+        for name, value in zip(names[len(buffers):], scalar_args):
             self.values[name] = np.full(threads, value, dtype=np.int64)
         storages = re.findall(r'^(@[\w.]+) = .*addrspace\(3\) global (\[.*\]) (?:undef|zeroinitializer)', text, re.M)
         assert storages, 'expected explicit shared storage'
@@ -65,6 +68,7 @@ class LLVMWorkgroupModel:
             elif l.startswith('  '):
                 self.blocks[current].append(re.sub(', ![\\w.]+ !\\d+', '', l.strip()))
         self.mmac_count = 0
+        self.dma_count = 0
 
     def parse_type(self, s):
         s = s.strip()
@@ -176,17 +180,21 @@ class LLVMWorkgroupModel:
                 width = int(dma[1]) * 4
                 assert '"={m0},s,v,s,~{memory}"' in body
                 lds, offset, resource = args
-                assert np.all(resource[:, 3] == 0x20000), 'unexpected buffer format'
+                offset, resource = offset & 0xffffffff, resource & 0xffffffff
+                assert np.all(resource[self.active, 3] == 0x20000), 'unexpected buffer format'
                 assert np.all(offset[self.active] >= 0)
                 assert np.all(offset[self.active] + width <= resource[self.active, 2]), 'buffer OOB'
                 for wave in range(self.t // 64):
                     lanes = slice(wave * 64, (wave + 1) * 64)
+                    if not self.active[lanes].any():
+                        continue
                     assert np.all(resource[lanes] == resource[wave * 64])
                     assert np.all(lds[lanes] == lds[wave * 64])
                 source = resource[:, 0] + (resource[:, 1] << 32) + offset
                 packet = f'<{width // 2} x half>'
                 self.memory(lds + np.arange(self.t) % 64 * width, packet,
                             self.memory(source, packet))
+                self.dma_count += 1
                 return lds
             if 's_waitcnt vmcnt(0)' in body:
                 assert not args and '"~{memory}"' in body
@@ -256,7 +264,7 @@ class LLVMWorkgroupModel:
             return np.zeros(self.t, dtype=np.int64)
         if name.endswith('workitem.id.x'):
             return np.arange(self.t, dtype=np.int64)
-        if name.endswith('readfirstlane.i32'):
+        if name.startswith('llvm.amdgcn.readfirstlane.'):
             return args[0][np.arange(self.t) // 64 * 64]
         if name.endswith('mbcnt.lo'):
             return np.arange(self.t, dtype=np.int64) % 32
@@ -282,6 +290,7 @@ class LLVMWorkgroupModel:
                 regs[:, reg] = packets[wave + row * 4 + col // 8, col % 8]
             return regs.view(np.uint32).astype(np.int64)
         if name in ('llvm.amdgcn.global.load.async.lds', 'llvm.hcu.global.load.dwordx4.lds'):
+            self.dma_count += 1
             if name.startswith('llvm.hcu.'):
                 size = 16
                 # HCU encodes width in its name; arguments are offset/aux/bps.
@@ -355,9 +364,9 @@ class LLVMWorkgroupModel:
                 bits = int(re.search(r'i(\d+)', dst if op == 'trunc' else ty)[1])
                 v = v.astype(np.int64)
                 if bits < 64:
-                    v = v % (1 << bits)
-                if op == 'sext':
-                    v = np.where(v >= 1 << bits - 1, v - (1 << bits), v)
+                    v = v & ((1 << bits) - 1)
+                    if op == 'sext':
+                        v = (v << (64 - bits)) >> (64 - bits)
             return v
         if op in ('extractelement', 'extractvalue'):
             v, i = split_args(body)
@@ -401,9 +410,9 @@ class LLVMWorkgroupModel:
             bits = int(re.search(r'i(\d+)', ty)[1])
             if bits < 64:
                 # Equality compares bit patterns too: i4 -1 equals i4 15.
-                a, b = a % (1 << bits), b % (1 << bits)
+                a, b = a & ((1 << bits) - 1), b & ((1 << bits) - 1)
                 if pred[0] == 's':
-                    a, b = [np.where(x >= (1 << (bits - 1)), x - (1 << bits), x)
+                    a, b = [(x << (64 - bits)) >> (64 - bits)
                             for x in (a, b)]
             elif pred[0] == 'u':
                 a, b = a.astype(np.uint64), b.astype(np.uint64)
@@ -432,7 +441,7 @@ class LLVMWorkgroupModel:
         assert op in funcs, expr
         result = funcs[op](a, b)
         if bits and bits < 64:
-            result = result % (1 << bits)
+            result = result & ((1 << bits) - 1)
         return result
 
     def run(self):
@@ -444,10 +453,11 @@ class LLVMWorkgroupModel:
         # Compute postdominators so both arms execute under their own lane mask
         # and PHIs merge at the join before collective instructions resume.
         successors = {}
+        exit_node = object()  # Cannot collide with a real LLVM block named exit.
         for label, lines in self.blocks.items():
-            successors[label] = re.findall(r'label %([\w.-]+)', lines[-1]) or ['exit']
-        postdom = {label: set(self.blocks) | {'exit'} for label in self.blocks}
-        postdom['exit'] = {'exit'}
+            successors[label] = re.findall(r'label %([\w.-]+)', lines[-1]) or [exit_node]
+        postdom = {label: set(self.blocks) | {exit_node} for label in self.blocks}
+        postdom[exit_node] = {exit_node}
         changed = True
         while changed:
             changed = False
@@ -500,7 +510,7 @@ class LLVMWorkgroupModel:
                                 yes, no = [arg.split('%')[1] for arg in args[1:]]
                                 candidates = postdom[current] - {current}
                                 join = max(candidates, key=lambda label: len(postdom[label]))
-                                assert join != 'exit', 'divergent returns are not modeled'
+                                assert join is not exit_node, 'divergent returns are not modeled'
                                 reconverge.append(dict(join=join, active=self.active.copy(),
                                     previous=np.full(self.t, '', dtype=object),
                                     pending=(no, self.active & ~cond,
@@ -511,7 +521,7 @@ class LLVMWorkgroupModel:
                         current = target
                         break
                     if expr == 'ret void':
-                        return self.mem[4 << 32]
+                        return self.mem[self.output_address]
                     if 'call ' in expr and any(token in expr for token in
                             ('v_mmac_', 's.barrier', 'ds.bpermute', 'readfirstlane')):
                         assert np.all(self.active.reshape(-1, 64) ==

@@ -42,7 +42,9 @@ def MultiVersionBuffer : Pass<"frisk-multiversion-buffer", "::mlir::func::FuncOp
   let summary = "Rotate shared buffer versions while retaining the original loop schedule";
   let constructor = "mlir::pipeline::createMultiVersionBufferPass()";
   let description = [{
-    Process loops carrying frisk.buffer_slots = N or frisk.pipeline_hint = N.
+    Process loops carrying frisk.pipeline_opt = N, frisk.buffer_slots = N,
+    or the legacy frisk.pipeline_hint = N. A unit pipeline hint means 2 stages;
+    a stage count of 1 leaves automatic pipelining disabled.
     Establish owned buffer families, version accesses and reader release.
     AutoPipeline may subsequently consume these storage contracts.
     Only allocate/select buffer versions: copies and waits stay in their original

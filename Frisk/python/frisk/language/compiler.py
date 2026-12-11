@@ -7,6 +7,7 @@ import ast
 from dataclasses import dataclass
 import math
 import operator
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -840,6 +841,54 @@ class Compiler:
         prefix = ("min " if upper else "max ") if len(expressions) > 1 else ""
         return f"{prefix}affine_map<({dims}) -> ({results})>({', '.join(variables)})"
 
+    def loop_attributes(self, value, node):
+        if isinstance(value, ast.Dict):
+            attributes = {}
+            for key, item in zip(value.keys, value.values):
+                if key is None:
+                    self.error("loop attrs do not support dictionary expansion", value)
+                name = self.expr(key)
+                if type(name) is not str:
+                    self.error("loop attribute names must be strings", key)
+                if name in attributes:
+                    self.error(f"duplicate loop attribute '{name}'", key)
+                attributes[name] = self.expr(item)
+        else:
+            attributes = self.expr(value) if isinstance(value, ast.AST) else value
+        if attributes is None:
+            return ""
+        if type(attributes) is not dict:
+            self.error("loop attrs must be a compile-time dictionary", node)
+        if "frisk.pipeline_opt" in attributes and "frisk.pipeline_hint" in attributes:
+            self.error("use only one of frisk.pipeline_opt and frisk.pipeline_hint", node)
+        result = []
+        for name, item in attributes.items():
+            if type(name) is not str or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)+", name):
+                self.error("loop attribute names must be dialect-qualified identifiers", node)
+            if name in ("frisk.pipeline_opt", "frisk.pipeline_hint", "frisk.buffer_slots"):
+                unit = item is None and name != "frisk.buffer_slots"
+                if not unit and not (type(item) is int and 0 < item < 2**63):
+                    self.error(f"{name} must be a positive i64 integer"
+                               + (" or None (unit marker)" if name != "frisk.buffer_slots" else ""), node)
+            if item is None:
+                result.append(name)
+                continue
+            if type(item) is bool:
+                rendered = str(item).lower()
+            elif type(item) is int and -(2**63) <= item < 2**63:
+                rendered = f"{item} : i64"
+            elif type(item) is str:
+                rendered = quote(item)
+            elif type(item) in (tuple, list) and all(
+                    type(x) is int and -(2**63) <= x < 2**63 for x in item):
+                rendered = "array<i64" + (": " + ", ".join(map(str, item)) if item else "") + ">"
+            else:
+                self.error(f"loop attribute '{name}' requires a compile-time bool, i64 integer, "
+                           "string, None, or sequence of i64 integers", node)
+            result.append(f"{name} = {rendered}")
+        return " {" + ", ".join(result) + "}" if result else ""
+
     def loop(self, node):
         if len(node.items) != 1 or not isinstance(node.items[0].context_expr, ast.Call):
             self.error("with supports one fr.affine_for context", node)
@@ -854,7 +903,9 @@ class Compiler:
             self.error("argument expansion is not supported in affine_for", call)
         bound = callee.signature.bind(*call.args, **{k.arg: k.value for k in call.keywords})
         bound.apply_defaults()
-        a = {k: self.expr(v) if isinstance(v, ast.AST) else v for k, v in bound.arguments.items()}
+        attributes = self.loop_attributes(bound.arguments["attrs"], node)
+        a = {k: self.expr(v) if isinstance(v, ast.AST) else v
+             for k, v in bound.arguments.items() if k != "attrs"}
         if type(a["step"]) is not int or a["step"] <= 0 or a["step"] >= 2**63:
             self.error("affine_for step must be a positive i64 compile-time integer", node)
         lower = self.affine_bound(a["lower"])
@@ -893,4 +944,4 @@ class Compiler:
             types = ", ".join(str(v.type) for v in initial)
             state = f" iter_args({bindings}) -> ({types})"
         header = f"{prefix}affine.for {iv} = {lower} to {upper} step {a['step']}{state}"
-        self.builder.region(header, body)
+        self.builder.region(header, body, attributes)

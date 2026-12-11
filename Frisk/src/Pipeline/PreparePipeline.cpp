@@ -33,7 +33,7 @@ static LogicalResult exposeMarkedInnerLoops(func::FuncOp kernel) {
     if (!full || !full.getValue()) return;
     bool inner = false;
     for (Operation *p = loop; p && p != kernel; p = p->getParentOp()) {
-      if (p->hasAttr(pipeline::loopPipelineHintAttr) || p->hasAttr(pipeline::loopBufferSlotsAttr) ||
+      if (pipeline::hasLoopPipelineHint(p) || p->hasAttr(pipeline::loopBufferSlotsAttr) ||
           frisk::hasAnyScheduleAttr(p) ||
           p->hasAttr(pipeline::crossIterationPlanAttr)) return;
       if (p != loop && isa<affine::AffineForOp, scf::ForOp>(p)) inner = true;

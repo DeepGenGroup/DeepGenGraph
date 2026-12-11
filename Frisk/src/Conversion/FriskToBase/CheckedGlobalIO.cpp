@@ -3,6 +3,7 @@
 #include "Conversion/FriskToBase/Passes.h"
 #include "Conversion/MaskAddBypass.h"
 #include "Analysis/ScheduleAttrs.h"
+#include "Pipeline/LoopBufferPlan.h"
 #include "Dialect/Frisk/IR/FriskDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -12,6 +13,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Dominance.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/ADT/DenseSet.h"
 #include <algorithm>
@@ -539,6 +541,18 @@ bool sameOrigin(ArrayRef<OriginTerm> terms, Value value) {
 Value boundSequenceLength(const CopyFootprint &footprint, unsigned axis) {
   auto arg = dyn_cast<BlockArgument>(footprint.root);
   auto f = arg ? dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp()) : func::FuncOp{};
+  // Generic kernel ABI: use the declared dimension binding, never an argument
+  // position or an assumption that a mask limit equals the allocation size.
+  auto signature = f ? f->getAttrOfType<ArrayAttr>("frisk.kernel_signature") : ArrayAttr{};
+  if (signature && arg.getArgNumber() < signature.size()) {
+    auto entry = dyn_cast<DictionaryAttr>(signature[arg.getArgNumber()]);
+    auto shape = entry ? entry.getAs<ArrayAttr>("shape") : ArrayAttr{};
+    auto dim = shape && axis < shape.size() ? dyn_cast<DictionaryAttr>(shape[axis]) : DictionaryAttr{};
+    auto binding = dim ? dim.getAs<IntegerAttr>("argument") : IntegerAttr{};
+    if (binding && binding.getInt() >= 0 && binding.getInt() < f.getNumArguments() &&
+        f.getArgument(binding.getInt()).getType().isIndex())
+      return f.getArgument(binding.getInt());
+  }
   auto bindings = f ? f->getAttrOfType<DenseI64ArrayAttr>("frisk.seq_len_args") : DenseI64ArrayAttr{};
   if (!bindings || bindings.asArrayRef() != ArrayRef<int64_t>({4, 5, 5, 4}) ||
       f.getNumArguments() != 6 || arg.getArgNumber() >= 4 ||
@@ -666,8 +680,7 @@ struct PeelMaskedLoopTailsPass
     });
     unsigned peeled = 0;
     for (auto loop : loops) {
-      if (hasAnyScheduleAttr(loop) ||
-          loop->hasAttr("frisk.pipeline_hint") || loop->hasAttr("frisk.peeled_tail")) continue;
+      if (hasAnyScheduleAttr(loop) || loop->hasAttr("frisk.peeled_tail")) continue;
       bool constantLower = loop.hasConstantLowerBound();
       bool alignedLower = nonnegativeAlignedLower(loop);
       if (!constantLower && !alignedLower) continue;
@@ -687,8 +700,7 @@ struct PeelMaskedLoopTailsPass
       bool dynamicTail = bounded && alignedLower && !loop.hasConstantUpperBound() &&
           llvm::all_of(loop.getLowerBoundOperands(), [](Value v) {
             return getControlUniformity(v) == ControlUniformity::Workgroup;
-          }) &&
-          getOperation()->hasAttr("frisk.seq_len_args");
+          });
       for (AffineExpr expr : upperMap.getResults()) {
         auto next = bounds.expression(expr, upperOperands, upperMap.getNumDims());
         if (!next) { bounded = false; break; }
@@ -764,6 +776,13 @@ struct PeelMaskedLoopTailsPass
       for (Value result : loop.getResults())
         for (OpOperand &use : result.getUses()) uses.push_back(&use);
       OpBuilder b(loop);
+      auto markTail = [&](affine::AffineForOp epilogue) {
+        // The request belongs to the full-tile loop, not its <=1-iteration tail.
+        for (StringRef name : {pipeline::loopPipelineOptAttr, pipeline::loopPipelineHintAttr,
+                               pipeline::loopBufferSlotsAttr})
+          epilogue->removeAttr(name);
+        epilogue->setAttr("frisk.peeled_tail", b.getUnitAttr());
+      };
       if (dynamicTail) {
         // Split at the runtime end rounded down to a whole tile. The second
         // loop runs zero or one iteration and consumes precisely the main
@@ -790,7 +809,7 @@ struct PeelMaskedLoopTailsPass
         // affine lowering and keeps a second large loop alive in LLVM.
         epilogue.setUpperBound(ValueRange{endValue}, identity);
         epilogue.getInitsMutable().assign(loop.getResults());
-        epilogue->setAttr("frisk.peeled_tail", b.getUnitAttr());
+        markTail(epilogue);
         for (OpOperand *use : uses)
           use->set(epilogue.getResult(cast<OpResult>(use->get()).getResultNumber()));
         loop.setUpperBound(ValueRange{start}, identity);
@@ -807,7 +826,7 @@ struct PeelMaskedLoopTailsPass
         auto epilogue = cast<affine::AffineForOp>(b.clone(*loop));
         epilogue.setConstantLowerBound(*tail);
         epilogue.getInitsMutable().assign(loop.getResults());
-        epilogue->setAttr("frisk.peeled_tail", b.getUnitAttr());
+        markTail(epilogue);
         for (OpOperand *use : uses)
           use->set(epilogue.getResult(cast<OpResult>(use->get()).getResultNumber()));
         SmallVector<AffineExpr> limits(upperMap.getResults());
@@ -875,7 +894,8 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   Value valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   auto test = [&](Value origin, Value limit, int64_t extent) {
-    if (coversTile(bounds.value(origin), bounds.value(limit), extent)) return;
+    if (coversTile(bounds.value(origin), bounds.value(limit), extent) ||
+        completeLoopTile(origin, limit, extent)) return;
     Value size = b.create<arith::ConstantIndexOp>(loc, extent);
     // Test limit >= size as well: subtraction then cannot wrap on the true
     // path. No origin+size arithmetic can overflow into a false positive.
@@ -889,11 +909,20 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   test(mask.getRowOrigin(), mask.getRowLimit(), shape[0]);
   test(mask.getColOrigin(), mask.getColLimit(), shape[1]);
   for (unsigned i = 0; i < footprint->origins.size(); ++i) {
+    Value bound = boundSequenceLength(*footprint, i);
+    bool complete = false;
+    for (Value origin : {mask.getRowOrigin(), mask.getColOrigin()})
+      complete |= bound && sameOrigin(footprint->origins[i], origin) &&
+          completeLoopTile(origin, bound, footprint->extents[i]);
+    if (complete) continue;
     Value origin = zero;
     for (const auto &term : footprint->origins[i]) {
       auto map = AffineMap::get(term.dims, term.operands.size() - term.dims,
                                term.expr);
-      Value offset = b.create<affine::AffineApplyOp>(loc, map, term.operands);
+      SmallVector<Value> operands(term.operands);
+      affine::fullyComposeAffineMapAndOperands(&map, &operands);
+      affine::canonicalizeMapAndOperands(&map, &operands);
+      Value offset = b.create<affine::AffineApplyOp>(loc, map, operands);
       origin = b.create<arith::AddIOp>(loc, origin, offset);
     }
     Value limit = b.createOrFold<memref::DimOp>(loc, footprint->root, i);
@@ -1045,6 +1074,177 @@ bool foldScoreMask(MaskOp mask, bool bypassZeroAdd, unsigned &bypassed) {
   return true;
 }
 
+// Build a sufficient, loop-invariant 16-byte DMA alignment guard. Every outer
+// stride and the descriptor offset is aligned, while the contiguous origin's
+// residue is independent of the IV. This does not assume dynamic row strides
+// equal the tile width or that a kernel pointer is aligned by its element type.
+static Value pipelineDMACondition(CopyOp copy, affine::AffineForOp loop, OpBuilder &b) {
+  auto footprint = copyFootprint(copy);
+  if (!footprint || footprint->rootType.getRank() == 0) return {};
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  auto type = footprint->rootType;
+  unsigned bits = type.getElementTypeBitWidth();
+  if ((bits != 8 && bits != 16 && bits != 32) ||
+      failed(type.getStridesAndOffset(strides, offset)) || strides.back() != 1)
+    return {};
+  int64_t elements = 128 / bits;
+  SmallVector<Value> operands;
+  AffineExpr origin = b.getAffineConstantExpr(0);
+  for (const auto &term : footprint->origins.back()) {
+    SmallVector<AffineExpr> args;
+    for (unsigned i = 0; i < term.operands.size(); ++i)
+      args.push_back(b.getAffineSymbolExpr(operands.size() + i));
+    origin = origin + term.expr.replaceDimsAndSymbols(
+        ArrayRef(args).take_front(term.dims), ArrayRef(args).drop_front(term.dims));
+    operands.append(term.operands);
+  }
+  auto map = AffineMap::get(0, operands.size(), origin);
+  affine::fullyComposeAffineMapAndOperands(&map, &operands);
+  affine::canonicalizeMapAndOperands(&map, &operands);
+  origin = map.getResult(0);
+  for (auto [i, operand] : llvm::enumerate(operands)) {
+    if (operand != loop.getInductionVar()) continue;
+    if (!nonnegativeAlignedLower(loop)) return {};
+    AffineExpr iv = i < map.getNumDims() ? b.getAffineDimExpr(i)
+        : b.getAffineSymbolExpr(i - map.getNumDims());
+    auto atZero = origin.replace(iv, b.getAffineConstantExpr(0));
+    auto atIteration = origin.replace(iv, iv * loop.getStepAsInt());
+    auto delta = simplifyAffineExpr(atIteration - atZero, map.getNumDims(), map.getNumSymbols());
+    if (!delta.isMultipleOf(elements)) return {};
+    origin = atZero;
+  }
+  map = AffineMap::get(map.getNumDims(), map.getNumSymbols(), origin);
+  affine::canonicalizeMapAndOperands(&map, &operands);
+  DominanceInfo dominance(loop->getParentOfType<func::FuncOp>());
+  if (!llvm::all_of(operands, [&](Value v) { return dominance.dominates(v, loop); }))
+    return {};
+  Location loc = copy.getLoc();
+  Value valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  auto aligned = [&](Value value, int64_t multiple) {
+    Value divisor = b.create<arith::ConstantIndexOp>(loc, multiple);
+    Value residue = b.create<arith::RemUIOp>(loc, value, divisor);
+    Value condition = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, residue, zero);
+    valid = b.create<arith::AndIOp>(loc, valid, condition);
+  };
+  auto metadata = b.create<memref::ExtractStridedMetadataOp>(loc, footprint->root);
+  aligned(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, footprint->root), 16);
+  aligned(metadata.getOffset(), elements);
+  for (Value stride : metadata.getStrides().drop_back()) {
+    aligned(stride, elements);
+    Value positive = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, stride, zero);
+    valid = b.create<arith::AndIOp>(loc, valid, positive);
+  }
+  aligned(b.create<affine::AffineApplyOp>(loc, map, operands), elements);
+  return valid;
+}
+
+// Version a hinted loop on conditions independent of its IV. K completeness
+// follows from the rounded main-loop bound; M/N and allocation bounds remain
+// explicit runtime guards. Only the full-tile branch retains the pipeline hint.
+static unsigned specializePipelineLoops(func::FuncOp kernel) {
+  SmallVector<affine::AffineForOp> loops;
+  kernel.walk([&](affine::AffineForOp loop) {
+    if (!pipeline::hasLoopPipelineHint(loop) || hasAnyScheduleAttr(loop)) return;
+    Attribute hint = loop->getAttr(pipeline::loopPipelineOptAttr);
+    if (!hint) hint = loop->getAttr(pipeline::loopPipelineHintAttr);
+    if (auto count = dyn_cast<IntegerAttr>(hint); count && count.getInt() <= 1) return;
+    loops.push_back(loop);
+  });
+  unsigned versioned = 0;
+  for (auto loop : loops) {
+    // Logical vector carriers use block-tile result bridges. Do not reinterpret
+    // a physical memref descriptor or a mixed scalar/tile tuple as such a tile.
+    if (llvm::any_of(loop.getResultTypes(), [](Type t) {
+          return isa<ShapedType>(t) && !isa<VectorType>(t);
+        })) continue;
+    bool tileResults = llvm::any_of(loop.getResultTypes(), [](Type t) { return isa<ShapedType>(t); });
+    if (tileResults && !llvm::all_of(loop.getResultTypes(), [](Type t) { return isa<ShapedType>(t); }))
+      continue;
+    SmallVector<CopyOp> copies;
+    bool valid = true;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      auto copy = dyn_cast<CopyOp>(op);
+      if (!copy || !copy.getMask()) continue;
+      auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
+      auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
+      if (!src || !dst || src.getMemorySpaceAsInt() != 1 || dst.getMemorySpaceAsInt() != 3) {
+        valid = false; break;
+      }
+      copies.push_back(copy);
+    }
+    if (!valid || copies.empty() || copies.size() > 16) continue;
+    DominanceInfo dominance(kernel);
+    DenseSet<Operation *> seen;
+    SmallVector<Operation *> dependencies;
+    std::function<bool(Value)> invariant = [&](Value value) {
+      if (dominance.dominates(value, loop)) return true;
+      Operation *def = value.getDefiningOp();
+      if (!def || def->getBlock() != loop.getBody() || def->getNumRegions() ||
+          !isMemoryEffectFree(def) || !isSpeculatable(def)) return false;
+      if (!seen.insert(def).second) return true;
+      for (Value input : def->getOperands()) if (!invariant(input)) return false;
+      dependencies.push_back(def);
+      return true;
+    };
+    SmallVector<Value> conditions;
+    DenseSet<Operation *> alignedCopies;
+    for (auto copy : copies) {
+      OpBuilder local(copy);
+      Value condition = fullCopyCondition(copy, local);
+      if (!condition || !invariant(condition)) { valid = false; break; }
+      conditions.push_back(condition);
+      if (Value alignment = pipelineDMACondition(copy, loop, local)) {
+        if (!invariant(alignment)) { valid = false; break; }
+        conditions.push_back(alignment);
+        alignedCopies.insert(copy);
+      }
+    }
+    if (!valid) continue;
+    OpBuilder b(loop);
+    IRMapping mapping;
+    for (Operation *op : dependencies) b.clone(*op, mapping);
+    Value condition = b.create<arith::ConstantIntOp>(loop.getLoc(), 1, 1);
+    for (Value part : conditions)
+      condition = b.create<arith::AndIOp>(loop.getLoc(), condition, mapping.lookupOrDefault(part));
+    SmallVector<OpOperand *> uses;
+    for (Value result : loop.getResults())
+      for (OpOperand &use : result.getUses()) uses.push_back(&use);
+    auto branch = b.create<scf::IfOp>(loop.getLoc(), loop.getResultTypes(), condition, true);
+    // The builder supplies empty yields only for result-free branches.
+    if (loop.getNumResults() == 0) {
+      branch.thenYield().erase();
+      branch.elseYield().erase();
+    }
+    branch->setAttr("frisk.full_tile_pipeline", b.getUnitAttr());
+    if (tileResults) branch->setAttr("frisk.block_tile_if", b.getUnitAttr());
+    branch->setAttr("frisk.block_uniform", b.getBoolAttr(true));
+    branch->setAttr("frisk.wave_uniform", b.getBoolAttr(true));
+    b.setInsertionPointToStart(&branch.getThenRegion().front());
+    IRMapping fastMapping;
+    auto fast = cast<affine::AffineForOp>(b.clone(*loop, fastMapping));
+    for (auto copy : copies) {
+      auto fastCopy = cast<CopyOp>(fastMapping.lookup(copy.getOperation()));
+      clearMask(fastCopy);
+      if (alignedCopies.contains(copy)) {
+        fastCopy->setAttr("alignment", b.getI64IntegerAttr(16));
+        fastCopy->setAttr("frisk.dynamic_stride_alignment", b.getI64IntegerAttr(16));
+      }
+    }
+    b.create<scf::YieldOp>(loop.getLoc(), fast.getResults());
+    loop->moveBefore(&branch.getElseRegion().front(), branch.getElseRegion().front().end());
+    for (StringRef name : {pipeline::loopPipelineOptAttr, pipeline::loopPipelineHintAttr,
+                           pipeline::loopBufferSlotsAttr}) loop->removeAttr(name);
+    b.setInsertionPointToEnd(&branch.getElseRegion().front());
+    b.create<scf::YieldOp>(loop.getLoc(), loop.getResults());
+    for (OpOperand *use : uses)
+      use->set(branch.getResult(cast<OpResult>(use->get()).getResultNumber()));
+    ++versioned;
+  }
+  return versioned;
+}
+
 struct SpecializeBlockIOPass
     : PassWrapper<SpecializeBlockIOPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SpecializeBlockIOPass)
@@ -1063,6 +1263,7 @@ struct SpecializeBlockIOPass
   void runOnOperation() override {
     auto kernel = getOperation();
     if (failed(materializeCopyMasks(kernel))) return signalPassFailure();
+    unsigned versioned = specializePipelineLoops(kernel);
     SmallVector<CopyOp> copies;
     SmallVector<MaskOp> scores;
     kernel.walk([&](CopyOp copy) { if (copy.getMask()) copies.push_back(copy); });
@@ -1106,6 +1307,7 @@ struct SpecializeBlockIOPass
     kernel.walk([&](MemMaskOp mask) { if (mask->use_empty()) dead.push_back(mask); });
     for (auto mask : dead) mask.erase();
     llvm::errs() << "Block IO specialization: masks-removed=" << removed
+                 << ", pipeline-loops-versioned=" << versioned
                  << ", tail-branches=" << split << ", score-masks-folded=" << folded
                  << ", score-padding-folded=" << padding
                  << ", zero-score-adds-bypassed=" << bypassed << '\n';

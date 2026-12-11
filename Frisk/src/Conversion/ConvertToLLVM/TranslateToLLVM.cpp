@@ -640,6 +640,7 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     rsrc = b.CreateInsertElement(rsrc, b.CreateTrunc(b.CreateLShr(baseBits, 32), i32), 1);
 
     llvm::Value *byteRange = nullptr;
+    bool guardedPointerRange = false;
     if (window) {
       byteRange = b.getInt32(window->capacity);
     } else if (!dynamicBytesPerSeq.empty()) {
@@ -653,10 +654,15 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
       byteRange = b.CreateTrunc(bytes, i32, "dma.buffer.bytes");
     } else {
       auto bounds = staticSourceBytes.find(base->getParent()->getName());
-      if (bounds == staticSourceBytes.end() || arg >= bounds->second.size() ||
-          !bounds->second[arg])
-        llvm::report_fatal_error("buffer asm requires static allocation bounds for the source argument");
-      byteRange = b.getInt32(bounds->second[arg]);
+      if (bounds == staticSourceBytes.end() || arg >= bounds->second.size())
+        llvm::report_fatal_error("buffer asm requires a source argument bounds entry");
+      // A zero entry denotes an allocation whose extent/layout is not static.
+      // The tile copy already proves source validity. Use a raw byte window,
+      // checking every packet's 64-bit displacement before truncating it for
+      // the descriptor. This also supports ordinary dynamic kernel signatures
+      // without interpreting their scalar arguments as attention lengths.
+      guardedPointerRange = !bounds->second[arg];
+      byteRange = b.getInt32(guardedPointerRange ? UINT32_MAX : bounds->second[arg]);
     }
     rsrc = b.CreateInsertElement(rsrc, byteRange, 2);
     // CK's gfx9 raw byte-addressed buffer descriptor: stride=0, no swizzle.
@@ -673,9 +679,23 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     }
     if (!lds)
       lds = b.CreateCall(readFirst, {b.CreatePtrToInt(call->getArgOperand(1), i32)}, "dma.buffer.lds");
-    if (!window && !dynamicBytesPerSeq.empty()) {
-      auto *fits = b.CreateICmpULE(call->getFunction()->getArg(arg == 0 ? 4 : 5),
-          b.getInt64(UINT32_MAX / dynamicBytesPerSeq[arg]), "dma.buffer.fits");
+    if (guardedPointerRange || (!window && !dynamicBytesPerSeq.empty())) {
+      llvm::Value *fits;
+      if (guardedPointerRange) {
+        auto *displacement = b.CreateSub(b.CreatePtrToInt(source, b.getInt64Ty()), baseBits);
+        auto *packetFits = b.CreateICmpULE(displacement,
+            b.getInt64(UINT32_MAX - width->getZExtValue()));
+        auto *ballot = llvm::Intrinsic::getOrInsertDeclaration(
+            &module, llvm::Intrinsic::amdgcn_ballot, {b.getInt64Ty()});
+        // Keep the branch wave-uniform, including waves crossing the 4GiB
+        // boundary. The synchronous fallback retains the full source pointer.
+        fits = b.CreateICmpEQ(b.CreateCall(ballot, {packetFits}),
+            b.CreateCall(ballot, {b.getTrue()}), "dma.buffer.fits");
+        ++guarded;
+      } else {
+        fits = b.CreateICmpULE(call->getFunction()->getArg(arg == 0 ? 4 : 5),
+            b.getInt64(UINT32_MAX / dynamicBytesPerSeq[arg]), "dma.buffer.fits");
+      }
       llvm::Instruction *yes, *no;
       llvm::SplitBlockAndInsertIfThenElse(fits, call, &yes, &no);
       // Capacity is an export detail, independent of the logical full-tile

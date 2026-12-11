@@ -42,6 +42,30 @@ def check_serial(out, slots):
 def main():
     with tempfile.TemporaryDirectory(prefix="multiversion-buffer-") as directory:
         work = Path(directory)
+        # User-authored DSL spelling reaches the same storage/schedule planner.
+        # Execute the delayed-task model to check ring rotation and recurrences,
+        # not just the presence of an attribute in printed IR.
+        for hint, stages in (("2 : i64", 2), ("3 : i64", 3), (None, 2)):
+            attribute = "frisk.pipeline_opt" + (" = " + hint if hint else "")
+            source = fixture().replace("frisk.pipeline_hint = 2 : i64", attribute)
+            source += fixture(None, "reference") + main_ir()
+            out, err = run([TOOL, VERSION, PASS, "--verify-each"], source)
+            assert "skipped" not in err, err
+            assert f"pipeline.num_stages = {stages} : i64" in out
+            assert f"pipeline.slots = {stages} : i64" in out
+            assert "frisk.pipeline_opt" not in out
+            execute_cpu(out, work, f"pipeline-opt-{stages}-{hint is None}")
+        disabled = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.pipeline_opt = 1 : i64")
+        out, _ = run([TOOL, VERSION, PASS], disabled)
+        assert "pipeline.buffer_versioned" not in out and "pipeline.scheduled" not in out
+        for hint in ('0 : i64', '-1 : i64', 'true', '"two"'):
+            source = fixture().replace("frisk.pipeline_hint = 2 : i64", "frisk.pipeline_opt = " + hint)
+            assert "frisk.pipeline_opt" in run([TOOL, VERSION], source, ok=False)[1]
+        conflict = fixture().replace("frisk.pipeline_hint = 2 : i64",
+                                     "frisk.pipeline_hint = 2 : i64, frisk.pipeline_opt = 2 : i64")
+        assert "only one" in run([TOOL, VERSION], conflict, ok=False)[1]
+        print("PASS pipeline_opt: 2/3 stages, unit marker, delayed DMA, disabled and invalid hints")
+
         for slots in (1, 2, 3, 4):
             source = fixture().replace("frisk.pipeline_hint = 2 : i64",
                                        f"frisk.buffer_slots = {slots} : i64")

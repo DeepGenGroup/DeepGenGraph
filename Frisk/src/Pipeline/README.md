@@ -11,7 +11,8 @@
 3. `frisk-auto-pipeline`：消费存储结果，只决定发射、等待和依赖关系。
    不分配或增加 buffer 版本，不选择 V/K0 槽位，不展开内层循环。
 
-循环存储 Pass 使用 `frisk.buffer_slots=N` 或 `frisk.pipeline_hint=N`，
+循环存储 Pass 使用 `frisk.pipeline_opt=N`、`frisk.buffer_slots=N`
+或兼容的 `frisk.pipeline_hint=N`，
 `slots=N` 可以覆盖槽数；没有标记的循环不处理。它分配 N 个版本并建立
 `pipeline.buffer_family`、`pipeline_slot` 和基于迭代序号的选择器，保留原
 bounds、step、iter_args、copy/wait 顺序及显式读者释放。同步 copy 仍为同步。
@@ -141,7 +142,38 @@ CPU 延迟 DMA 模型检查所有异步写在 wait 前不可读取/覆盖，并�
 
 ## 自动 tile 预取：`frisk-auto-pipeline`
 
-输入循环可写：
+Python DSL 中由用户显式设置循环属性，无需修改生成的 IR：
+
+```python
+with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
+                   attrs={"frisk.pipeline_opt": 2}) as loop:
+    ...
+```
+
+`attrs` 支持同时指定 `frisk.buffer_slots` 等其他循环属性。`frisk.pipeline_opt`
+与旧的 `frisk.pipeline_hint` 使用相同的阶段数语义；同一循环不能同时指定两者。
+`None` 发出 unit 标记，表示默认 2 stages。提示开启合法性分析；不支持的
+依赖、别名或控制流仍保留串行执行。
+
+动态 masked 循环在 `SpecializeBlockIO` 之前按运行时上界剥离尾块。对于
+非负、步长对齐的下界，主循环上界为 `floor(max(end, lower)/step)*step`，
+尾循环最多一次，显式接收主循环的全部迭代状态；空循环和不足一块的情况也保留。
+此分析不再要求 attention 的 `seq_len_args`，也不会因为用户的 pipeline hint
+跳过剥离；尾循环不继承预取请求。已排定 stage/order 的循环仍不改写。
+
+`SpecializeBlockIO` 对 hinted 循环把可证明与 IV 无关的完整块条件提出循环，
+生成完整块流水分支和 masked 回退分支。动态物理尺寸使用 kernel signature
+中的维度绑定证明，不能仅凭逻辑 mask 猜测。对于连续末轴，还生成指针、offset、
+行跨度及起点的 16-byte 对齐检查。仅受检查保护的 copy 获得 DMA 对齐属性；
+动态跨度的 DMA lowering 逐 packet 证明未知跨度轴坐标不变及已知部分连续。
+
+`gemm_dyn_shape.py` 的 `frisk.pipeline_opt=2` 因而生成 A/B 各两槽、预取距离 1
+的流水线，K 尾块和 M/N 边缘保持 checked IO。当前该例总 LDS 为 48 KiB
+（双缓冲 32 KiB，加保留的回退存储 16 KiB）；没有据此声称 GPU 性能提升。
+可运行 `python3 Frisk/src/test/unittest/check_dynamic_gemm_pipeline.py` 编译并验证
+导出 LLVM 的数值、边界和轮换；GPU 时序与性能仍需上机验证。
+
+对应的 MLIR 循环也可以手写：
 
 ```mlir
 %result = scf.for %dk = %c0 to %cD step %cBK
@@ -149,11 +181,11 @@ CPU 延迟 DMA 模型检查所有异步写在 wait 前不可读取/覆盖，并�
   // block_load Q/K、计算并更新 acc
   ...
   scf.yield %next : tensor<128x128xf32>
-} {frisk.pipeline_hint = 2 : i64}
+} {frisk.pipeline_opt = 2 : i64}
 ```
 
-`frisk.pipeline_hint` 是循环上的整数属性，值是 `num_stages`。
-裸标记 `{frisk.pipeline_hint}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
+`frisk.pipeline_opt`（或旧名 `frisk.pipeline_hint`）是循环上的整数属性，值是 `num_stages`。
+裸标记 `{frisk.pipeline_opt}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
 没有标记时不尝试优化。当前代码生成预算最多 64 stages，超过时保留原循环并输出
 remark。SCF→affine 和 tensor→Frisk 的转换会保留该标记。
 

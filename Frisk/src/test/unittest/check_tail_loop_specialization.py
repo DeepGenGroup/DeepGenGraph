@@ -137,6 +137,36 @@ def main():
         '%tid = gpu.thread_id x\n        %end = arith.addi').replace('>()[%start]', '>()[%tid]')
     assert '0 iterations peeled' in run(divergent, PEEL)[1]
 
+    # Generic runtime bounds need neither attention ABI metadata nor a static
+    # trip count. A user pipeline request stays on the full loop only.
+    generic = window.replace(', frisk.seq_len_args = array<i64: 4, 5, 5, 4>', '')
+    generic = generic.replace(f'%iv = {lower} to ', '%iv = 0 to ')
+    generic = generic.replace('affine.yield %state : vector<1xf32>\n        }',
+        'affine.yield %state : vector<1xf32>\n        } {frisk.pipeline_opt = 2 : i64}')
+    full_tail, log = run(generic, PEEL)
+    assert '1 iterations peeled' in log and full_tail.count('affine.for') == 2
+    assert full_tail.count('frisk.pipeline_opt') == 1
+    assert 'floordiv 8' in full_tail and 'arith.maxsi' in full_tail
+    assert run(full_tail, PEEL)[0] == full_tail
+    bound = generic.replace('memref<1x17xf16, 1>', 'memref<1x?xf16, 1>')
+    bound = bound.replace('%end = arith.addi %length, %c0 : index', '').replace('%end', '%length')
+    bound = bound.replace('thread_num = 64 : i32}',
+        'thread_num = 64 : i32, frisk.kernel_signature = [{shape = [1, {argument = 2 : i64}]}]}')
+    specialized, log = run(bound, PEEL, '--frisk-specialize-block-io')
+    assert 'pipeline-loops-versioned=1' in log, log
+    assert 'frisk.block_tile_if' in specialized and 'frisk.dynamic_stride_alignment' in specialized
+    assert ' mask %' in specialized, 'the fallback and tail must stay masked'
+    # Result-free loops use builder-supplied terminators; versioning must not
+    # leave duplicate yields or append the moved loop after a terminator.
+    empty = bound.replace(' -> vector<1xf32> attributes', ' attributes')
+    empty = empty.replace('%result = affine.for', 'affine.for')
+    empty = empty.replace(' iter_args(%state = %init) -> vector<1xf32>', '')
+    empty = empty.replace('          %next = arith.addf %state, %v : vector<1xf32>\n', '')
+    empty = empty.replace('          frisk.copy %next to %state [affine_map<() -> (1)>] : vector<1xf32>, vector<1xf32>\n', '')
+    empty = empty.replace('affine.yield %state : vector<1xf32>', 'affine.yield')
+    empty = empty.replace('return %result : vector<1xf32>', 'return')
+    assert 'pipeline-loops-versioned=1' in run(empty, PEEL, '--frisk-specialize-block-io')[1]
+
     # Use a committed input and preserve physical strides for non-divisible S.
     source = (ROOT / 'blockIR_noncausal.mlir').read_text()
     source = source.replace('16777216', '1064960').replace('524288', '33280')

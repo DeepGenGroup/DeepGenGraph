@@ -63,7 +63,10 @@ using StaticDMAInputSizes = llvm::StringMap<llvm::SmallVector<uint32_t>>;
 
 /// Experimental gfx9 buffer DMA export, following example.cpp's offen asm.
 /// Sources must resolve to uniform kernel pointer arguments. The static byte
-/// range (<4GiB) is indexed by kernel symbol and argument. Retains per-lane addresses.
+/// range (<4GiB) is indexed by kernel symbol and argument. A zero entry uses a
+/// 4GiB byte window with a wave-uniform packet-displacement guard and full-width
+/// synchronous fallback; source validity still comes from the tile-copy proof.
+/// Retains per-lane addresses.
 /// Replaces wait.asyncmark(0) with an explicit VMEM wait for opaque asm loads.
 // With reuseLeaderRead, an LDS base that is already a readfirstlane is passed
 // straight to M0 instead of being read a second time at the DMA.

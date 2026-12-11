@@ -7,10 +7,11 @@
 调用形式：Gemm[dict(stage=stage)](a, b, c, m, n, k)
 compile 返回 LLVM IR 路径；执行模式返回 C；metadata 自动从 DSL 解析生成。
 
-默认以同目录 attention.noncausal.pipeline.json 为基础，覆盖当前后端不支持
-通用 GEMM 的 DMA、attention tile/swizzle 和 workgroup 重排选项，原文件不变。
+默认以同目录 attention.noncausal.pipeline.json 为基础，使用 buffer DMA，
+关闭依赖 attention 角色的 tile/swizzle 和 workgroup 重排选项，原文件不变。
 --pipeline 可指定其他基础配置；实际配置由编译接口保存在 build.json 中。
 M/N/K 是运行期参数，不参与编译特化；静态 tile 为 128x128x32，尾块使用 mask。
+Pass 自动剥离 K 尾块；M/N 完整且地址对齐时主循环使用 A/B 双缓冲预取。
 GPU 上与 torch.mm 对比，输出正确性、计时及 TFLOPS。
 """
 
@@ -34,8 +35,9 @@ def _gemm_pipeline(base):
 
     config = PipelineConfig.load(base).to_dict()
     config["options"].update({
-        # asm128's dynamic descriptors currently require the attention ABI.
-        "dma-export": "split32",
+        # Guarded byte-addressed descriptors support the dynamic GEMM ABI.
+        # gfx936 global_load_dword ... lds (split32) corrupts this kernel.
+        "dma-export": "asm128",
         "dma-pack": "legacy",
         # These hints require paired QK/PV GEMMs and attention argument roles.
         "qk-tile": 0,
@@ -65,7 +67,11 @@ def Gemm(A: AType, B: BType, C: CType, m: fr.index, n: fr.index, k: fr.index):
     n0 = _BlockIdx().y * BN
     zero_half = fr.constant(0.0, fr.f16)
     acc_init = fr.zeros((BM, BN), fr.f32)
-    with fr.affine_for(0, k, step=BK, iter_args=(acc_init,)) as loop:
+    # Passes peel K's tail and guard the full-tile, aligned A/B pipeline.
+    # full_k = k // BK * BK
+    # tail_k = k - full_k
+    with fr.affine_for(0, k, step=BK, iter_args=(acc_init,),
+                       attrs={"frisk.pipeline_opt": 2}) as loop:
         k0 = loop.iv
         acc, = loop.iter_args
         a_mask = fr.mem_mask(starts=(m0, k0), limits=(m, k), shape=(BM, BK))

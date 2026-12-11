@@ -52,7 +52,9 @@ def store(destination, value, *, starts, mask=None): pass
 @Intrinsic
 def alloc_buffer(buffer_type, *, alignment=16): pass
 @Intrinsic
-def affine_for(lower, upper, *, step=1, iter_args=()): pass
+def affine_for(lower, upper, *, step=1, iter_args=(), attrs=None):
+    """Attach explicit compile-time loop attributes with attrs={name: value}."""
+    pass
 @Intrinsic
 def yield_(*values): pass
 @Intrinsic

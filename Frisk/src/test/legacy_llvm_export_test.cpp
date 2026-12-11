@@ -169,7 +169,8 @@ int main(int argc, char **argv) {
   bool splitDMA = argc == 3 && llvm::StringRef(argv[1]) == "--split-full-wave-dma";
   bool dynamicDMA = argc == 3 && llvm::StringRef(argv[1]) == "--dynamic-buffer-asm-dma";
   bool asmDMA = argc == 3 && llvm::StringRef(argv[1]) == "--buffer-asm-dma";
-  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA && !dynamicDMA) {
+  bool unboundedDMA = argc == 3 && llvm::StringRef(argv[1]) == "--unbounded-buffer-asm-dma";
+  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA && !dynamicDMA && !unboundedDMA) {
     llvm::errs() << "usage: LegacyLLVMExportTest [--export-contracts-only|--cleanup-llvm-only|--canonicalize-lds-geps|--canonicalize-lds-geps-only|--legalize-text|--approx-register-math|--cleanup-register-mma|--optimize-register-lifetimes|--native-exp2|--reciprocal|--prefetch-global-packets|--reuse-lds-fragments|--guard-dma-addresses|--hcu-wide-dma] [--cross-bn-k0=0|1] <input.ll or ->\n";
     return 1;
   }
@@ -218,14 +219,15 @@ int main(int argc, char **argv) {
     mlir::frisk::splitFullWaveAsyncDMAToDwords(*module);
   else if (dynamicDMA)
     mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, {}, false, {8192, 8192, 8192});
-  else if (asmDMA) {
+  else if (asmDMA || unboundedDMA) {
     mlir::frisk::StaticDMAInputSizes sizes;
     for (const auto &function : *module) {
       if (function.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL) continue;
       auto &bytes = sizes[function.getName()];
       bytes = {33554432, 8388608, 4194304};
+      if (unboundedDMA) bytes.assign(function.arg_size(), 0);
       for (const auto &arg : function.args())
-        if (arg.getArgNo() < bytes.size() && arg.getDereferenceableBytes())
+        if (!unboundedDMA && arg.getArgNo() < bytes.size() && arg.getDereferenceableBytes())
           bytes[arg.getArgNo()] = static_cast<uint32_t>(arg.getDereferenceableBytes());
     }
     mlir::frisk::lowerWideAsyncDMAToBufferAsm(*module, sizes);

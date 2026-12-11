@@ -4,9 +4,15 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace mlir::pipeline {
+// User-authored DSL opt-in; the legacy spelling remains supported.
+inline constexpr StringLiteral loopPipelineOptAttr = "frisk.pipeline_opt";
 inline constexpr StringLiteral loopPipelineHintAttr = "frisk.pipeline_hint";
 inline constexpr StringLiteral loopBufferSlotsAttr = "frisk.buffer_slots";
 inline constexpr StringLiteral bufferVersionedAttr = "pipeline.buffer_versioned";
+
+inline bool hasLoopPipelineHint(Operation *op) {
+  return op->hasAttr(loopPipelineOptAttr) || op->hasAttr(loopPipelineHintAttr);
+}
 
 // Storage and scheduling are separate transformations. Storage establishes
 // explicit families/versions while preserving serial issue and wait order.

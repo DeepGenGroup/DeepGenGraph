@@ -28,7 +28,6 @@ namespace mlir::pipeline {
 using namespace mlir;
 
 namespace {
-constexpr StringLiteral hintName = "frisk.pipeline_hint";
 // Consume storage declarations without allocating or assigning slots.
 static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
   using namespace frisk;
@@ -150,7 +149,7 @@ static void planCrossIteration(func::FuncOp kernel, Operation *loop) {
     if (!step || step.value() <= 0 || !scf.getInductionVar().getType().isIndex()) return;
     body = scf.getBody(); iv = scf.getInductionVar();
   } else return;
-  if (loop->hasAttr(crossIterationPlanAttr) || loop->hasAttr(hintName) ||
+  if (loop->hasAttr(crossIterationPlanAttr) || hasLoopPipelineHint(loop) ||
       loop->hasAttr(loopBufferSlotsAttr) ||
       hasAnyScheduleAttr(loop) || !isInBlockUniformControlFlow(body->getTerminator())) return;
   DominanceInfo dominance(kernel);
