@@ -8,9 +8,9 @@ fi
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 input_mlir="${1:-$repo_root/blockIR_causal_dynshape.mlir}"
 output_llvm="${2:-$repo_root/kernel_causal_dynshape.ll}"
-env FRISK_GM_TO_SHM_MODE=async FRISK_GM_TO_SHM_ALIGNMENT=16 \
-  "$repo_root/Frisk/build/src/FriskExe" \
-  --input_ir=frisk.block_ir --input="$input_mlir" --output="$output_llvm" \
+env WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
+  "$repo_root/Weft/build/bin/weftc" \
+  --input_ir=weft.block_ir --input="$input_mlir" --output="$output_llvm" \
   --pipeline=0 --reorder=1 --pack-shared=1 --wmma-layout=3.3 \
   --math=approx --threads=256 --block-warps=4,1 \
   --register-lifetimes=1 --uniform-masks=1 --prefetch-packets=1 \

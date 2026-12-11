@@ -76,7 +76,7 @@ Python 需要 3.9 或以上；运行 CPU 导出流程只需要标准库。
 
 若出现 GLIBC / GLIBCXX 版本错误，或目标主机不是 x86-64：
   使用同版项目源码在目标环境编译 MyTest；
-  将产物 Frisk/build/src/FriskExe 放到本包根目录 ./MyTest；
+  将产物 Weft/build/bin/weftc 放到本包根目录 ./MyTest；
   或在 env.sh 中设置 MYTEST=/目标路径/MyTest。
   不要只替换系统 glibc。此包没有完整 C++ 源码，不能在包内运行 --build。
 

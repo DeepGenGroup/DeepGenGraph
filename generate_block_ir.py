@@ -52,7 +52,7 @@ def specialize_tiles(source, mode, d):
     for line in source.splitlines(keepends=True):
         definition = re.match(r"\s*%([\w]+)(?::\d+)? = ", line)
         name = definition[1] if definition else None
-        copy = re.match(r"\s*frisk.copy %([\w]+) ", line)
+        copy = re.match(r"\s*weft.copy %([\w]+) ", line)
         shapes = None
         if name in (qk, pv):
             shapes = ([(BM, d), (d, BN), (BM, BN), (BM, BN)] if name == qk
@@ -123,16 +123,16 @@ def generate_ir(b, h, s, d, mode):
                  "%block_id_z, %block_id_y, %arg4, 0", (BN, d)),
     }
     for arg, (old, new, (rows, cols)) in views.items():
-        source = replace_checked(source, f"frisk.buffer_view %{arg}[{old}], ranges = [128, 128]",
-                                 f"frisk.buffer_view %{arg}[{new}], ranges = [{rows}, {cols}]")
+        source = replace_checked(source, f"weft.buffer_view %{arg}[{old}], ranges = [128, 128]",
+                                 f"weft.buffer_view %{arg}[{new}], ranges = [{rows}, {cols}]")
     source = replace_checked(source,
         "(0, (d2 * 32 + d1 + (d0 * 16384) floordiv 524288) mod 32, (d0 * 128) mod 4096, 0)",
         f"(d2, d1, d0 * {BM}, 0)")
     if mode == "noncausal":
         source = replace_checked(source, "affine.for %arg4 = 0 to 4096 step 128",
                                  f"affine.for %arg4 = 0 to {s} step {BN}")
-        source = replace_checked(source, "attributes {frisk.block_warps",
-                                 f"attributes {{frisk.attention_tiles = array<i64: {BK}, {BK}>, frisk.block_warps")
+        source = replace_checked(source, "attributes {weft.block_warps",
+                                 f"attributes {{weft.attention_tiles = array<i64: {BK}, {BK}>, weft.block_warps")
     # exp2-based softmax: exp(qk/sqrt(D)) = exp2(qk*log2(e)/sqrt(D)).
     # Preserve the original literal exactly for the original D.
     scale = "0.127531052" if d == 128 else f"{math.log2(math.e) / math.sqrt(d):.9e}"

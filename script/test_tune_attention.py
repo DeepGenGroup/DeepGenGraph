@@ -18,8 +18,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import TuneAttention as tune
-if (ROOT / "Frisk").is_dir():
-    from Frisk import generate_attention_ir as generator
+if (ROOT / "Weft").is_dir():
+    from Weft import generate_attention_ir as generator
 else:
     import generate_attention_ir as generator
 
@@ -118,23 +118,23 @@ class TuneAttentionTest(unittest.TestCase):
 scf.for %outer = %a to %b step %s {
   scf.for %dk = %a to %b step %s {
     "test.op"() {text = "}", value = 1} : () -> ()
-    scf.for %inner = %a to %b step %s { } {frisk.pipeline_hint = 3 : i64}
+    scf.for %inner = %a to %b step %s { } {weft.pipeline_hint = 3 : i64}
   } {other = {array = [1, 2], text = "http://test"}, // keep other attributes
-     "frisk.pipeline_hint" = 2 : i64, frisk.simplify_loop}
-} {frisk.pipeline_hint = 4 : i64}
+     "weft.pipeline_hint" = 2 : i64, weft.simplify_loop}
+} {weft.pipeline_hint = 4 : i64}
 '''
         changed = tune.prepare_input(source, tune.BASE, "dk")
         self.assertIn('other = {array = [1, 2], text = "http://test"}', changed)
-        self.assertIn("frisk.pipeline_hint = 3 : i64", changed)
-        self.assertIn("frisk.pipeline_hint = 4 : i64", changed)
-        self.assertNotIn('"frisk.pipeline_hint" = 2', changed)
-        self.assertEqual(changed.count("frisk.simplify_loop"), 1)
+        self.assertIn("weft.pipeline_hint = 3 : i64", changed)
+        self.assertIn("weft.pipeline_hint = 4 : i64", changed)
+        self.assertNotIn('"weft.pipeline_hint" = 2', changed)
+        self.assertEqual(changed.count("weft.simplify_loop"), 1)
         self.assertEqual(tune.prepare_input(changed, tune.BASE, "dk"), changed)
 
     def test_no_attributes_and_duplicate_iv(self):
         source = "scf.for %dk = %a to %b step %s { }\n"
         cfg = dict(tune.BASE, **{"pipeline-stages": "3", "loop-mark": "0"})
-        self.assertIn("{frisk.pipeline_hint = 3 : i64}", tune.prepare_input(source, cfg, "dk"))
+        self.assertIn("{weft.pipeline_hint = 3 : i64}", tune.prepare_input(source, cfg, "dk"))
         for invalid in ("", source + source):
             with self.assertRaises(ValueError):
                 tune.prepare_input(invalid, cfg, "dk")
@@ -309,8 +309,8 @@ scf.for %outer = %a to %b step %s {
 
     def test_retention_diagnostics_do_not_confuse_budget_with_actual_use(self):
         diagnostics = ("RetainInvariantFragments: 4 operand tiles retained; budget 32 words/thread\n"
-                       "frisk.retained_words = 32 : i32\n")
-        facts = tune.ir_facts("",diagnostics+"frisk.retained_words = 32 : i32\n"*4)
+                       "weft.retained_words = 32 : i32\n")
+        facts = tune.ir_facts("",diagnostics+"weft.retained_words = 32 : i32\n"*4)
         self.assertEqual(facts["retention_reports"],[dict(operand_tiles=4,budget_words_per_thread=32)])
         self.assertEqual(facts["retained_loop_words_observed"],[32])
         facts = tune.ir_facts("","RetainInvariantFragments: 0 operand tiles retained; budget 32 words/thread\n")
@@ -387,7 +387,7 @@ scf.for %outer = %a to %b step %s {
                 "%x = load <4 x half>, ptr addrspace(3) %p\n")
         log = ("Shared swizzle: argument 1 byte bit 6 ^= 8, DMA=16 bytes, aliases=2\n"
                "CanonicalizeLDSGEPs: Attn_p2: 124 proven constant offsets\n"
-               "frisk.workgroup_order = array<i64: 8, 0, 1, 1>\n" * 2)
+               "weft.workgroup_order = array<i64: 8, 0, 1, 1>\n" * 2)
         facts = tune.ir_facts(text, log)
         self.assertEqual(facts["buffer_dma128_sites"],1)
         self.assertEqual(facts["buffer_dma32_sites"],1)
@@ -611,7 +611,7 @@ except KeyboardInterrupt:
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             original = directory / "original.mlir"
-            source = "scf.for %dk = %a to %b step %s { } {frisk.pipeline_hint}\n"
+            source = "scf.for %dk = %a to %b step %s { } {weft.pipeline_hint}\n"
             original.write_text(source)
             tool = directory / "fake_mytest"
             tool.write_text('''#!/usr/bin/env python3
@@ -619,7 +619,7 @@ import sys
 from pathlib import Path
 Path(sys.argv[3]).write_text("@shm_0 = addrspace(3) global [16384 x i8] undef, align 16\\n"
                            "define amdgpu_kernel void @Attn_p2() {\\n  ret void\\n}\\n")
-print("---------- after frisk-auto-pipeline ---------\\nmodule {\\n}\\n")
+print("---------- after weft-auto-pipeline ---------\\nmodule {\\n}\\n")
 print("SimplifyLoopControl: 1 small loops specialized")
 ''')
             tool.chmod(0o755)
@@ -635,7 +635,7 @@ print("SimplifyLoopControl: 1 small loops specialized")
             cfg = json.loads((candidate / "config.json").read_text())
             self.assertEqual(cfg["command"][4], str(candidate / "input.mlir"))
             self.assertNotIn("pipeline_hint", (candidate / "input.mlir").read_text())
-            self.assertIn("frisk.simplify_loop", (candidate / "input.mlir").read_text())
+            self.assertIn("weft.simplify_loop", (candidate / "input.mlir").read_text())
             _, preview, _ = self.invoke("--case", "nohint-unrolled-32k", "--dry-run",
                                         "--input", str(original), "--tool", str(tool))
             subprocess.run(["bash", "-e", "-c", preview], cwd=directory, check=True,

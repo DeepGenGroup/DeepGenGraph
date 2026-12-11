@@ -126,7 +126,7 @@ def main():
     parser.add_argument('files', type=Path, nargs='+')
     parser.add_argument('--json', type=Path)
     parser.add_argument('--compile-log', type=Path,
-                        help='Include actual pass decisions from FriskExe stdout/stderr')
+                        help='Include actual pass decisions from weftc stdout/stderr')
     args = parser.parse_args()
     reports = []
     for path in args.files:
@@ -143,7 +143,7 @@ def main():
             r'V double buffer:|Shared execution plan:|Dynamic DMA windows:|'
             r'Loop layout handoff:|Canonical thread IDs:|Compact thread indices:|'
             r'OptimizeRegisterLifetimes:|Compact integer comparisons:).*$', log, re.M)
-        reports.append(dict(path=str(args.compile_log), kind='Frisk pass decisions',
+        reports.append(dict(path=str(args.compile_log), kind='Weft pass decisions',
                             decisions=list(dict.fromkeys(decisions))))
     output = json.dumps(reports, indent=2) + '\n'
     if args.json:

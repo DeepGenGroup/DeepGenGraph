@@ -20,7 +20,7 @@ BACKEND_TOOLS = ("llvm-link", "opt", "llc", "ld.lld")
 
 def companion(name):
     for parent in (ROOT, *ROOT.parents):
-        for directory in (parent, parent / "Frisk"):
+        for directory in (parent, parent / "Weft"):
             path = directory / name
             if path.is_file():
                 return path
@@ -28,11 +28,11 @@ def companion(name):
 
 
 def default_tool():
-    for name in ("FriskExe", "MyTest"):
+    for name in ("weftc", "MyTest"):
         if (ROOT / name).is_file():
             return ROOT / name
     for parent in (ROOT, *ROOT.parents):
-        path = parent / "Frisk/build/src/FriskExe"
+        path = parent / "Weft/build/bin/weftc"
         if path.is_file():
             return path
     return ROOT / "MyTest"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild the measured causal/noncausal baselines with FriskExe, preserving originals."""
+"""Rebuild the measured causal/noncausal baselines with weftc, preserving originals."""
 import argparse
 from datetime import datetime
 import difflib
@@ -11,7 +11,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-FRISK = ROOT / "Frisk"
+WEFT = ROOT / "Weft"
 MEASUREMENTS = {
     "causal": {"hsaco_median_ms": 1.0721519589424133,
                "pytorch_sdpa_median_ms": 1.1107909679412842,
@@ -41,11 +41,11 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
         parser.error("--tag must contain only letters, digits, underscores or hyphens")
-    compiler = FRISK / "build/src/FriskExe"
+    compiler = WEFT / "build/bin/weftc"
     modes = ("causal", "noncausal") if args.mode == "both" else (args.mode,)
     for mode in modes:
-        baseline = FRISK / f"generated_ir/multiversion_buffer_split_{mode}_20261201"
-        output = FRISK / f"generated_ir/friskexe_{mode}_{args.tag}"
+        baseline = WEFT / f"generated_ir/multiversion_buffer_split_{mode}_20261201"
+        output = WEFT / f"generated_ir/weftexe_{mode}_{args.tag}"
         # Require a new destination so previous results and records stay intact.
         output.mkdir(parents=True, exist_ok=False)
         for name in ("test_input.mlir", "command.sh", "kernel.launch.json"):
@@ -64,7 +64,7 @@ def main():
         equal = old == new
         (output / "baseline.diff").write_text("".join(difflib.unified_diff(
             old.splitlines(keepends=True), new.splitlines(keepends=True),
-            fromfile="baseline (normalized paths)", tofile="FriskExe (normalized paths)")))
+            fromfile="baseline (normalized paths)", tofile="weftc (normalized paths)")))
         record = {
             "generated_at": datetime.now().astimezone().isoformat(),
             "compiler": str(compiler), "compiler_sha256": sha(compiler),

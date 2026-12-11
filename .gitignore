@@ -1,5 +1,6 @@
 *.pyc
 3rd/deepgengraph/.cache/
 generated_ir/
-Frisk/build/
-Frisk/generated_ir/
+Weft/build/
+Weft/generated_ir/
+Weft/__pycache__

@@ -2,7 +2,7 @@
 """
 affine_buffer_visualizer.py
 
-A lightweight MLIR Affine/Frisk access visualizer.
+A lightweight MLIR Affine/Weft access visualizer.
 
 Designed for IR containing:
   * affine.for
@@ -10,7 +10,7 @@ Designed for IR containing:
   * arith.constant (integer/index)
   * arith.addi/subi/muli (integer/index)
   * affine.load / affine.store
-  * frisk.copy ... at(...) [affine_map<...>]
+  * weft.copy ... at(...) [affine_map<...>]
 
 It interprets the loop nest directly rather than generating Python source first.
 
@@ -21,33 +21,33 @@ Dependencies:
 
 Examples:
     # List discovered buffers/access sites
-    python affine_buffer_visualizer.py frisk.mlir --list
+    python affine_buffer_visualizer.py weft.mlir --list
 
     # Visualize every affine.load/store touching qkme
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme --op affine --thread 0:128
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme --op affine --thread 0:128
 
-    # Visualize frisk.copy accesses whose mapped (x,y) are on qkme
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme --op copy --thread 0:128
+    # Visualize weft.copy accesses whose mapped (x,y) are on qkme
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme --op copy --thread 0:128
 
     # Select one access site
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme --site 3 --thread 0:128
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme --site 3 --thread 0:128
 
     # Fix external SSA values used by loop bounds
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme \
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme \
         --set block_id_y=0 --set block_id_x=0 --thread 0:128
 
     # Color points by thread / loop label / SSA induction variable
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme \
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme \
         --thread 0:128 --color-by thread_id_x
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme \
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme \
         --thread 0:128 --color-by br0
 
     # Plot only points produced under one dynamic SSA/loop value
-    python affine_buffer_visualizer.py frisk.mlir --buffer qkme \
+    python affine_buffer_visualizer.py weft.mlir --buffer qkme \
         --thread 0:1 --set block_id_x=0 --set block_id_y=1 --where arg4=128
 
 Notes:
-  1. For frisk.copy with at(...) [affine_map<...>], this script interprets the
+  1. For weft.copy with at(...) [affine_map<...>], this script interprets the
      affine_map result as the (x,y,...) coordinates of the LARGE memref side.
      If exactly one side is rank-2+ and the other is a small local fragment,
      this normally matches the intended layout visualization.
@@ -390,7 +390,7 @@ def eval_map(map_text: str, dim_values: Sequence[int], symbol_values: Sequence[i
 
 MEMREF_RE = re.compile(r"memref<([^>]+)>")
 ALLOC_RE = re.compile(
-    r"^(?P<res>%[\w.$-]+|%\d+)\s*=\s*(?:frisk\.alloc_buffer|memref\.alloca)"
+    r"^(?P<res>%[\w.$-]+|%\d+)\s*=\s*(?:weft\.alloc_buffer|memref\.alloca)"
     r".*?->?\s*memref<(?P<body>[^>]+)>"
 )
 
@@ -408,7 +408,7 @@ def parse_memref_type(body: str) -> Optional[Tuple[int, ...]]:
 def discover_shapes(text: str) -> Dict[str, Tuple[int, ...]]:
     shapes = {}
     # 通过 SSA 定义行上的 memref<...> 反推出 buffer shape，后面用于列表展示和
-    # frisk.copy 的“大 buffer / 小 fragment”判断。
+    # weft.copy 的“大 buffer / 小 fragment”判断。
     # Generic SSA result whose line has "-> memref<...>"
     for line in text.splitlines():
         lhs = re.match(r"\s*(%[\w.$-]+|%\d+)\s*=", line)
@@ -479,7 +479,7 @@ def parse_integer_arith(line: str):
 @lru_cache(maxsize=None)
 def parse_affine_mem_access(line: str):
     # affine.load %qkme[%28, %29] / affine.store %v, %qkme[%28, %29]
-    # 返回统一的 read/write 语义，便于后面和 frisk.copy 的访问点合并处理。
+    # 返回统一的 read/write 语义，便于后面和 weft.copy 的访问点合并处理。
     m = re.search(r"\baffine\.(load|store)\b", line)
     if not m:
         return None
@@ -496,11 +496,11 @@ def parse_affine_mem_access(line: str):
     return kind, buffer, indices
 
 @lru_cache(maxsize=None)
-def parse_frisk_copy(line: str):
-    if "frisk.copy" not in line:
+def parse_weft_copy(line: str):
+    if "weft.copy" not in line:
         return None
     m = re.search(
-        r"frisk\.copy\s+(%[\w.$-]+|%\d+)\s+to\s+(%[\w.$-]+|%\d+)",
+        r"weft\.copy\s+(%[\w.$-]+|%\d+)\s+to\s+(%[\w.$-]+|%\d+)",
         line,
     )
     if not m:
@@ -750,7 +750,7 @@ class Interpreter:
                     continue
 
             if self.op_mode in ("all", "copy"):
-                cp = parse_frisk_copy(line)
+                cp = parse_weft_copy(line)
                 if cp:
                     src, dst, at_values, map_text = cp
                     src_shape, dst_shape = parse_copy_memref_shapes(line)
@@ -758,14 +758,14 @@ class Interpreter:
                     mapped_shape = src_shape if mapped_buffer == src else dst_shape
                     kind = "read" if mapped_buffer == src else "write"
                     site_id = self.record_site(
-                        node.line_no, f"frisk.copy.{kind}", mapped_buffer, line, mapped_shape
+                        node.line_no, f"weft.copy.{kind}", mapped_buffer, line, mapped_shape
                     )
                     if self.may_record(site_id, mapped_buffer):
                         if map_text is None or not at_values:
                             # Whole-buffer copy: no meaningful elementwise coordinate available.
                             continue
                         try:
-                            # frisk.copy 的坐标由 at(...) 实参经过 affine_map 映射得到。
+                            # weft.copy 的坐标由 at(...) 实参经过 affine_map 映射得到。
                             vals = [get_value(x, env) for x in at_values]
                             coord = eval_map(map_text, vals)
                             self.append_point(
@@ -810,7 +810,7 @@ def find_last_relevant_access_line(
                 if buffer == selected:
                     last_line = stmt.line_no if last_line is None else max(last_line, stmt.line_no)
         if op_mode in ("all", "copy"):
-            cp = parse_frisk_copy(line)
+            cp = parse_weft_copy(line)
             if cp:
                 src, dst, _, _ = cp
                 src_shape, dst_shape = parse_copy_memref_shapes(line)
@@ -1084,7 +1084,7 @@ def main():
     ap = argparse.ArgumentParser(
         description="Interpret affine loop/access patterns and visualize rank-2 buffer IO points."
     )
-    ap.add_argument("mlir", type=Path, default="/data2/xsl/DeepGenGraph/3rd/deepgengraph/build/frisk.mlir")
+    ap.add_argument("mlir", type=Path, default="/data2/xsl/DeepGenGraph/Weft/build/weft.mlir")
     ap.add_argument("--list", action="store_true", help="list access sites and exit")
     ap.add_argument("--buffer", help="SSA buffer name, with or without %%")
     ap.add_argument("--op", choices=["all", "affine", "copy"], default="all",
@@ -1178,10 +1178,10 @@ def main():
     # 动态 Point 里原来的 site_id 是单个 Interpreter 内部编号，需要映射到合并后的全局编号。
     for p in all_points:
         static_kind = f"affine.{p.kind}"
-        # frisk.copy points need alternate static kind.
+        # weft.copy points need alternate static kind.
         candidates = [
             (p.line_no, static_kind, p.buffer),
-            (p.line_no, f"frisk.copy.{p.kind}", p.buffer),
+            (p.line_no, f"weft.copy.{p.kind}", p.buffer),
         ]
         for key in candidates:
             if key in renumber:

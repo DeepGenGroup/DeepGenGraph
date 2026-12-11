@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $# -eq 0 ]]; then
-  echo "Usage: bash $0 INPUT.mlir [FriskExe options...]" >&2
+  echo "Usage: bash $0 INPUT.mlir [weftc options...]" >&2
   exit 1
 fi
 input_mlir="$1"
@@ -11,9 +11,9 @@ if [[ ! -f "$input_mlir" ]]; then
   exit 1
 fi
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-env FRISK_GM_TO_SHM_MODE=async FRISK_GM_TO_SHM_ALIGNMENT=16 \
-  "$repo_root/Frisk/build/src/FriskExe" \
-  --input_ir=frisk.block_ir \
+env WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
+  "$repo_root/Weft/build/bin/weftc" \
+  --input_ir=weft.block_ir \
   --input="$input_mlir" --pipeline=0 --output="$repo_root/kernel_noncausal.ll" \
   --reorder=1 --pack-shared=1 --wmma-layout=3.3 --math=approx \
   --threads=256 --block-warps=4,1 --register-lifetimes=1 --uniform-masks=1 \

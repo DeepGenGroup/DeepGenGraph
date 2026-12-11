@@ -27,7 +27,7 @@ class GenerateBlockIRTest(unittest.TestCase):
                     self.assertEqual(config["blockDims"], [256, 1, 1])
                     self.assertIn(f"memref<{b}x{h}x{s}x{d}xf16, strided<[{h*s*d}, {s*d}, {d}, 1]>", ir)
                     self.assertIn(f"memref<{b}x{h}x{d}x{s}xf16, strided<[{h*s*d}, {s*d}, 1, {d}]>", ir)
-                    self.assertIn("frisk.attention_tiles = array<i64: 32, 32>", ir)
+                    self.assertIn("weft.attention_tiles = array<i64: 32, 32>", ir)
                     scale = float(re.search(r"%cst = arith.constant (\S+) : f32", ir)[1])
                     expected = 0.127531052 if d == 128 else math.log2(math.e) / math.sqrt(d)
                     self.assertAlmostEqual(scale, expected, places=8)
@@ -49,7 +49,7 @@ class GenerateBlockIRTest(unittest.TestCase):
             self.assertEqual(ir.count("mask %v_mem_mask : tensor<128x64xi1>"), 1)
             self.assertIn("%mem_seq_len = arith.constant 129 : index", ir)
             self.assertIn("sizes = [128, 128], type = f32", ir)
-            gemms = [line for line in ir.splitlines() if "frisk.gemm(" in line]
+            gemms = [line for line in ir.splitlines() if "weft.gemm(" in line]
             self.assertIn("memref<128x64xf16, 3>, memref<64x128xf16, 3>, memref<128x128xf32>", gemms[0])
             self.assertIn("memref<128x128xf16, 3>, memref<128x64xf16, 3>, memref<128x64xf32>", gemms[1])
             if mode == "causal":
@@ -79,10 +79,10 @@ class GenerateBlockIRTest(unittest.TestCase):
                 self.assertEqual(config["input"], str(path))
                 self.assertEqual(config["causal"], mode == "causal")
 
-    @unittest.skipUnless((ROOT / "Frisk/build/src/test/ThreadTilingTest").is_file(),
-                         "Frisk MLIR verifier is not built")
+    @unittest.skipUnless((ROOT / "Weft/build/src/test/ThreadTilingTest").is_file(),
+                         "Weft MLIR verifier is not built")
     def test_mlir_verifier(self):
-        tool = ROOT / "Frisk/build/src/test/ThreadTilingTest"
+        tool = ROOT / "Weft/build/src/test/ThreadTilingTest"
         for shape in ((1, 32, 4096, 128), (2, 8, 4100, 64), (3, 2, 1, 32),
                       (2, 3, 128, 128), (2, 1, 129, 96), (1, 2, 256, 256)):
             for mode in ("causal", "noncausal"):

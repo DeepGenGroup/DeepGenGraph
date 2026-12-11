@@ -28,12 +28,12 @@ ROOT = Path(__file__).resolve().parent
 
 def default_paths():
     repo = next((path for path in (ROOT, *ROOT.parents)
-                 if (path / "Frisk/src/test/test_input_shared_d.mlir").is_file()), ROOT)
-    tool = next((ROOT / name for name in ("FriskExe", "MyTest")
-                 if (ROOT / name).is_file()), repo / "Frisk/build/src/FriskExe")
+                 if (path / "Weft/src/test/test_input_shared_d.mlir").is_file()), ROOT)
+    tool = next((ROOT / name for name in ("weftc", "MyTest")
+                 if (ROOT / name).is_file()), repo / "Weft/build/bin/weftc")
     source = ROOT / "test_input_shared_d.mlir"
     if not source.is_file():
-        source = repo / "Frisk/src/test/test_input_shared_d.mlir"
+        source = repo / "Weft/src/test/test_input_shared_d.mlir"
     return source, tool
 
 
@@ -57,7 +57,7 @@ def input_paths(args, default_input):
 
 def companion_script(name):
     directories = [directory for path in (ROOT, *ROOT.parents)
-                   for directory in (path, path / "Frisk")]
+                   for directory in (path, path / "Weft")]
     return next((path / name for path in directories
                  if (path / name).is_file()), ROOT / name)
 
@@ -200,7 +200,7 @@ def launch_config(source, llvm_ir, k_layout="bhsd"):
     kernel_code = code[re.search(r"deepgengraph\.kernel\s+@Attn_p2\b", code).start():]
     # Tail masks also exist in non-causal attention. New generators declare
     # the mode explicitly; retain mask inference for historical aligned IR.
-    declared = re.search(r"\bfrisk\.attention_causal\s*=\s*(true|false)\b", kernel_code)
+    declared = re.search(r"\bweft\.attention_causal\s*=\s*(true|false)\b", kernel_code)
     causal = declared[1] == "true" if declared else bool(re.search(r"\bdeepgengraph\.mask\b", kernel_code))
     return {"schema_version": 1, "kernel": "Attn_p2", "shape": [b, h, s, d],
             "grid": grid, "block": block, "shared_mem": 0, "k_layout": k_layout,
@@ -270,10 +270,10 @@ online-baseline 只设置编译参数，不会将已有输入转换为 online so
 
 三个独立控制：
   pipeline=0|1                 MyTest 的旧位置参数，控制手工 pipeline 调度。
-                               0 不会关闭 frisk.pipeline_hint 自动流水线！
-  pipeline-stages=none|keep|N   修改目标循环的 frisk.pipeline_hint；none 删除，
+                               0 不会关闭 weft.pipeline_hint 自动流水线！
+  pipeline-stages=none|keep|N   修改目标循环的 weft.pipeline_hint；none 删除，
                                keep 保留输入，N 为 1..64；1 禁用，2 双缓冲。
-  loop-mark=0|1|keep           控制目标循环的 frisk.simplify_loop；1 启用，
+  loop-mark=0|1|keep           控制目标循环的 weft.simplify_loop；1 启用，
                                允许 nohint 循环独立展开；0 关闭，keep 保留。
   simplify-loop-control=0|1    是否运行循环简化 Pass（默认 1）。
   coalesce-waits=0|1           是否合并重复 wait/barrier（此处默认 0）。
@@ -284,7 +284,7 @@ online-baseline 只设置编译参数，不会将已有输入转换为 online so
   local-reduce-chains=4 local-reduce-min-inputs=16 local-reduce-ops=all
     ops 可为 add,mul,and,or,xor,min,max 的逗号组合；min-inputs 至少为 chains 的两倍。
 默认 --loop-iv auto：有 %dk 时修改该循环；共享 tensor 输入则修改 QK lowering 提示。
-共享输入使用 frisk.qk_pipeline_hint / frisk.qk_simplify_loop；后者缺省为 true。
+共享输入使用 weft.qk_pipeline_hint / weft.qk_simplify_loop；后者缺省为 true。
 所有当前输入使用共享 tensor IR；qk-tile/vo-tile 在 block 层独立分块。
 strict 模式保留 QK=D；显式请求更小 QK 会报错，失败会记录到汇总。
 显式 --loop-iv dk 时，只修改唯一的 scf.for %dk；缺失或不唯一时报错。
@@ -308,8 +308,8 @@ lds-bytes 修改导出 IR，不属于 MyTest argv。
   threads：64..1024 的 64 倍数；waves：M,N，各 1..16，M*N=threads/64。
   reuse：非负 32 位整数，LDS fragment 寄存器复用预算 words/thread，0=关闭；
     它不是 Q/K/V 共享内存空间复用 Pass 的开关。
-  copy：legacy/async/sync/hybrid，对应 FRISK_GM_TO_SHM_MODE。
-  alignment：0 或正的 2 次幂，字节，对应 FRISK_GM_TO_SHM_ALIGNMENT；
+  copy：legacy/async/sync/hybrid，对应 WEFT_GM_TO_SHM_MODE。
+  alignment：0 或正的 2 次幂，字节，对应 WEFT_GM_TO_SHM_ALIGNMENT；
     是调用者对 tile 起始地址的对齐保证，不是自动补齐。当前基线为 16。
   dma-pack：legacy/useKPack/noKPack；后两种要求 copy=async。
   dma-export：auto/split32/hcu128/asm128；auto 随 copy 选择，async/hybrid
@@ -635,8 +635,8 @@ def prepare_input(source, cfg, iv):
             begin = i + 1
     fields.append(raw[begin:].strip())
     updates = {}
-    pipeline_key = "frisk.qk_pipeline_hint" if shared else "frisk.pipeline_hint"
-    simplify_key = "frisk.qk_simplify_loop" if shared else "frisk.simplify_loop"
+    pipeline_key = "weft.qk_pipeline_hint" if shared else "weft.pipeline_hint"
+    simplify_key = "weft.qk_simplify_loop" if shared else "weft.simplify_loop"
     if cfg["pipeline-stages"] != "keep":
         stages = cfg["pipeline-stages"]
         updates[pipeline_key] = None if stages == "none" else f"{pipeline_key} = {stages} : i64"
@@ -689,7 +689,7 @@ def pad_lds(text, size):
 
 
 def ir_facts(text, diagnostics):
-    marker = "---------- after frisk-auto-pipeline ---------\n"
+    marker = "---------- after weft-auto-pipeline ---------\n"
     staged = diagnostics.split(marker, 1)[1].split("\n}\n", 1)[0] if marker in diagnostics else ""
     counts = re.findall(r"SimplifyLoopControl: (\d+) small loops specialized", diagnostics)
     return {"static_lds_bytes": lds_bytes(text),
@@ -742,7 +742,7 @@ def ir_facts(text, diagnostics):
             # MLIR snapshots repeat the same loop attributes. Report distinct
             # observed values, never sum snapshots or infer use from the budget.
             "retained_loop_words_observed": sorted(set(map(int, re.findall(
-                r"frisk\.retained_words = (\d+) : i32", diagnostics)))),
+                r"weft\.retained_words = (\d+) : i32", diagnostics)))),
             "shared_swizzle_plans": [dict(argument=int(arg), source_bit=int(src),
                                            target_bit=int(dst), dma_bytes=16, aliases=int(aliases))
                 for arg, dst, src, aliases in re.findall(
@@ -750,7 +750,7 @@ def ir_facts(text, diagnostics):
             "lds_gep_reported_offsets": sum(map(int, re.findall(
                 r"CanonicalizeLDSGEPs: [^\n]*: (\d+) proven constant offsets", diagnostics))),
             "workgroup_orders": [list(map(int, values)) for values in sorted(set(re.findall(
-                r"frisk\.workgroup_order = array<i64: (\d+), (\d+), (\d+), ([01])>", diagnostics)))]}
+                r"weft\.workgroup_order = array<i64: (\d+), (\d+), (\d+), ([01])>", diagnostics)))]}
 
 
 def main(argv=None):
@@ -778,7 +778,7 @@ def main(argv=None):
     mode.add_argument("--pad-lds", type=Path, metavar="IR", help="仅对指定 IR 应用 --set lds-bytes=N")
     mode.add_argument("--write-launch-config", type=Path, metavar="IR",
                       help="从 --input 与 LLVM IR 写入 IR 同目录的 launch.json")
-    p.add_argument("--build", action="store_true", help="构建 Frisk/build/src/FriskExe（兼容旧 MyTest 构建）")
+    p.add_argument("--build", action="store_true", help="构建 Weft/build/bin/weftc（兼容旧 MyTest 构建）")
     p.add_argument("--jobs", type=int, default=2, help="构建并发数，默认 2；候选串行生成")
     p.add_argument("--timeout", type=float, default=300, help="每个候选编译超时秒数，默认 300")
     p.add_argument("--llvm-as", type=Path, help="可选的 LLVM IR 语法/验证工具")
@@ -1023,8 +1023,8 @@ def main(argv=None):
     def command(cfg, output, source):
         # 显式设置这两个环境变量，避免 shell 中的同名变量污染对照实验。
         env = dict(copy="legacy", alignment="0") if cfg is None else cfg
-        cmd = ["env", "FRISK_GM_TO_SHM_MODE=" + env["copy"],
-               "FRISK_GM_TO_SHM_ALIGNMENT=" + env["alignment"], str(tool), str(source),
+        cmd = ["env", "WEFT_GM_TO_SHM_MODE=" + env["copy"],
+               "WEFT_GM_TO_SHM_ALIGNMENT=" + env["alignment"], str(tool), str(source),
                "0" if cfg is None else cfg["pipeline"], str(output)]
         if cfg is not None:
             explicit = dict(cfg)
@@ -1106,10 +1106,10 @@ def main(argv=None):
         summary_dir.mkdir(parents=True, exist_ok=True)
     if a.build:
         build_dir = tool.parent.parent
-        supported = ((tool.name == "FriskExe" and tool.parent.name == "src") or
+        supported = ((tool.name == "weftc" and tool.parent.name in {"bin", "src"}) or
                      (tool.name == "MyTest" and tool.parent.name == "test"))
         if not supported or not (build_dir / "CMakeCache.txt").is_file():
-            p.error("--build 要求 --tool 位于 build/src/FriskExe 或旧 build/test/MyTest，且 build 中有 CMakeCache.txt")
+            p.error("--build 要求 --tool 位于 build/bin/weftc 或旧 build/test/MyTest，且 build 中有 CMakeCache.txt")
         subprocess.run(["cmake", "--build", str(build_dir), "--target", tool.name,
                         "-j", str(a.jobs)], check=True)
     if not tool.is_file() or not os.access(tool, os.X_OK):
@@ -1117,7 +1117,7 @@ def main(argv=None):
     assembler = a.llvm_as.resolve() if a.llvm_as else None
     if assembler and (not assembler.is_file() or not os.access(assembler, os.X_OK)):
         p.error(f"llvm-as 不可执行：{assembler}")
-    artifact_root = ROOT / "Frisk" if (ROOT / "Frisk").is_dir() else ROOT
+    artifact_root = ROOT / "Weft" if (ROOT / "Weft").is_dir() else ROOT
     out = (a.output_dir or artifact_root / "generated_ir/tune_attention").resolve()
     out.mkdir(parents=True, exist_ok=True)
     # 独立目录避免覆盖用户手动修改过的 LLVM IR；每候选 cwd 也独立。

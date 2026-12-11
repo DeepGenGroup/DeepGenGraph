@@ -24,8 +24,8 @@ import sys
 import tempfile
 
 import TuneAttention
-if (Path(__file__).resolve().parent / "Frisk").is_dir():
-    from Frisk.generate_attention_ir import ROOT, TEMPLATE, generate_ir
+if (Path(__file__).resolve().parent / "Weft").is_dir():
+    from Weft.generate_attention_ir import ROOT, TEMPLATE, generate_ir
 else:
     from generate_attention_ir import ROOT, TEMPLATE, generate_ir
 
@@ -60,8 +60,8 @@ def main(argv=None):
                         help="TuneAttention 编译预设，默认 early-wave-baseline")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="覆盖编译参数，如 --set qk-tile=64；支持键见 TuneAttention.py --help")
-    parser.add_argument("--tool", type=Path, default=TuneAttention.default_paths()[1], help="FriskExe 路径")
-    parser.add_argument("--build", action="store_true", help="先通过现有 CMake build 构建 FriskExe")
+    parser.add_argument("--tool", type=Path, default=TuneAttention.default_paths()[1], help="weftc 路径")
+    parser.add_argument("--build", action="store_true", help="先通过现有 CMake build 构建 weftc")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=300, help="每个编译/启动阶段超时秒数")
     gen_hsaco = next((ROOT / name for name in ("GenHsaco.sh", "genHsaco.sh")

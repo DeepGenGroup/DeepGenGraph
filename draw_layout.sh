@@ -1,6 +1,6 @@
 #!/bin/bash
 buffer=$1
-file=/data2/xsl/DeepGenGraph/3rd/deepgengraph/build/frisk.mlir
+file=/data2/xsl/DeepGenGraph/Weft/build/weft.mlir
 op=$2
 python affine_buffer_visualizer.py ${file} \
   --buffer ${buffer} \

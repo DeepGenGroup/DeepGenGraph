@@ -14,11 +14,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
-    "TuneAttention.py", "Frisk/generate_attention_ir.py", "Frisk/GenHsaco.sh", "launchKernel.py", "LICENSE",
+    "TuneAttention.py", "Weft/generate_attention_ir.py", "Weft/GenHsaco.sh", "launchKernel.py", "LICENSE",
     "调优参数说明.md",
-    "Frisk/src/test/test_input.mlir",
-    "Frisk/src/test/test_input_shared_d.mlir",
-    "Frisk/src/test/test_input_spidD.mlir",
+    "Weft/src/test/test_input.mlir",
+    "Weft/src/test/test_input_shared_d.mlir",
+    "Weft/src/test/test_input_spidD.mlir",
     "script/test_tune_attention.py", "script/test_launch_kernel.py", "script/test_portable_tuning.py",
 ]
 ASSETS = ["run_tuning.sh", "run_tuning.py", "tuning.json", "tuning.combinations.json",
@@ -42,7 +42,7 @@ def output_of(command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--mytest", type=Path, default=ROOT / "Frisk/build/src/FriskExe")
+    parser.add_argument("--mytest", type=Path, default=ROOT / "Weft/build/bin/weftc")
     parser.add_argument("--llvm-license", type=Path, required=True, help="LLVM LICENSE.TXT for the linked LLVM/MLIR")
     args = parser.parse_args()
     created = datetime.now(timezone.utc)
@@ -60,8 +60,8 @@ def main():
         bundle = Path(temp) / "attention-tuning"
         bundle.mkdir()
         for name in FILES:
-            # Keep moved Frisk scripts/templates beside the portable entry point.
-            dest = bundle / (Path(name).name if name.startswith("Frisk/") else name)
+            # Keep moved Weft scripts/templates beside the portable entry point.
+            dest = bundle / (Path(name).name if name.startswith("Weft/") else name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, dest)
         for name in ASSETS:
