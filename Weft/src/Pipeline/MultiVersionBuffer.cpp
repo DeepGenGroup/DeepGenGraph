@@ -208,11 +208,11 @@ struct MultiVersionBufferPass
     if (getOperation().isExternal()) return;
     Block &entry = getOperation().getBody().front();
     if (doubleBuffer) planSharedCopyStreams(getOperation(), entry);
-    for (Operation &op : entry) {
-      if (!isa<affine::AffineForOp, scf::ForOp>(op)) continue;
-      if (doubleBuffer) planSharedCopyStreams(getOperation(), op.getRegion(0).front());
-      if (crossIteration) planCrossIterationStorage(getOperation(), &op);
-    }
+    getOperation().walk([&](Operation *op) {
+      if (!pipeline::isOuterPipelineLoop(op)) return;
+      if (doubleBuffer) planSharedCopyStreams(getOperation(), op->getRegion(0).front());
+      if (crossIteration) planCrossIterationStorage(getOperation(), op);
+    });
   }
 };
 }

@@ -49,7 +49,7 @@ bool isShared(MemRefType type) {
 
 // 这三种 op lowering 后都带跨 wave 同步，都算 barrier。
 bool isBarrier(Operation *op) {
-  return isa<gpu::BarrierOp, SyncThreadsInBlockOp, WaitBufferReadyOp>(op);
+  return op && isa<gpu::BarrierOp, SyncThreadsInBlockOp, WaitBufferReadyOp>(op);
 }
 
 // Iteration-local full-overwrite proofs still require completion in this block;
@@ -516,11 +516,13 @@ struct Separation {
   SmallVector<Operation *> order;
   unsigned earlierFirst, earlierLast, laterFirst, laterLast;
   std::optional<unsigned> cyclicNextFirst;
+  Operation *exclusiveBranch = nullptr;
 };
 
-// Descend only when BOTH buffers are confined to one collective loop and their
-// contents do not survive its backedge. Other regions remain atomic; in
-// particular, barriers will never be inserted inside a divergent conditional.
+// Descend through collective loops only for iteration-local storage, and
+// through a proven block-uniform conditional when accesses are confined to
+// one arm, or to mutually exclusive arms with fresh branch-local storage.
+// Divergent regions remain atomic.
 // 在 block 内比较两块 buffer 的区间。不相交就返回；如果都被同一个循环包住且都是迭代局部，就进入循环体
 // 递归比较。返回空表示冲突，不能共用字节。
 std::optional<Separation> findSeparation(const ShmLiveInterval &a,
@@ -575,6 +577,37 @@ std::optional<Separation> findSeparation(const ShmLiveInterval &a,
   }
   if (af == al && af == bf && bf == bl) {
     Operation *loop = result.order[af];
+    if (auto branch = dyn_cast<scf::IfOp>(loop)) {
+      auto kernel = branch->getParentOfType<func::FuncOp>();
+      if (kernel && isCollectiveLoop(branch, &kernel.getBody().front())) {
+        Block *aArm = nullptr, *bArm = nullptr;
+        for (Region &region : branch->getRegions()) {
+          if (region.empty()) continue;
+          Block *arm = &region.front();
+          auto confined = [&](const ShmLiveInterval &info) {
+            return llvm::all_of(info.accesses, [&](Operation *access) {
+              return getTopLevelUser(access, arm) != nullptr;
+            });
+          };
+          bool hasA = confined(a), hasB = confined(b);
+          if (hasA && hasB)
+            return findSeparation(a, b, arm);
+          if (hasA) aArm = arm;
+          if (hasB) bArm = arm;
+        }
+        // Branch-local allocations are fresh each time the branch executes.
+        // Do not share outer storage which may retain data when its arm is
+        // skipped. A collective entry barrier protects switching arms across
+        // iterations of an enclosing loop.
+        if (aArm && bArm && aArm != bArm &&
+            branch->isProperAncestor(a.allocation) &&
+            branch->isProperAncestor(b.allocation)) {
+          result.exclusiveBranch = branch;
+          return result;
+        }
+      }
+      return std::nullopt;
+    }
     if ((a.cyclicLoop == loop || llvm::is_contained(a.iterationLocalLoops, loop)) &&
         (b.cyclicLoop == loop || llvm::is_contained(b.iterationLocalLoops, loop)))
       return findSeparation(a, b, getLoopBody(loop));
@@ -837,6 +870,13 @@ void planShmHandoffs(const ShmLivenessResult &liveness, ShmReusePlan &plan) {
         continue;
       auto separation = findSeparation(lhs, rhs, liveness.programOrder.front()->getBlock());
       assert(separation && "overlapping placements must have disjoint lifetimes");
+      if (separation->exclusiveBranch) {
+        Operation *branch = separation->exclusiveBranch;
+        if (!isBarrier(branch->getPrevNode()) &&
+            !llvm::is_contained(plan.barrierPositions, branch))
+          plan.barrierPositions.push_back(branch);
+        continue;
+      }
       auto [it, inserted] = scopeIndices.try_emplace(separation->block, scopes.size());
       if (inserted)
         scopes.push_back({separation->order, {}});

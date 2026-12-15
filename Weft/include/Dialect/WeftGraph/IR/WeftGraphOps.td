@@ -41,6 +41,18 @@ def WeftGraph_CastOp : WeftGraph_Op<"cast", [Pure]> {
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
+def WeftGraph_ToRegisterOp : WeftGraph_Op<"to_register", [Pure, SameOperandsAndResultType]> {
+  let summary = "Materialize an immutable tile in registers before later uses";
+  let description = [{
+    Preserves shape and element type. Lowering creates an SSA vector at this
+    program point, allowing transient shared staging to end before a loop.
+    Consumers may stage their own shared operand if required by matrix layout.
+  }];
+  let arguments = (ins WeftGraph_FloatTile:$input);
+  let results = (outs WeftGraph_FloatTile:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
 class WeftGraph_BinaryOp<string mnemonic> : WeftGraph_Op<mnemonic, [Pure]> {
   let summary = "Elementwise floating-point " # mnemonic # " with tile broadcasting";
   let description = [{

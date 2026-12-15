@@ -62,3 +62,8 @@ add_executable(SharedExecutionPlanTest shared_execution_plan_test.cpp)
 llvm_update_compile_flags(SharedExecutionPlanTest)
 target_link_libraries(SharedExecutionPlanTest PRIVATE
   WeftAnalysis DeepgengraphTritonIR MLIRFuncDialect MLIRParser)
+
+add_executable(SharedBudgetTest shared_budget_test.cpp)
+llvm_update_compile_flags(SharedBudgetTest)
+target_link_libraries(SharedBudgetTest PRIVATE
+  WeftPipeline WeftAnalysis WeftIR DeepgengraphTritonIR MLIRParser)

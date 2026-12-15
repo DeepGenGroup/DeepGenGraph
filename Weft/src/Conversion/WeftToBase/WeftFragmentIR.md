@@ -161,13 +161,18 @@ clamp 常量及原始/保护后分母的额外观察者仍拒绝。支持裸 QK 
 `max(peak,0)`、alpha 取 `exp2(-delta)`。未触发时直接返回原 scores/L/O/B。
 归约、GEMM、访存与同步均在条件区域外。
 
-有限 max 初值路径额外检查每行的累计 L：L=0 且 peak>-inf 时，即使不是
-循环首轮也触发重缩放。`weft.softmax_rebase_delta` 对尚未见到有效 key 的
+有限 max 初值路径用独立的 seen-peak 递推记录已经见过的 tile peak 的最大值，
+初值为 -inf。seen-peak=-inf 且 peak>-inf 时，即使不是循环首轮也触发重缩放。
+`weft.softmax_rebase_required` / `weft.softmax_rebase_delta` 的 unit 属性
+`weft.empty_row_peak` 表示状态操作数采用此编码；无此属性时保留 L=0 的旧语义。
+`weft.softmax_rebase_delta` 对尚未见到有效 key 的
 行取 peak，全遮蔽 tile 取 0；已有累计质量的行取 max(peak,0)。alpha 使用
 exp2(-max(delta,0))，空行的零状态不会产生 0*inf。这样全遮蔽行保持零，
 窗口 mask 的延迟首个有效 tile 也正确归一化。非空行仍至少保留一个权重
-不小于 1，因此出口 max(L,1) 不改变正常结果。这条路径需要观察完整行 L，
-不能将被观察的 L 递推改成仅 lane-local 的延迟求和。
+不小于 1，因此出口 max(L,1) 不改变正常结果。NaN/inf 导致的分母污染仍通过
+最终除法传播。空行判断不再读取 L，允许 L 在线程内累加、退出循环时求和；
+局部 L=0 不等于整行为空。对齐分支的 uniformity 证明可追踪 uniform memref
+的指针和 descriptor 元数据，但仍拒绝含 lane-varying offset 的 view。
 
 `weft.block_uniform` / `weft.wave_uniform` 是输出的分析提示：首轮条件为
 true/true，重缩放条件为 false/true。`getControlUniformity` 从实际 SSA、

@@ -28,6 +28,16 @@ def contracts(work):
     optimized, log = run(tool, tiled, LAZY)
     assert 'scaled-state=5' in log, log
     assert 'weft.softmax_rebase_delta' in optimized
+    # Empty-row observations use an independent peak carrier, so deferring the
+    # denominator never turns a lane with zero local mass into an empty row.
+    assert optimized.count('weft.empty_row_peak') == 2
+    required = next(line for line in optimized.splitlines() if 'weft.softmax_rebase_required' in line)
+    delta = next(line for line in optimized.splitlines() if 'weft.softmax_rebase_delta' in line)
+    state = re.search(r'weft.softmax_rebase_required %\w+, %\w+, (%\w+)', required)[1]
+    assert f', {state} ' in delta
+    state_uses = [line for line in optimized.splitlines() if re.search(re.escape(state) + r'\b', line)]
+    assert len(state_uses) == 4, state_uses  # loop arg, predicate, delta, peak update
+    assert any('weft.max' in line for line in state_uses)
     assert run(tool, optimized, LAZY)[0] == run(tool, optimized)[0]
     # The guard must remain; normal rows still have mass >= 1 after rebasing.
     guard = next(line for line in tiled.splitlines()
@@ -79,7 +89,8 @@ def numerics(work, variants):
 
     rng = np.random.default_rng(2026)
     for variant in variants:
-        kernel = runpy.run_path(str(ROOT / f'Weft/python/examples/{variant}_attention_causal_dynshape.py'))['Attn_p2']
+        example = ROOT / f'Weft/python/examples/{variant}_attention_causal_dynshape.py'
+        kernel = runpy.run_path(str(example))['Attn_p2']
         config = json.loads(kernel.options['pipeline'].read_text())
         exported = {}
         for mode in ('off', 8):
@@ -101,7 +112,7 @@ def numerics(work, variants):
             (128, 512, 0, 0, 'rebase'),     # negative first peak, slow + fast paths
         ]
         if variant == 'swa':
-            cases += [(1, 1024, 31, 0, 'negative'),  # first four tiles masked
+            cases += [(1, 1024, 31, 0, 'negative'),  # nonzero first_kv, initially masked tile
                       (129, 1025, 4, 0, 'random')]
         for qlen, kvlen, head, block, kind in cases:
             heads = 8 if variant == 'gqa' else 32

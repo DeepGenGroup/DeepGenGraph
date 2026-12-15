@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Execute the explicit split-D example's exported LLVM using the CPU lane model.
+
+Usage: OPENBLAS_NUM_THREADS=1 python3 check_explicit_split_d.py kernel.ll
+Checks addresses, Q preload ordering, delayed DMA, MMAC/softmax numerics and
+empty rows. This does not model independent waves or GPU performance.
+"""
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+
+from check_attention_llvm_numerics import split_args
+from check_auto_pipeline_attention import DelayedDMA
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'script'))
+from analyze_attention_codegen import llvm_report
+
+
+class Model(DelayedDMA):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen_k = False
+        self.q_reads = 0
+
+    def memory(self, ptr, ty, write=None):
+        if write is None:
+            regions = np.asarray(ptr)[self.active] >> 32
+            if np.any(regions == 1):
+                assert not self.seen_k, "Q global load occurred after KV processing began"
+                self.q_reads += 1
+            self.seen_k |= bool(np.any(regions == 2))
+        return super().memory(ptr, ty, write)
+
+    def call(self, body):
+        if '@llvm.amdgcn.workgroup.id.x(' in body:
+            return np.full(self.t, self.block, dtype=np.int64)
+        if '@llvm.amdgcn.workgroup.id.y(' in body:
+            return np.full(self.t, self.head, dtype=np.int64)
+        if '@llvm.vector.reduce.fmaximum.' in body:
+            operands = re.search(r'@llvm\.vector\.reduce\.fmaximum\.[\w.]+\((.*)\)', body)[1]
+            return np.maximum.reduce(self.typed(operands), axis=1)
+        if '@llvm.maximum.' in body:
+            operands = re.search(r'@llvm\.maximum\.[\w.]+\((.*)\)', body)[1]
+            return np.maximum(*[self.typed(x) for x in split_args(operands)])
+        return super().call(body)
+
+
+def check(text):
+    pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
+    assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
+    print(f'Shared pool: {sum(map(int, pools))} bytes', flush=True)
+    loops = llvm_report(text)['repeated_mma_regions']
+    assert loops, 'expected full-tile KV loops'
+    for loop in loops:
+        assert loop['lane_shuffles'] == 4, loop  # row max only; sum is at exit
+        assert loop['mma'] == 256 and loop['barriers'] == 8, loop
+        assert loop['dma64'] == 16 and loop['dma128'] == 8, loop
+    print('PASS hot loops: 4 shuffles, 256 MMAC, 8 barriers; unchanged K/V DMA', flush=True)
+    rng = np.random.default_rng(20261211)
+    # Includes KV tails, multiple KV iterations, query tails, unequal lengths,
+    # completely masked rows, a zero-trip KV loop, distinct head data, the
+    # reported 4096 case, and large score changes that force lazy rebasing.
+    cases = [(17, 11, 31, 0), (129, 257, 7, 0), (129, 129, 0, 1),
+             (257, 257, 7, 1), (257, 11, 0, 0), (257, 11, 0, 2),
+             (1, 1, 0, 0), (33, 33, 2, 0), (384, 384, 7, 0),
+             (128, 512, 0, 0),
+             (4096, 4096, 7, 0)]
+    for qlen, kvlen, head, block in cases:
+        q = (rng.standard_normal((32, qlen, 128)) * 0.4).astype(np.float16)
+        k = (rng.standard_normal((32, kvlen, 128)) * 0.4).astype(np.float16)
+        v = rng.standard_normal((32, kvlen, 128)).astype(np.float16)
+        if qlen == kvlen == 384:
+            q.fill(1)
+            k[:, :128] = 0
+            k[:, 128:256] = 2
+            k[:, 256:] = 4
+        if (qlen, kvlen) == (128, 512):
+            # Only one lane group owns nonzero mass in the first tile. The
+            # second tile underflows; the third rebases far enough that old
+            # mass underflows too. Local zero mass must not mean empty row.
+            q.fill(1)
+            k.fill(-64)
+            k[:, 0] = -16
+            k[:, 256:] = 1
+        if qlen == kvlen == 33:
+            # NaN in the first QK partial must survive the accumulation chain
+            # and poison its output row even when row-max NaN guards are elided.
+            q[:, -1, 0] = np.nan
+        model = Model(text, q, k, v, head=head, block=block, scalar_args=(qlen, kvlen),
+                      buffers=[q, k, v, np.full_like(q, np.inf)])
+        with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+            out = model.run().reshape(q.shape)
+        assert not model.pending, 'outstanding DMA on kernel exit'
+        written = ~np.isinf(out)  # Keep written NaN rows observable.
+        rows = written.all(axis=2)
+        assert np.array_equal(written.any(axis=2), rows), 'partially written output row'
+        heads = np.flatnonzero(rows.any(axis=1))
+        assert len(heads) == 1, 'expected exactly one workgroup output head'
+        h = heads[0]  # Workgroup ordering may remap the requested x/y indices.
+        indices = np.flatnonzero(rows[h])
+        assert len(indices) == min(128, qlen - indices[0]) and indices[0] % 128 == 0
+        scores = q[h, indices].astype(np.float32) @ k[h].astype(np.float32).T / np.sqrt(128)
+        mask = np.arange(kvlen)[None, :] <= indices[:, None] + kvlen - qlen
+        scores = np.where(mask, scores, -np.inf)
+        peak = np.max(scores, axis=1, keepdims=True)
+        peak = np.where(np.isfinite(peak), peak, 0)
+        weights = np.exp(scores - peak)
+        weights /= np.maximum(weights.sum(axis=1, keepdims=True), 1)
+        expected = weights @ v[h].astype(np.float32)
+        actual = out[h, indices].astype(np.float32)
+        np.testing.assert_allclose(actual, expected, atol=1e-2, rtol=1e-2)
+        assert np.all(actual[~mask.any(axis=1)] == 0), 'empty rows must be exactly zero'
+        if indices[-1] + kvlen - qlen < 0:
+            assert model.mmac_count == 0, 'entirely masked block must skip the KV loop'
+        assert model.q_reads > 0
+        print(f'PASS qLen={qlen} kvLen={kvlen} head={h} rows={indices[0]}..{indices[-1]} '
+              f'maxerror={np.nanmax(np.abs(actual - expected)):.6g} Q-read-packets={model.q_reads} '
+              f'overlapped-MMAC={model.overlapped_mma}',
+              flush=True)
+
+
+if __name__ == '__main__':
+    check(Path(sys.argv[1]).read_text())

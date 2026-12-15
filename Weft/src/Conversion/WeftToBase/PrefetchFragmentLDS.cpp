@@ -2,6 +2,7 @@
 // Physical read2 selection and compiler guards are materialized in ThreadIR.
 #include "Conversion/WeftToBase/Passes.h"
 #include "Conversion/FragmentLDSPrefetch.h"
+#include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
 #include "Conversion/VectorCanonicalization.h"
 #include "Analysis/ScheduleAttrs.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
@@ -67,7 +68,115 @@ bool moveRead(LoadFragOp load, Operation *target) {
   return true;
 }
 
-struct Stats { unsigned unrolled = 0, moved = 0, anchors = 0; };
+struct Stats { unsigned unrolled = 0, moved = 0, anchors = 0, reuseRegions = 0; };
+
+// Finish the consumers of a shared B fragment together, before deciding how
+// far ahead to issue its read. Row-major independent accumulators otherwise
+// keep every B packet alive until the last row, regardless of prefetch distance.
+// This runs before physical read2 pairs/guards exist. Only a straight-line,
+// write-free fragment window is eligible; accumulator edges are never changed.
+bool groupSharedB(SmallVectorImpl<Operation *> &region, Stats &stats) {
+  if (region.empty() || region.size() > 4096) return false;
+  llvm::SmallPtrSet<Operation *, 32> members(region.begin(), region.end());
+  SmallVector<Operation *> mmas;
+  DenseMap<Value, SmallVector<Operation *>> consumers;
+  llvm::SmallPtrSet<Operation *, 32> packets;
+  for (Operation *op : region) {
+    if (auto mma = dyn_cast<GemmFragOp>(op)) {
+      if (op->hasAttr(FragmentLDSAnchor) ||
+          !isRegisterMMA(mma.getInstName(), mma.getInstConstraints())) return false;
+      mmas.push_back(op);
+      auto load = mma.getB().getDefiningOp<LoadFragOp>();
+      if (!load || !members.contains(load) || !candidate(load) ||
+          !llvm::all_of(load.getResult().getUses(), [&](OpOperand &use) {
+            return use.getOperandNumber() == 1 && members.contains(use.getOwner());
+          })) continue;
+      consumers[mma.getB()].push_back(op);
+      packets.insert(load);
+    } else if (!sharedRead(op) && !isOrdinaryRegisterComputation(op)) {
+      return false;
+    }
+  }
+  if (mmas.size() > 256 || !llvm::any_of(consumers, [](auto &entry) {
+        return entry.second.size() > 1;
+      })) return false;
+
+  SmallVector<Operation *> plan, mmaOrder;
+  llvm::SmallPtrSet<Operation *, 32> emitted;
+  // Plan each trial separately: an unavailable accumulator/address must not
+  // partially move a read or pull in an unrelated MMA to make the trial work.
+  auto emit = [&](Operation *root) {
+    SmallVector<Operation *> pending;
+    llvm::SmallPtrSet<Operation *, 32> seen;
+    std::function<bool(Operation *)> collect = [&](Operation *op) {
+      if (!members.contains(op) || emitted.contains(op)) return true;
+      if (op != root && isa<GemmFragOp>(op)) return false;
+      if (!seen.insert(op).second) return true;
+      for (Value value : op->getOperands())
+        if (Operation *def = value.getDefiningOp())
+          if (!collect(def)) return false;
+      pending.push_back(op);
+      return true;
+    };
+    if (!collect(root)) return false;
+    for (Operation *op : pending) {
+      emitted.insert(op);
+      plan.push_back(op);
+      if (isa<GemmFragOp>(op)) mmaOrder.push_back(op);
+    }
+    return true;
+  };
+  for (Operation *mma : mmas) {
+    if (emitted.contains(mma)) continue;
+    if (!emit(mma)) return false;
+    auto group = consumers.find(mma->getOperand(1));
+    if (group == consumers.end()) continue;
+    for (Operation *other : group->second)
+      if (!emitted.contains(other)) emit(other);
+  }
+  if (llvm::equal(mmas, mmaOrder)) return false;
+  for (Operation *op : region) if (!emit(op)) return false;
+  if (plan.size() != region.size()) return false;
+
+  // Do not trade one set of long-lived B values for another. Count all local
+  // direct B packets, including packets with only one consumer.
+  auto peakB = [&](ArrayRef<Operation *> order) {
+    DenseMap<Value, unsigned> remaining;
+    for (auto &entry : consumers) remaining[entry.first] = entry.second.size();
+    uint64_t live = 0, peak = 0;
+    auto words = [](Value value) {
+      auto type = cast<FragmentType>(value.getType()).getRegisterType();
+      return llvm::divideCeil(uint64_t(type.getNumElements()) *
+          type.getElementTypeBitWidth(), uint64_t(32));
+    };
+    for (Operation *op : order) {
+      if (packets.contains(op)) live += words(op->getResult(0));
+      peak = std::max(peak, live);
+      if (isa<GemmFragOp>(op)) {
+        Value b = op->getOperand(1);
+        auto it = remaining.find(b);
+        if (it != remaining.end() && --it->second == 0) live -= words(b);
+      }
+    }
+    return peak;
+  };
+  if (peakB(plan) >= peakB(region)) return false;
+
+  // Validate the complete SSA order before committing. External definitions
+  // remain before the original window; no operation crosses its boundaries.
+  DenseMap<Operation *, unsigned> positions;
+  for (auto [i, op] : llvm::enumerate(plan)) positions[op] = i;
+  for (Operation *op : plan)
+    for (Value value : op->getOperands())
+      if (Operation *def = value.getDefiningOp(); members.contains(def))
+        if (positions[def] >= positions[op]) return false;
+  Operation *end = region.back()->getNextNode();
+  if (!end) return false;
+  for (Operation *op : plan) op->moveBefore(end);
+  region.assign(plan.begin(), plan.end());
+  ++stats.reuseRegions;
+  return true;
+}
 
 // Follow register dataflow, not textual stage numbers. An accumulator carried
 // from a previous MMA epoch has already paid the startup cost. Packing and
@@ -89,7 +198,10 @@ bool hasMMAProducer(Value value, Block *block,
   return false;
 }
 
-void schedule(ArrayRef<Operation *> region, unsigned distance, Stats &stats) {
+void schedule(ArrayRef<Operation *> window, unsigned distance, Stats &stats,
+              bool groupReuse) {
+  SmallVector<Operation *> region(window.begin(), window.end());
+  if (groupReuse) groupSharedB(region, stats);
   SmallVector<Operation *> mmas;
   SmallVector<LoadFragOp> loads;
   for (Operation *op : region) {
@@ -156,6 +268,17 @@ public:
       return;
     }
     Stats stats;
+    bool groupReuse = true;
+    for (StringRef name : {"strictfp", "llvm.strictfp", "optnone", "llvm.optnone",
+                          "optimize_none", "llvm.optimize_none"})
+      groupReuse &= !f->hasAttr(name);
+    for (StringRef key : {"passthrough", "llvm.passthrough"})
+      if (auto attrs = f->getAttrOfType<ArrayAttr>(key))
+        for (Attribute attr : attrs) {
+          if (auto pair = dyn_cast<ArrayAttr>(attr); pair && !pair.empty()) attr = pair[0];
+          if (auto name = dyn_cast<StringAttr>(attr))
+            groupReuse &= name.getValue() != "strictfp" && name.getValue() != "optnone";
+        }
     // Expose only small MMA fragment loops, never the enclosing tile/DMA loop.
     // This is the unrolling otherwise performed after fragment lowering.
     SmallVector<affine::AffineForOp> loops;
@@ -199,7 +322,7 @@ public:
                     return llvm::is_contained(region, mma);
                   }))
             effective = std::min(effective, unsigned(reductionDistance));
-          if (!reductions || hasReduction) schedule(region, effective, stats);
+          if (!reductions || hasReduction) schedule(region, effective, stats, groupReuse);
           region.clear(); hasReduction = false;
         };
         for (Operation &op : *block) {
@@ -219,6 +342,7 @@ public:
     llvm::errs() << "Fragment LDS prefetch: distance=" << distance
                  << ", reduction-distance=" << reductionDistance
                  << ", unrolled=" << stats.unrolled << ", moved=" << stats.moved
+                 << ", shared-b-regions=" << stats.reuseRegions
                  << ", anchors=" << stats.anchors << ", function=" << f.getName() << '\n';
   }
 };

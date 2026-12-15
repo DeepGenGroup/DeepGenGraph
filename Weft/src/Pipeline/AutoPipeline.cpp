@@ -130,7 +130,8 @@ static bool readOnlyTileConditional(Operation *op) {
           continue;
         }
         if (nested.getNumRegions()) return false;
-        if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp>(nested))
+        if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp,
+                SoftmaxRebaseDeltaOp>(nested))
           continue;
         if (!isOrdinaryRegisterComputation(&nested)) return false;
       }
@@ -256,15 +257,15 @@ struct AutoPipelinePass : pipeline::impl::AutoPipelineBase<AutoPipelinePass> {
       return;
     }
     if ((doubleBuffer || crossIteration) && !getOperation().isExternal()) {
-      // Match the execution planner's supported scope: the function body or
-      // one outer compute loop. Hinted nested pipelines retain their owner.
+      // Include outer loops versioned by uniform IO guards. Inner compute
+      // loops and existing schedule owners remain excluded.
       Block &entry = getOperation().getBody().front();
       if (doubleBuffer) planSharedCopyStreams(getOperation(), entry);
-      for (Operation &op : entry) {
-        if (!isa<affine::AffineForOp, scf::ForOp>(op)) continue;
-        if (doubleBuffer) planSharedCopyStreams(getOperation(), op.getRegion(0).front());
-        if (crossIteration) planCrossIteration(getOperation(), &op);
-      }
+      getOperation().walk([&](Operation *op) {
+        if (!pipeline::isOuterPipelineLoop(op)) return;
+        if (doubleBuffer) planSharedCopyStreams(getOperation(), op->getRegion(0).front());
+        if (crossIteration) planCrossIteration(getOperation(), op);
+      });
     }
   }
 };

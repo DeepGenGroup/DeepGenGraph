@@ -157,6 +157,30 @@ def main():
             assert transform(result) == result
     partial = fixture().replace('thread_num = 128', 'thread_num = 96')
     assert transform(partial) == run([TOOL], partial)
+    # Real dynamic-IO alignment guards read kernel memref descriptors. A view
+    # with a lane-dependent offset must still prevent moving a collective.
+    for offset, accepted in (('%c0', True), ('%tid', False)):
+        source = fixture().replace('@statistics()', '@statistics(%mem: memref<?xf32>)')
+        guard = f'''
+        %view = memref.subview %mem[{offset}] [1] [1] : memref<?xf32> to memref<1xf32, strided<[1], offset: ?>>
+        %ptr = memref.extract_aligned_pointer_as_index %mem : memref<?xf32> -> index
+        %base, %offset, %size, %stride = memref.extract_strided_metadata %view : memref<1xf32, strided<[1], offset: ?>> -> memref<f32>, index, index, index
+        %aligned = arith.cmpi ne, %ptr, %c0 : index
+        %contiguous = arith.cmpi eq, %stride, %c1 : index
+        %at_start = arith.cmpi eq, %offset, %c0 : index
+        %valid = arith.andi %aligned, %contiguous : i1
+        %take = arith.andi %valid, %at_start : i1
+        %guarded = scf.if %take -> (vector<2x1xf32>) {{
+        '''
+        source = source.replace('%result:1 =', guard + '%result:1 =', 1)
+        source = source.replace('%r0 =', '''
+        scf.yield %result#0 : vector<2x1xf32>
+        } else { scf.yield %z : vector<2x1xf32> }
+        %r0 =''', 1)
+        source = source.replace('vector.extract %result#0', 'vector.extract %guarded')
+        result = transform(source)
+        assert ('weft.lane_reduce_frag' in result) == accepted, offset
+        assert transform(result) == result
     loaded = fixture().replace('%alpha = weft.broadcast_frag %factor',
         '%mem = memref.alloca() : memref<1xf32>\n'
         '%unknown = memref.load %mem[%c0] : memref<1xf32>\n'

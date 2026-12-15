@@ -63,7 +63,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     q_mask = wl.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
     acc_init = wl.zeros((BM, D), wl.f32)
     l_init = wl.zeros((BM, 1), wl.f32)
-    # 右下对齐可能产生全遮蔽行；有限初值避免 -inf - (-inf)。
+    # 右下对齐可能产生全遮蔽行；有限初值避免 -inf - (-inf)。  qlen>kvlen  但实际应用不会出现
     max_init = wl.constant(-3.4028234663852886e38, wl.f32)
     m_init = wl.full((BM, 1), max_init, wl.f32)
 
@@ -72,6 +72,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     with wl.affine_for(
         0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
+        attrs={"weft.pipeline_hint": 2}
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args

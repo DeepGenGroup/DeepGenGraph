@@ -2,6 +2,7 @@
 // SharedMemoryPlan has already proved slot ownership for next-iteration DMA.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Analysis/LivelinessAnalyze.h"
+#include "Pipeline/SharedPipelinePlan.h"
 #include "ThreadScheduleUtils.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Interfaces/CallInterfaces.h"
@@ -37,7 +38,12 @@ struct ThreadElideBackedgeBarrierPass
     if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
         !marker || marker.getValue() != "shared-plan-v1" ||
         thread_schedule::protectedFunction(function)) return;
-    for (Operation &loop : function.getBody().front()) {
+    SmallVector<Operation *> loops;
+    function.walk([&](Operation *op) {
+      if (pipeline::isOuterPipelineLoop(op)) loops.push_back(op);
+    });
+    for (Operation *op : loops) {
+      Operation &loop = *op;
       Block *body = loopBody(&loop);
       if (!body || !loop.hasAttr(CrossMarker)) continue;
       auto skip = [&](StringRef why) {

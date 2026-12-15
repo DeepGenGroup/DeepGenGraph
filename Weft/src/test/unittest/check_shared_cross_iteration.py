@@ -74,10 +74,10 @@ def simulate(text, bound=None):
             line = lines[i].strip()
             if line.startswith('}'):
                 return nodes, i
-            if re.search(r'= (scf.if|affine.for|scf.for) ', line):
+            if re.search(r'(?:= |^)(scf.if|affine.for|scf.for) ', line):
                 body, end = parse(i + 1)
                 otherwise = []
-                if '= scf.if ' in line:
+                if 'scf.if ' in line:
                     assert lines[end].strip().startswith('} else {')
                     otherwise, end = parse(end + 1)
                 nodes.append((line, body, otherwise))
@@ -97,8 +97,10 @@ def simulate(text, bound=None):
         nonlocal serial
         matrix = 0
         for line, body, otherwise in nodes:
-            if m := re.match(r'(%\w+) = scf.if (%\w+)', line):
-                local[m[1]] = execute(body if local[m[2]] else otherwise, local.copy(), iteration)[0]
+            if m := re.match(r'(?:(%\w+) = )?scf.if (%\w+)', line):
+                values = execute(body if local[m[2]] else otherwise, local.copy(), iteration)
+                if m[1]:
+                    local[m[1]] = values[0]
             elif m := re.match(r'(%\w+) = (?:affine|scf).for (%\w+) = (\S+) to (\S+)(?: step (\S+))? iter_args\((%\w+) = (%\w+)\)', line):
                 lo, hi = value(m[3], local), value(m[4], local)
                 step = value(m[5], local) if m[5] else 1
@@ -179,6 +181,22 @@ def main():
     with tempfile.TemporaryDirectory(prefix='shared-cross-iteration-') as directory:
         path = Path(directory)/'input.mlir'
         base = fixture()
+        # The outer loop may sit inside an IO-versioning guard. Execute both
+        # guard outcomes with delayed task completion, including zero trips.
+        guarded = fixture(dynamic=True).replace('affine.for %iv =',
+            '%guard = arith.cmpi slt, %c0, %bound : index\nscf.if %guard {\naffine.for %iv =', 1)
+        guarded = guarded.replace('} {weft.cross_iteration_plan}',
+                                   '} {weft.cross_iteration_plan}\n} else {\n}')
+        guarded_out, guarded_log = run(path, guarded)
+        assert 'Cross BN K0 plan: buffer=' in guarded_log, guarded_log
+        for bound in (0, 1, 4):
+            simulate(guarded_out, bound)
+        assert run(path, guarded_out)[0] == guarded_out
+        divergent = guarded.replace('slt, %c0, %bound', 'slt, %c0, %tid')
+        divergent_out, diagnostic = run(path, divergent)
+        assert 'Cross BN K0 plan: buffer=' not in diagnostic
+        assert divergent_out == run(path, divergent, False)[0]
+        count += 2
         path.write_text(base)
         unit = subprocess.run([str(TOOLS/'SharedExecutionPlanTest'), str(path), 'cross-iteration'],
                               text=True, capture_output=True)

@@ -42,6 +42,7 @@ OType = wl.global_mem(
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("attention.swa.pipeline.json"),
     outputs=("O",),
+    shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index):
@@ -69,6 +70,8 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     # 对齐的 causal_offset 最多 5 个 tile，非对齐时最多 6 个。
     first_kv = wl.maximum(0, ((q0 + causal_offset - WINDOW + 1) // BN) * BN)
     # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
+    # 使用 pipeline.json 的 shared-copy/V 双缓冲规划；不要在外层强制
+    # pipeline_hint=2，它会阻断 Q 的跨迭代/尾块复用并保留重复访存与同步。
     with wl.affine_for(
         first_kv, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
@@ -94,12 +97,16 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         )
 
         # 右下对齐窗口：0 <= qi + causal_offset - kj < WINDOW。
-        # index 上做无符号比较：未来位置的负差值也会被屏蔽，
-        # 不依赖生成器只针对 1024/2048/4096 的 uint32 长度假设。
+        # 执行中的 KV tile 满足 -BM < q0+causal_offset-kv0 <= WINDOW+BN-2，
+        # 所以逐元素差值在 [2-BM-BN, WINDOW+BN+BM-3]，本配置为 [-254,765]。
+        # 仅截取这个相对差值的低 32 位：负数仍被 uge 屏蔽，避免逐元素 i64
+        # 加减/比较；qLen/kvLen、循环上下界和全局地址继续使用 64 位。
+        # 改 BM/BN/WINDOW 时须保持上述范围处于 [WINDOW-2**32, 2**32-1]。
         bias = wl.mask(
             starts=(q0, kv0), sizes=(BM, BN), dtype=wl.f32,
             body=lambda qi, kj: wl.if_value(
-                wl.uge(qi + causal_offset - kj, WINDOW) | wl.uge(kj, kvLen), neg_inf, zero
+                wl.uge((qi + causal_offset - kj) & 0xFFFFFFFF, WINDOW)
+                | wl.uge(kj, kvLen), neg_inf, zero
             ),
         )
         scores = wl.add(scores, bias)

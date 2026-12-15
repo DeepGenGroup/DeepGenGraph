@@ -11,8 +11,13 @@
 3. `weft-auto-pipeline`：消费存储结果，只决定发射、等待和依赖关系。
    不分配或增加 buffer 版本，不选择 V/K0 槽位，不展开内层循环。
 
-循环存储 Pass 使用 `weft.pipeline_opt=N`、`weft.buffer_slots=N`
-或兼容的 `weft.pipeline_hint=N`，
+普通 copy 到 `async_copy_gm_to_shm + wait_buffer_ready` 的转换由独立的
+`weft-promote-gm-to-shm-async` Pass 在上述步骤之前完成，不检查 pipeline hint。
+主程序通过 `WEFT_GM_TO_SHM_MODE=async` 启用它。`legacy` 跳过 promotion；
+已有的显式 async 操作仍可调度，但 pipeline hint 不再把普通 copy 隐式转为 async。
+promotion 单独运行时保持 issue 后立即 wait，不建立多缓冲或提前预取。
+
+循环存储 Pass 使用 `weft.pipeline_hint=N` 或 `weft.buffer_slots=N`，
 `slots=N` 可以覆盖槽数；没有标记的循环不处理。它分配 N 个版本并建立
 `pipeline.buffer_family`、`pipeline_slot` 和基于迭代序号的选择器，保留原
 bounds、step、iter_args、copy/wait 顺序及显式读者释放。同步 copy 仍为同步。
@@ -146,12 +151,11 @@ Python DSL 中由用户显式设置循环属性，无需修改生成的 IR：
 
 ```python
 with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
-                   attrs={"weft.pipeline_opt": 2}) as loop:
+                   attrs={"weft.pipeline_hint": 2}) as loop:
     ...
 ```
 
-`attrs` 支持同时指定 `weft.buffer_slots` 等其他循环属性。`weft.pipeline_opt`
-与旧的 `weft.pipeline_hint` 使用相同的阶段数语义；同一循环不能同时指定两者。
+`attrs` 支持同时指定 `weft.buffer_slots` 等其他循环属性。
 `None` 发出 unit 标记，表示默认 2 stages。提示开启合法性分析；不支持的
 依赖、别名或控制流仍保留串行执行。
 
@@ -167,7 +171,9 @@ with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
 行跨度及起点的 16-byte 对齐检查。仅受检查保护的 copy 获得 DMA 对齐属性；
 动态跨度的 DMA lowering 逐 packet 证明未知跨度轴坐标不变及已知部分连续。
 
-`gemm_dyn_shape.py` 的 `weft.pipeline_opt=2` 因而生成 A/B 各两槽、预取距离 1
+`gemm.pipeline.json` 的 `WEFT_GM_TO_SHM_MODE=async` 先提升符合条件的 copy，
+并保留运行时证明的 `weft.dynamic_stride_alignment`；`ALIGNMENT=0` 不提供
+额外对齐假设。`gemm_dyn_shape.py` 的 `weft.pipeline_hint=2` 再生成 A/B 各两槽、预取距离 1
 的流水线，K 尾块和 M/N 边缘保持 checked IO。当前该例总 LDS 为 48 KiB
 （双缓冲 32 KiB，加保留的回退存储 16 KiB）；没有据此声称 GPU 性能提升。
 可运行 `python3 Weft/src/test/unittest/check_dynamic_gemm_pipeline.py` 编译并验证
@@ -181,16 +187,33 @@ with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
   // block_load Q/K、计算并更新 acc
   ...
   scf.yield %next : tensor<128x128xf32>
-} {weft.pipeline_opt = 2 : i64}
+} {weft.pipeline_hint = 2 : i64}
 ```
 
-`weft.pipeline_opt`（或旧名 `weft.pipeline_hint`）是循环上的整数属性，值是 `num_stages`。
-裸标记 `{weft.pipeline_opt}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
+`weft.pipeline_hint`是循环上的整数属性，值是 `num_stages`。
+裸标记 `{weft.pipeline_hint}` 兼容为 2；1 表示禁用；0、负数和非整数报错。
 没有标记时不尝试优化。当前代码生成预算最多 64 stages，超过时保留原循环并输出
 remark。SCF→affine 和 tensor→Weft 的转换会保留该标记。
 
-新 Pass 在 **Weft Base、thread tiling 和物理 packing 之前**运行。它从循环中
-识别完整 tile 的 global→shared `weft.copy` 或 `weft.async_copy_gm_to_shm`，
+kernel 可设置 `@kernel_global(shm_max_budget=16384)`，生成函数属性
+`weft.shm_max_budget = 16384 : i64`，单位为字节。`weftc` 自动调度路径先深拷贝
+module，尝试版本化和预取，再经过物理 lowering、liveness 分析和 LDS pooling 后
+检查实际分配量（包括未参与 pooling 的 buffer 及 alignment）。超预算则恢复整个
+module，依次尝试不带循环 hint 的 stream/K0 调度、串行存储；每次重新建立分析。
+满足预算时丢弃备份；最终仍超预算或无法确定物理占用时编译报错。
+事务内部通过 `weft.defer_shared_budget` 暂缓早期保守检查，结束后移除此内部标记。
+独立运行 storage/schedule pass 没有完整 lowering 回退边界，因此仍采用早期总量估算。
+未设置时维持现有行为；允许非负 signed i64，0 仅允许最终不使用 LDS 的 kernel。
+
+逻辑 stream/K0 规划、物理执行规划和 ThreadIR 回边 barrier 消除均支持 uniform
+`scf.if` 下的外层计算循环。
+仍通过实际控制依赖证明 workgroup uniformity；lane-dependent 分支、内层循环和
+已有手动 schedule 的所有权不变。Lazy softmax 支持同一 alpha 的多个等价表达式及
+零初值的显式 QK GEMM 累加链；有额外 partial-score/alpha 使用者时保守拒绝。
+
+新 Pass 在 **Weft Base、thread tiling 和物理 packing 之前**运行。存储版本化支持
+完整 tile 的 global→shared `weft.copy` 或 `weft.async_copy_gm_to_shm`；
+预取调度只接受已有的 `weft.async_copy_gm_to_shm` 和匹配的 wait，
 分析地址依赖和内存副作用；不依赖函数名、attention 模式、矩阵尺寸或 GEMM 数量。
 `MyTest` 已自动接入，hint 本身就是开关，不受旧的命令行 `pipeline:0|1`
 控制；那个参数仍只控制手工 `pipeline.stage/order` 调度。
@@ -220,7 +243,8 @@ for tile i（原来的 bounds、step、iter_args）:
 * Base 层的 `affine.for`，常量正步长，静态或动态 affine 上下界；
   bounds 和外围控制流必须能证明 block-uniform。
 * 完整、同形状/元素类型、静态大小的 global tile，目标是循环内独占的
-  `weft.alloc_buffer`；支持同步 copy 的 destination-alias 返回句柄。
+  `weft.alloc_buffer`；存储版本化支持同步 copy 的 destination-alias 返回句柄，
+  要预取则先运行独立 promotion。未提升的同步加载使预取规划保留串行执行。
 * scalar/vector 累加器和多个 iter_args，多个独立带标记的循环。
 * 预取地址不能依赖本循环累加器或内存读取。存在未知副作用、外部写入、
   未支持的同步、目标 buffer 别名/逃逸/额外写入、memref iter_args 等情况会跳过。

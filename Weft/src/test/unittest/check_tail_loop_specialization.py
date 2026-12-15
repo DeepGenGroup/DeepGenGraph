@@ -142,10 +142,10 @@ def main():
     generic = window.replace(', weft.seq_len_args = array<i64: 4, 5, 5, 4>', '')
     generic = generic.replace(f'%iv = {lower} to ', '%iv = 0 to ')
     generic = generic.replace('affine.yield %state : vector<1xf32>\n        }',
-        'affine.yield %state : vector<1xf32>\n        } {weft.pipeline_opt = 2 : i64}')
+        'affine.yield %state : vector<1xf32>\n        } {weft.pipeline_hint = 2 : i64}')
     full_tail, log = run(generic, PEEL)
     assert '1 iterations peeled' in log and full_tail.count('affine.for') == 2
-    assert full_tail.count('weft.pipeline_opt') == 1
+    assert full_tail.count('weft.pipeline_hint') == 1
     assert 'floordiv 8' in full_tail and 'arith.maxsi' in full_tail
     assert run(full_tail, PEEL)[0] == full_tail
     bound = generic.replace('memref<1x17xf16, 1>', 'memref<1x?xf16, 1>')

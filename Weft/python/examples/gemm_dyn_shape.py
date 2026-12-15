@@ -7,9 +7,11 @@
 调用形式：Gemm[dict(stage=stage)](a, b, c, m, n, k)
 compile 返回 LLVM IR 路径；执行模式返回 C；metadata 自动从 DSL 解析生成。
 
-默认以同目录 attention.noncausal.pipeline.json 为基础，使用 buffer DMA，
-关闭依赖 attention 角色的 tile/swizzle 和 workgroup 重排选项，原文件不变。
---pipeline 可指定其他基础配置；实际配置由编译接口保存在 build.json 中。
+默认加载同目录 gemm.pipeline.json，使用 buffer DMA。
+配置中关闭依赖 attention 角色的 tile/swizzle 和 workgroup 重排选项，
+不预设动态步长对齐，由 Pass 生成运行时检查。
+MODE=async 独立开启 copy 到 async_copy 的转换；循环属性只控制流水线调度。
+--pipeline 可指定其他配置，直接使用其内容；实际配置保存在 build.json 中。
 M/N/K 是运行期参数，不参与编译特化；静态 tile 为 128x128x32，尾块使用 mask。
 Pass 自动剥离 K 尾块；M/N 完整且地址对齐时主循环使用 A/B 双缓冲预取。
 GPU 上与 torch.mm 对比，输出正确性、计时及 TFLOPS。
@@ -29,37 +31,11 @@ BType = wl.global_mem((K, N), wl.f16, strides=(N, 1))
 CType = wl.global_mem((M, N), wl.f16, strides=(N, 1))
 
 
-def _gemm_pipeline(base):
-    """Adapt the attention preset without changing its file or the backend."""
-    from weft import PipelineConfig
-
-    config = PipelineConfig.load(base).to_dict()
-    config["options"].update({
-        # Guarded byte-addressed descriptors support the dynamic GEMM ABI.
-        # gfx936 global_load_dword ... lds (split32) corrupts this kernel.
-        "dma-export": "asm128",
-        "dma-pack": "legacy",
-        # These hints require paired QK/PV GEMMs and attention argument roles.
-        "qk-tile": 0,
-        "vo-tile": 0,
-        "swizzle-k": "off",
-        "k-dma": "128",
-        # Dynamic group remapping currently expects seq_len_args/query_tile.
-        "workgroup-group-size": 0,
-    })
-    config["environment"].update({
-        "WEFT_GM_TO_SHM_MODE": "legacy",
-        # Arbitrary runtime K/N strides do not guarantee 16-byte row alignment.
-        "WEFT_GM_TO_SHM_ALIGNMENT": "0",
-    })
-    return PipelineConfig.load(config)
-
-
 @kernel_global(
     grid=(wl.cdiv(M, BM), wl.cdiv(N, BN), 1),
     block=(256, 1, 1),
     block_warps=(4, 1),
-    pipeline=_gemm_pipeline(Path(__file__).with_name("attention.noncausal.pipeline.json")),
+    pipeline=Path(__file__).with_name("gemm.pipeline.json"),
     outputs=("C",),
 )
 def Gemm(A: AType, B: BType, C: CType, m: wl.index, n: wl.index, k: wl.index):
@@ -71,7 +47,7 @@ def Gemm(A: AType, B: BType, C: CType, m: wl.index, n: wl.index, k: wl.index):
     # full_k = k // BK * BK
     # tail_k = k - full_k
     with wl.affine_for(0, k, step=BK, iter_args=(acc_init,),
-                       attrs={"weft.pipeline_opt": 2}) as loop:
+                       attrs={"weft.pipeline_hint": 2}) as loop:
         k0 = loop.iv
         acc, = loop.iter_args
         a_mask = wl.mem_mask(starts=(m0, k0), limits=(m, k), shape=(BM, BK))
@@ -110,8 +86,7 @@ def run(argv=None):
     parser.add_argument("--llvm-dir", help="DTK/ROCm LLVM bin directory; otherwise inherits LLVM_DIR")
     parser.add_argument("--rocm-bc", help="Device bitcode directory; otherwise inherits ROCM_BC")
     parser.add_argument("--gpu-arch", help="LLVM GPU target, e.g. gfx936; inherits GPU_ARCH")
-    parser.add_argument("--pipeline", help="Base pipeline JSON (GEMM compatibility overrides are applied); "
-                        "defaults to attention.noncausal.pipeline.json")
+    parser.add_argument("--pipeline", help="Pipeline JSON used as supplied; defaults to gemm.pipeline.json")
     args = parser.parse_args(argv)
     stage = args.stage
     m, n, k = args.m, args.n, args.k
@@ -133,7 +108,7 @@ def run(argv=None):
         stage=stage, hsacopath=args.hsacopath,
         compiler=args.compiler, codegen=args.codegen,
         output_dir=args.output_dir,
-        pipeline=_gemm_pipeline(args.pipeline) if args.pipeline is not None else None,
+        pipeline=args.pipeline,
         timeout=args.timeout, opt_level=args.opt_level,
         llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc, gpu_arch=args.gpu_arch,
     )]

@@ -22,6 +22,14 @@ def full(shape, value, dtype): pass
 @Intrinsic
 def cast(value, dtype): pass
 @Intrinsic
+def to_register(value):
+    """Materialize an immutable register tile at this point in the program."""
+    pass
+@Intrinsic
+def static_range(start, stop=None, step=1):
+    """Compile-time unrolled loop; all bounds must be Python integers."""
+    pass
+@Intrinsic
 def add(lhs, rhs): pass
 @Intrinsic
 def sub(lhs, rhs): pass

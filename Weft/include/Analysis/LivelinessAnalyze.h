@@ -106,8 +106,8 @@ void dumpShmLiveness(const ShmLivenessResult &liveness, llvm::raw_ostream &os);
 /// barriers only in provably block-uniform loops; returns the number inserted.
 unsigned synchronizeSharedMemoryLoopBackedges(func::FuncOp kernel);
 
-/// True only in the function entry or provably block-uniform enclosing loops.
-/// Does not accept conditional regions or infer uniformity from a barrier.
+/// True in the function entry or provably block-uniform enclosing loops/ifs.
+/// Does not infer uniformity from a barrier or an unchecked attribute.
 bool isInBlockUniformControlFlow(Operation *op);
 
 /// Recompute analysis, pack into memref<Nxi8, 3>, replace allocations with typed

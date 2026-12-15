@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Matchers.h"
@@ -243,7 +244,10 @@ public:
     // Dynamic causal bounds use affine.min/max. Like affine.apply, these
     // pure scalar maps preserve uniformity when every operand is uniform.
     if ((!isa<ElementwiseFragOp>(op) && dialect != "arith" && dialect != "math" &&
-         !isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(op)) ||
+         !isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp,
+              memref::ExtractAlignedPointerAsIndexOp, memref::ExtractStridedMetadataOp,
+              memref::CastOp, memref::SubViewOp, memref::ReinterpretCastOp,
+              memref::DimOp>(op)) ||
         !isMemoryEffectFree(op)) return false;
     for (Value v : op->getOperands())
       if (!uniform({v, registers(v.getType()) ? s.element : 0}, group, collectives, depth + 1))

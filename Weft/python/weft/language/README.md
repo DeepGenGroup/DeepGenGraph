@@ -75,7 +75,7 @@ edits are needed:
 
 ```python
 with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
-                   attrs={"weft.pipeline_opt": 2,
+                   attrs={"weft.pipeline_hint": 2,
                           "weft.buffer_slots": 2}) as loop:
     # Load tiles, compute, and yield the next accumulator as usual.
     ...
@@ -88,19 +88,37 @@ marker). Runtime SSA values and dictionary expansion are rejected. Attributes
 are emitted on that `affine.for` and preserved by GraphIR-to-BlockIR lowering;
 omitting `attrs` adds no optimization hint.
 
-`weft.pipeline_opt = N` opts into the existing MultiVersionBuffer/AutoPipeline
+`weft.pipeline_hint = N` opts into the existing MultiVersionBuffer/AutoPipeline
 analysis with N stages and a default prefetch distance of N-1. N must be a
 positive integer; 1 disables this automatic loop pipeline, and `None` requests
 the default two stages. `weft.buffer_slots` optionally specifies independent
-storage capacity, which must exceed a positive prefetch distance. The legacy
-`weft.pipeline_hint` spelling remains supported, but cannot be combined with
-`weft.pipeline_opt` on one loop. Boolean values are not stage counts.
+storage capacity, which must exceed a positive prefetch distance.
+Boolean values are not stage counts.
+
+`@kernel_global(shm_max_budget=16384)` emits the function attribute
+`weft.shm_max_budget = 16384 : i64` (bytes). The `weftc` automatic pipeline path
+deep-clones the module before versioning/scheduling, lowers through physical LDS
+reuse, then checks actual remaining shared allocations (including unpooled
+storage and alignment). Over-budget candidates restore the original module and
+retry with stream/K0 scheduling without loop hints, then serial storage. Unknown
+physical storage or a serial result still above the limit fails compilation.
+Every retry rebuilds analyses from the restored IR; accepted candidates discard
+the backup. Standalone storage/scheduling passes retain conservative early
+checks because they do not own the complete lowering transaction. Omit the
+option (`None`) for existing behavior; nonnegative signed i64 values are accepted.
+
+Copy promotion is independent: `WEFT_GM_TO_SHM_MODE=async` enables the
+promotion pass, which creates explicit async issues and immediate waits without
+requiring a loop hint. `legacy` skips that pass. Storage versioning preserves
+synchronous copies, while prefetch scheduling requires existing async copies
+and matching waits; a pipeline hint never changes a copy's transfer kind.
 
 Hints authorize analysis, not unsafe transformations: unsupported copies,
 control flow, aliases or dependencies keep their serial implementation.
 For dynamic GEMM, the compiler peels the K tail at runtime and versions the
 full-tile loop on invariant M/N bounds and DMA alignment. The eligible branch
-uses A/B double buffering; boundary blocks and unaligned pitches retain checked
+uses A/B double buffering with the example's explicit `MODE=async` configuration;
+boundary blocks and unaligned pitches retain checked
 copies, and the K tail consumes the main loop's accumulator. The user does not
 need to compute `full_k`/`tail_k` or attach attributes through MLIR APIs.
 This opt-in path does not require `pipeline=1`,
@@ -157,6 +175,53 @@ semantics: this exporter supplies a reference specifically for the standard
 FP16 attention examples; arbitrary kernels require their own input/reference
 logic. Export only snapshots existing runtime source and metadata, so it works
 on a CPU host without a GPU toolchain or torch installed.
+
+## Explicit D partitions and Q preloading
+
+`examples/mha_attention_causal_dynshape_tileD.py` expresses four D partitions
+directly. `for part in wl.static_range(4)` unrolls at AST compilation time;
+its bounds/step must be Python integers (a nonzero negative step is allowed).
+Static tuples support concatenation and indexing, so each partition can keep
+an independent immutable tile without dynamic tile slicing. Runtime loops
+continue to use `wl.affine_for` and explicit `iter_args`/`yield_`.
+
+Q loads `[BM,D/4]` outside the KV loop and immediately materializes the scaled
+value with `wl.to_register`. This preserves shape/dtype and lowers to an SSA
+vector, ending the lifetime of each Q staging tile before the next partition.
+All four Q partitions remain live in registers across the KV loop; the matrix
+backend can stage a consumer operand again if its layout requires it. This
+trades register lifetime for avoiding repeated global Q loads. Simply putting
+four shared Q loads outside the loop would retain a full D of shared storage.
+
+Inside the KV loop, K loads `[D/4,BN]` at `(batch,head,d0,kv0)`; all four QK
+products accumulate before one online softmax. V loads `[BN,D/4]` at
+`(batch,head,kv0,d0)` and updates four separate output accumulators with the same
+softmax rescaling. Masks use the corresponding partition origins and shapes.
+Final stores also operate on `[BM,D/4]` partitions. `wl.shm(...)` alone declares
+a buffer **type**, not a storage allocation; ordinary `wl.load` already creates
+the shared staging for the requested tile shape.
+
+`@kernel_global(attention_tiles=False)` emits `weft.disable_attention_tiling`:
+TileAttention is a no-op even if the pipeline JSON supplies `qk-tile`/`vo-tile`.
+`None` retains the previous behavior; a tuple requests automatic tiling. Shared
+packing still depends on actual lifetimes. In the automatic `weftc` pipeline,
+`shm_max_budget` limits physical LDS after reuse and triggers scheduling rollback
+when a candidate exceeds it; it does not constrain register spills or scratch.
+The reuse analysis descends into proven block-uniform IO-specialization branches
+and lets fresh storage in mutually exclusive arms share addresses, with a
+collective handoff barrier. Divergent conditions and escaping/persistent storage
+retain conservative lifetimes. For this example the packed shared pool is
+16 KiB with the supplied causal pipeline.
+
+After compiling the example, the exported LLVM can be checked without a GPU:
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 Weft/src/test/unittest/check_explicit_split_d.py /path/to/kernel.ll
+```
+
+This executes lane-level memory accesses, MMAC and softmax using NumPy, including
+Q preload ordering, tails and empty rows. It does not model asynchronous hardware
+hazards or establish GPU performance.
 
 ## GraphIR to BlockIR
 
@@ -657,7 +722,11 @@ Static tuples, tuple unpacking, local annotations, aliases of DSL intrinsics,
 compile-time `if`, and closure constants are supported. A runtime integer `/`
 is rejected: use `//` or `fr.cdiv`. Runtime boolean conjunction/disjunction use
 `&`/`|`, not Python `and`/`or`. Runtime scalar comparisons currently accept index
-operands. `fr.reduce` takes `axis=0/1` and `kind="max"/"add"`.
+operands. Index operands also support bitwise `&`/`|`; their results are not
+affine loop bounds. Truncating an index with a bit mask requires a range proof
+at the call site (the SWA example narrows only its bounded relative distance,
+not sequence lengths or addresses). `fr.reduce` takes `axis=0/1` and
+`kind="max"/"add"`.
 
 Affine bounds support constants, index arguments, GPU IDs, enclosing induction
 variables, addition/subtraction, multiplication by a constant, and floor/ceiling

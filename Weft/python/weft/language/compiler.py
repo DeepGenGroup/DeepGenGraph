@@ -212,6 +212,9 @@ class Compiler:
             value = options[key]
             if value is None:
                 continue
+            if key == "attention_tiles" and value is False:
+                attrs.append("weft.disable_attention_tiling")
+                continue
             if key == "query_tile":
                 if type(value) is not int or value <= 0:
                     self.error("query_tile must be a positive integer", self.tree)
@@ -221,6 +224,11 @@ class Compiler:
                         type(x) is not int or x <= 0 for x in value):
                     self.error(f"{key} must contain two positive integers", self.tree)
                 attrs.append(f"weft.{key} = array<i64: {value[0]}, {value[1]}>")
+        budget = options.get("shm_max_budget")
+        if budget is not None:
+            if type(budget) is not int or not 0 <= budget < 2**63:
+                self.error("shm_max_budget must be a nonnegative i64 integer (bytes)", self.tree)
+            attrs.append(f"weft.shm_max_budget = {budget} : i64")
         buffers, bindings, sequence_args = [], [], []
         names = list(self.parameters)
         for position, (name, typ) in enumerate(self.parameters.items()):
@@ -317,6 +325,15 @@ class Compiler:
             self.expr(node.value)
         elif isinstance(node, ast.With):
             self.loop(node)
+        elif isinstance(node, ast.For):
+            if node.orelse or not isinstance(node.target, ast.Name):
+                self.error("static_range requires a name target and no for-else", node)
+            values = self.expr(node.iter)
+            if not isinstance(values, range):
+                self.error("for requires fr.static_range with compile-time bounds", node)
+            for value in values:
+                self.assign(node.target, value)
+                self.statements(node.body)
         elif isinstance(node, ast.Return):
             if self.loops or self.in_mask or node.value is not None and not (
                     isinstance(node.value, ast.Constant) and node.value.value is None):
@@ -559,6 +576,8 @@ class Compiler:
         return self.binary(ops[type(node.op)], self.expr(node.left), self.expr(node.right))
 
     def binary(self, op, lhs, rhs):
+        if op == "add" and isinstance(lhs, tuple) and isinstance(rhs, tuple):
+            return lhs + rhs
         if any(isinstance(x, Value) and isinstance(x.type, ty.BufferType) for x in (lhs, rhs)):
             self.error("buffer arithmetic is not allowed; use fr.load first")
         if not isinstance(lhs, (Value, ty.DimExpr)) and not isinstance(rhs, (Value, ty.DimExpr)):
@@ -590,6 +609,10 @@ class Compiler:
                 self.error("unsupported floating-point scalar operation")
             name = "maximumf" if op == "max" else op + "f"
             return self.builder.operation(f"arith.{name} {lhs}, {rhs} : {dtype}", (dtype,))
+        if dtype == ty.index and op in ("and", "or"):
+            # Bitwise index arithmetic is useful for bounded relative offsets.
+            # It is not an affine expression and must not enter affine maps.
+            return self.builder.operation(f"arith.{op}i {lhs}, {rhs} : index", (ty.index,))
         if dtype != ty.index or op not in ("add", "sub", "mul", "floordiv", "ceildiv", "max"):
             self.error("unsupported index operation; use // or fr.cdiv for integer division")
         a, b = lhs.affine, rhs.affine
@@ -624,6 +647,16 @@ class Compiler:
             return IndexTriple(name)
         if name == "constant":
             return self.constant(a["value"], a["dtype"])
+        if name == "static_range":
+            start, stop, step = a["start"], a["stop"], a["step"]
+            if stop is None:
+                start, stop = 0, start
+            if any(type(v) is not int for v in (start, stop, step)) or step == 0:
+                self.error("static_range requires compile-time integer bounds and a nonzero step")
+            return range(start, stop, step)
+        if name == "to_register":
+            value = self.tile_value(a["value"])
+            return self.builder.operation(f"weftgraph.to_register {value} : {value.type}", (value.type,))
         if name in ("zeros", "full"):
             typ = ty.TileType(tuple(a["shape"]), a["dtype"])
             if not typ.dtype.is_float:
@@ -859,14 +892,12 @@ class Compiler:
             return ""
         if type(attributes) is not dict:
             self.error("loop attrs must be a compile-time dictionary", node)
-        if "weft.pipeline_opt" in attributes and "weft.pipeline_hint" in attributes:
-            self.error("use only one of weft.pipeline_opt and weft.pipeline_hint", node)
         result = []
         for name, item in attributes.items():
             if type(name) is not str or not re.fullmatch(
                     r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)+", name):
                 self.error("loop attribute names must be dialect-qualified identifiers", node)
-            if name in ("weft.pipeline_opt", "weft.pipeline_hint", "weft.buffer_slots"):
+            if name in ("weft.pipeline_hint", "weft.buffer_slots"):
                 unit = item is None and name != "weft.buffer_slots"
                 if not unit and not (type(item) is int and 0 < item < 2**63):
                     self.error(f"{name} must be a positive i64 integer"

@@ -242,8 +242,7 @@ static bool collectPipeline(func::FuncOp f, Block &block,
   if (!isInBlockUniformControlFlow(block.getTerminator()))
     return fail("non-uniform or unsupported control flow");
   Operation *owner = block.getParentOp();
-  if (owner != f && (!isa<Loop, scf::ForOp>(owner) ||
-                     owner->getBlock() != &f.getBody().front()))
+  if (owner != f && !pipeline::isOuterPipelineLoop(owner))
     return fail("requires one outer compute loop");
   DenseMap<Value, unsigned> buffers;
   for (auto [i, info] : llvm::enumerate(live.buffers))
@@ -390,7 +389,7 @@ static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     SharedCrossIterationPlan &plan, std::string &reason) {
   auto fail = [&](StringRef why) { reason = why.str(); return false; };
   Block *body = loopBody(loop);
-  if (!body || loop->getBlock() != &kernel.getBody().front() ||
+  if (!body || !pipeline::isOuterPipelineLoop(loop) ||
       !isInBlockUniformControlFlow(body->getTerminator()))
     return fail("requires a block-uniform outer loop");
   if (hasAnyScheduleAttr(loop))
@@ -692,21 +691,24 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel, bool doubleBuffe
                               execution.storage.pooledBytes < execution.storage.originalBytes;
   if (crossIteration && execution.materializePool && !kernel->hasAttr(crossMarker) &&
       threads.getInt() >= 64 && threads.getInt() <= 1024 && threads.getInt() % 64 == 0) {
-    for (Operation &op : kernel.getBody().front()) {
-      if (!loopBody(&op)) continue;
+    SmallVector<Operation *> loops;
+    kernel.walk([&](Operation *op) {
+      if (pipeline::isOuterPipelineLoop(op)) loops.push_back(op);
+    });
+    for (Operation *op : loops) {
       bool hasCopy = false;
-      op.walk([&](AsyncCopyGmToShmOp) { hasCopy = true; });
+      op->walk([&](AsyncCopyGmToShmOp) { hasCopy = true; });
       if (!hasCopy) continue;
       SharedCrossIterationPlan cross;
       std::string reason;
-      if (!collectCrossIteration(kernel, &op, execution.lifetimes, originalLifetimes, threads.getInt(), cross, reason)) {
+      if (!collectCrossIteration(kernel, op, execution.lifetimes, originalLifetimes, threads.getInt(), cross, reason)) {
         execution.rejectedCrossIterations.push_back(std::move(reason));
         continue;
       }
       auto projected = execution.lifetimes;
       auto &buffer = projected.buffers[cross.bufferIndex];
       buffer.asyncAcrossIterations = true;
-      buffer.cyclicLoop = &op;
+      buffer.cyclicLoop = op;
       buffer.cyclicIssueAfter = cross.issueAfter;
       auto storage = planShmReuse(projected);
       DenseMap<unsigned, uint64_t> offsets;

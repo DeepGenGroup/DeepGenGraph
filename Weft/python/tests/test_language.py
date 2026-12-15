@@ -182,6 +182,26 @@ class LanguageTests(unittest.TestCase):
             self.assertIn(f"gpu.{op} z", text)
         self.assertIn("thread_num = 64 : i32", text)
 
+    def test_index_bitwise_arithmetic(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index):
+                low = (N - 1) & 0xFFFFFFFF
+                flags = low | 512
+                predicate = fr.uge(flags, 512)
+        """).text
+        self.assertIn("arith.andi", text)
+        self.assertIn("arith.ori", text)
+        self.assertIn("4294967295 : index", text)
+        # Bitwise operations cannot be represented as affine loop bounds.
+        with self.assertRaises(fr.CompileError):
+            self.compile("""
+                @kernel_global()
+                def test(N: fr.index):
+                    with fr.affine_for(0, N & 255):
+                        pass
+            """)
+
     def test_nested_loops_and_scope(self):
         text = self.compile("""
             @kernel_global()
@@ -240,7 +260,7 @@ class LanguageTests(unittest.TestCase):
             def test(N: fr.index):
                 init = fr.zeros((2, 3), fr.f32)
                 with fr.affine_for(0, N, iter_args=(init,), attrs={
-                        "weft.pipeline_opt": STAGES,
+                        "weft.pipeline_hint": STAGES,
                         "weft.buffer_slots": 3,
                         "weft.test_label": 'a"b',
                         "weft.test_order": [0, 1]}) as outer:
@@ -255,22 +275,22 @@ class LanguageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             texts.append(result.stdout)
         for text in texts:
-            for attribute in ("weft.pipeline_opt = 2 : i64", "weft.buffer_slots = 3 : i64",
+            for attribute in ("weft.pipeline_hint = 2 : i64", "weft.buffer_slots = 3 : i64",
                               "weft.loopUnrollFull = true", "weft.test_marker",
                               'weft.test_label = "a\\22b"',
                               "weft.test_order = array<i64: 0, 1>"):
                 self.assertIn(attribute, text)
-            self.assertEqual(text.count("weft.pipeline_opt ="), 1)
+            self.assertEqual(text.count("weft.pipeline_hint ="), 1)
 
     @unittest.skipUnless(TOOL.is_file() and PIPELINE_TOOL.is_file(), "build GraphIR and pipeline tools")
-    def test_loop_pipeline_opt_reaches_backend(self):
+    def test_loop_pipeline_hint_reaches_backend(self):
         graph = self.compile('''
-            @kernel_global()
+            @kernel_global(shm_max_budget=2048)
             def test(A: fr.global_mem((16, 64), fr.f16),
                      B: fr.global_mem((64, 16), fr.f16)):
                 initial = fr.zeros((16, 16), fr.f32)
                 with fr.affine_for(0, 64, step=16, iter_args=(initial,),
-                                   attrs={"weft.pipeline_opt": 2}) as loop:
+                                   attrs={"weft.pipeline_hint": 2}) as loop:
                     a = fr.load(A, starts=(0, loop.iv), shape=(16, 16))
                     b = fr.load(B, starts=(loop.iv, 0), shape=(16, 16))
                     fr.yield_(fr.gemm(a, b, loop.iter_args[0]))
@@ -278,19 +298,55 @@ class LanguageTests(unittest.TestCase):
         block = subprocess.run([str(TOOL), "--lower-weft-graph", "--verify-each"],
                                input=graph.text, text=True, capture_output=True, timeout=60)
         self.assertEqual(block.returncode, 0, block.stderr)
-        result = subprocess.run([str(PIPELINE_TOOL), "--weft-multiversion-buffer",
+        result = subprocess.run([str(PIPELINE_TOOL),
+                                 "--weft-promote-gm-to-shm-async=assume-alignment=16",
+                                 "--weft-multiversion-buffer",
                                  "--weft-auto-pipeline", "--verify-each"],
                                 input=block.stdout, text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pipeline.scheduled", result.stdout)
         self.assertIn("pipeline.slots = 2 : i64", result.stdout)
         self.assertEqual(result.stdout.count("weft.alloc_buffer"), 4)
-        self.assertNotIn("weft.pipeline_opt", result.stdout)
+        self.assertNotIn("weft.pipeline_hint", result.stdout)
+        # Four 16x16xf16 slots fit exactly; one byte less must retain the
+        # serial loop. The budget survives GraphIR-to-BlockIR lowering.
+        self.assertIn("weft.shm_max_budget = 2048 : i64", block.stdout)
+        limited = subprocess.run(
+            [str(PIPELINE_TOOL), "--weft-promote-gm-to-shm-async=assume-alignment=16",
+             "--weft-multiversion-buffer", "--weft-auto-pipeline", "--verify-each"],
+            input=block.stdout.replace("weft.shm_max_budget = 2048", "weft.shm_max_budget = 2047"),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertIn("post-pipeline total shared storage exceeds", limited.stderr)
+        self.assertNotIn("pipeline.scheduled", limited.stdout)
+        self.assertNotIn("pipeline.buffer_versioned", limited.stdout)
+        self.assertEqual(limited.stdout.count("weft.alloc_buffer"), 2)
+
+    def test_kernel_shared_memory_budget(self):
+        for value in (None, 0, 16384, 2**63 - 1):
+            with self.subTest(value=value):
+                graph = self.compile(f"""
+                    @kernel_global(shm_max_budget={value})
+                    def test():
+                        pass
+                """)
+                if value is None:
+                    self.assertNotIn("weft.shm_max_budget", graph.text)
+                else:
+                    self.assertIn(f"weft.shm_max_budget = {value} : i64", graph.text)
+        for value in (-1, True, 1.5, "16384", 2**63):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    fr.CompileError, "shm_max_budget must be a nonnegative i64"):
+                self.compile(f"""
+                    @kernel_global(shm_max_budget={value!r})
+                    def test():
+                        pass
+                """)
 
     def test_loop_unit_hint_and_no_implicit_hint(self):
         for attrs, expected in (("None", None), ("{}", None),
-                                ('{"weft.pipeline_opt": None}', "weft.pipeline_opt}"),
-                                ('{"weft.pipeline_opt": 1}', "weft.pipeline_opt = 1 : i64")):
+                                ('{"weft.pipeline_hint": None}', "weft.pipeline_hint}"),
+                                ('{"weft.pipeline_hint": 1}', "weft.pipeline_hint = 1 : i64")):
             with self.subTest(attrs=attrs):
                 text = self.compile(f'''
                     @kernel_global()
@@ -299,22 +355,21 @@ class LanguageTests(unittest.TestCase):
                             pass
                 ''').text
                 if expected is None:
-                    self.assertNotIn("weft.pipeline_opt", text)
+                    self.assertNotIn("weft.pipeline_hint", text)
                 else:
                     self.assertIn(expected, text)
 
     def test_invalid_loop_attributes(self):
         cases = [
-            ('{"weft.pipeline_opt": N}', "positive i64"),
-            ('{"weft.pipeline_opt": True}', "positive i64"),
-            ('{"weft.pipeline_opt": 0}', "positive i64"),
-            ('{"weft.pipeline_opt": -1}', "positive i64"),
-            ('{"weft.pipeline_opt": 9223372036854775808}', "positive i64"),
+            ('{"weft.pipeline_hint": N}', "positive i64"),
+            ('{"weft.pipeline_hint": True}', "positive i64"),
+            ('{"weft.pipeline_hint": 0}', "positive i64"),
+            ('{"weft.pipeline_hint": -1}', "positive i64"),
+            ('{"weft.pipeline_hint": 9223372036854775808}', "positive i64"),
             ('{"weft.buffer_slots": None}', "positive i64"),
-            ('{"weft.pipeline_opt": 2, "weft.pipeline_hint": 2}', "only one"),
-            ('{"weft.pipeline_opt": 2, "weft.pipeline_opt": 3}', "duplicate"),
+            ('{"weft.pipeline_hint": 2, "weft.pipeline_hint": 3}', "duplicate"),
             ('{1: 2}', "names must be strings"),
-            ('{"pipeline_opt": 2}', "dialect-qualified"),
+            ('{"pipeline_hint": 2}', "dialect-qualified"),
             ('{"weft.bad} return": 2}', "dialect-qualified"),
             ('{"weft.test": N}', "compile-time"),
             ('{"weft.test": [N]}', "compile-time"),
@@ -404,7 +459,7 @@ class LanguageTests(unittest.TestCase):
             ("x = fr.mask(starts=(0, 0), sizes=(4, 8), dtype=fr.f32, body=lambda i: 0.0)", "exactly two"),
             ("if N > 0:\n    x = fr.zeros((4, 8), fr.f32)", "runtime 'if'"),
             ("x = (N > 0) and (N < 8)", "runtime and/or"),
-            ("for i in range(3):\n    pass", "unsupported statement For"),
+            ("for i in range(3):\n    pass", "unknown or out-of-scope name 'range'"),
             ("x = N / 2", "use //"),
             ("x = fr.cdiv(N, 0)", "positive constant divisor"),
             ("fr.yield_()", "only valid inside"),

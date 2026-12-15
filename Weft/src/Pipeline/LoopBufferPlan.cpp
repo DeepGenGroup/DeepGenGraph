@@ -1,5 +1,6 @@
 // Storage versioning and optional loop prefetch share one validated plan.
 #include "LoopBufferPlanInternal.h"
+#include "Pipeline/SharedMemoryBudget.h"
 #include "Pipeline/PipelineSchedule.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
@@ -12,6 +13,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include <limits>
+#include <optional>
 
 using namespace mlir;
 
@@ -20,11 +22,57 @@ using namespace mlir;
 // mutation of A/B. Do not extend this exception to arbitrary ComputedTile ops.
 bool mlir::pipeline::readsPipelineOperands(Operation *op) {
   return isa<weft::GemmOp, weft::AddOp, weft::SubOp, weft::MaxOp, weft::MulOp,
-             weft::DivOp, weft::Exp2Op, weft::CastOp,
+             weft::DivOp, weft::Exp2Op, weft::CastOp, weft::SoftmaxRebaseDeltaOp,
              weft::ReadMatrixFromShmOp>(op);
 }
 
 using namespace mlir::pipeline::detail;
+
+bool LoopBufferPlan::fitsSharedMemoryBudget(uint64_t budget) {
+  // Account for the whole function, including fallback branches, other loops
+  // and already accepted versions. Replace this loop's original allocations
+  // by ALL requested slots, not just the extra slots. No lifetime reuse is
+  // assumed before physical lowering. Round each allocation up to alignment.
+  uint64_t total = 0;
+  auto result = loop->getParentOfType<func::FuncOp>().walk([&](Operation *op) {
+    if (!isa<weft::AllocBufferOp, memref::AllocOp, memref::AllocaOp>(op))
+      return WalkResult::advance();
+    auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!type || type.getMemorySpaceAsInt() != 3)
+      return WalkResult::advance();
+    if (!type.hasStaticShape() || !type.getLayout().isIdentity() ||
+        !isa<IntegerType, FloatType>(type.getElementType())) {
+      reason = "cannot bound shared storage for weft.shm_max_budget";
+      return WalkResult::interrupt();
+    }
+    uint64_t bytes = (type.getElementType().getIntOrFloatBitWidth() + 7) / 8;
+    constexpr uint64_t limit = std::numeric_limits<int64_t>::max();
+    for (int64_t dim : type.getShape()) {
+      if (bytes && uint64_t(dim) > limit / bytes) {
+        reason = "shared storage size overflows weft.shm_max_budget accounting";
+        return WalkResult::interrupt();
+      }
+      bytes *= dim;
+    }
+    uint64_t alignment = 1;
+    if (auto attr = op->getAttrOfType<IntegerAttr>("alignment")) {
+      if (attr.getValue().getBitWidth() > 64 || attr.getInt() <= 0) {
+        reason = "cannot bound shared storage with invalid alignment";
+        return WalkResult::interrupt();
+      }
+      alignment = attr.getInt();
+    }
+    uint64_t padding = (alignment - bytes % alignment) % alignment;
+    uint64_t count = allocations.contains(op) ? slots : 1;
+    if (padding > limit - bytes || bytes + padding > (budget - total) / count) {
+      reason = "post-pipeline total shared storage exceeds weft.shm_max_budget";
+      return WalkResult::interrupt();
+    }
+    total += (bytes + padding) * count;
+    return WalkResult::advance();
+  });
+  return !result.wasInterrupted();
+}
 
 // 检查预取源地址能否提前计算，并收集需要复制的地址计算操作到 addresses 集合。
 bool LoopBufferPlan::address(Value value) {
@@ -183,6 +231,11 @@ bool LoopBufferPlan::analyze() {
         src.getShape() != dst.getShape() ||
         src.getElementType() != dst.getElementType())
       continue;
+    // Storage versioning preserves either kind of transfer. Prefetching only
+    // moves explicit issue/wait pairs; copy promotion owns their creation and
+    // the alignment proof, independently of this scheduling request.
+    if (distance && !isa<weft::AsyncCopyGmToShmOp>(op))
+      return reject("prefetch requires explicit async copies; run weft-promote-gm-to-shm-async before storage planning");
     // 寻找dst的 allocBufferOp，定义位置必须位于 loop内。且在 rotated 里无记录
     auto alloc = destination.getDefiningOp<weft::AllocBufferOp>();
     bool versioned = loop->hasAttr(pipeline::bufferVersionedAttr);
@@ -275,23 +328,9 @@ SmallVector<Value> LoopBufferPlan::issue(OpBuilder &b, Value iv, ValueRange slot
     if (addresses.contains(&op))
       b.clone(op, mapping);
   for (auto [i, transfer] : llvm::enumerate(transfers)) {
-    Value source = mapping.lookupOrDefault(transfer.source);
-    if (isa<weft::AsyncCopyGmToShmOp>(transfer.op)) {
-      mapping.map(transfer.buffer, slots[i]);
-      tasks.push_back(b.clone(*transfer.op, mapping)->getResult(0));
-    } else {
-      auto type = cast<MemRefType>(source.getType());
-      int64_t alignment = std::max<int64_t>(1, type.getElementTypeBitWidth() / 8);
-      if (alignment & (alignment - 1))
-        alignment = 1;
-      if (auto attr = transfer.op->getAttrOfType<IntegerAttr>("alignment"))
-        alignment = attr.getInt();
-      auto issue = b.create<weft::AsyncCopyGmToShmOp>(
-          transfer.op->getLoc(), source, slots[i], alignment);
-      if (Attribute strideAlignment = transfer.op->getAttr("weft.dynamic_stride_alignment"))
-        issue->setAttr("weft.dynamic_stride_alignment", strideAlignment);
-      tasks.push_back(issue.getToken());
-    }
+    assert(isa<weft::AsyncCopyGmToShmOp>(transfer.op) && "prefetch requires an explicit async transfer");
+    mapping.map(transfer.buffer, slots[i]);
+    tasks.push_back(b.clone(*transfer.op, mapping)->getResult(0));
   }
   return tasks;
 }
@@ -343,8 +382,7 @@ void LoopBufferPlan::buildPrefetchLoop() {
       loop.getUpperBoundOperands(), loop.getUpperBoundMap(),
       loop.getStepAsInt(), inits);
   for (NamedAttribute attr : loop->getDiscardableAttrs())
-    if (attr.getName() != pipeline::loopPipelineOptAttr &&
-        attr.getName() != pipeline::loopPipelineHintAttr &&
+    if (attr.getName() != pipeline::loopPipelineHintAttr &&
         attr.getName() != pipeline::loopBufferSlotsAttr &&
         attr.getName() != pipeline::bufferVersionedAttr)
       steady->setAttr(attr.getName(), attr.getValue());
@@ -425,24 +463,23 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
   using namespace mlir::pipeline;
   if (requestedSlots < 0 || requestedDistance < -1)
     return function.emitError("buffer-slots must be nonnegative and prefetch-distance must be at least -1");
+  std::optional<uint64_t> budget;
+  if (auto attr = function->getAttr("weft.shm_max_budget")) {
+    auto integer = dyn_cast<IntegerAttr>(attr);
+    if (!integer || integer.getType().isInteger(1) ||
+        integer.getValue().getBitWidth() > 64 ||
+        integer.getValue().isNegative() || integer.getInt() < 0)
+      return function.emitError("weft.shm_max_budget must be a nonnegative signed i64 integer (bytes)");
+    budget = integer.getInt();
+  }
   struct Candidate { Operation *op; int64_t slots, distance; };
   SmallVector<Candidate> candidates;
   bool invalid = false;
   function.walk<WalkOrder::PostOrder>([&](Operation *op) {
     if (op->hasAttr("pipeline.scheduled") ||
         (!schedule && op->hasAttr(bufferVersionedAttr))) return;
-    auto hint = op->getAttr(loopPipelineOptAttr);
-    StringRef hintName = loopPipelineOptAttr;
-    auto legacyHint = op->getAttr(loopPipelineHintAttr);
-    if (hint && legacyHint) {
-      op->emitError("use only one of weft.pipeline_opt and weft.pipeline_hint");
-      invalid = true;
-      return;
-    }
-    if (!hint) {
-      hint = legacyHint;
-      hintName = loopPipelineHintAttr;
-    }
+    auto hint = op->getAttr(loopPipelineHintAttr);
+    StringRef hintName = loopPipelineHintAttr;
     auto storage = op->getAttr(loopBufferSlotsAttr);
     if (!hint && !storage) return;
     auto positive = [&](Attribute attr, StringRef name, int64_t &value,
@@ -496,6 +533,13 @@ static LogicalResult applyLoopPlans(func::FuncOp function, int64_t requestedSlot
     LoopBufferPlan plan(loop, candidate.slots, candidate.distance);
     if (!plan.analyze()) {
       loop.emitRemark() << "automatic pipeline skipped: " << plan.reason;
+      continue;
+    }
+    auto module = function->getParentOfType<ModuleOp>();
+    bool deferred = module && module->hasAttr(deferredSharedBudgetAttr);
+    if (budget && !deferred && !plan.fitsSharedMemoryBudget(*budget)) {
+      loop.emitRemark() << "automatic pipeline skipped: " << plan.reason
+                        << " (budget=" << *budget << " bytes)";
       continue;
     }
     if (schedule) plan.buildPrefetchLoop();

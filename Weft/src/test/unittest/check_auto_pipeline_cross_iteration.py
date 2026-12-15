@@ -59,6 +59,13 @@ def main():
 
     base = fixture()
     out = check(base, 1)
+    # IO specialization wraps the outer loop, but a proven uniform guard must
+    # not hide either logical contract. A lane-dependent guard is still unsafe.
+    def guarded(condition):
+        return base.replace('affine.for %bn =', condition + '\nscf.if %guard {\naffine.for %bn =', 1).replace(
+            '}\nreturn', '}\n}\nreturn')
+    check(guarded('%bid = gpu.block_id x\n%guard = arith.cmpi eq, %bid, %zero : index'), 1)
+    check(guarded('%guard = arith.cmpi eq, %tid, %zero : index'), 0, v=0)
     assert out.count('weft.async_copy_gm_to_shm') == 12
     assert out.count('weft.gemm') == 8
     # SSA carries the QK accumulator through all four expanded GEMMs.

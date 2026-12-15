@@ -19,6 +19,7 @@
 #include "Dialect/Weft/Transforms/Passes.h"
 #include "Dialect/Weft/Utils/Utils.h"
 #include "Pipeline/PipelineSchedule.h"
+#include "Pipeline/SharedMemoryBudget.h"
 #include "Pipeline/FragmentScheduling.h"
 #include "Pipeline/ScheduleJSON.h"
 #include "mlir/Analysis/FlatLinearValueConstraints.h"
@@ -534,6 +535,7 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
                << (optimizeLLVM ? "default<O3>" : "disabled") << '\n';
 
   mlir::weft::scalarizeVectorGuards(*exportModule);
+  mlir::weft::localizeLateRegisterOperands(*exportModule, preserveSchedule);
   if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
   dumpLLVMPass(*exportModule, dumpPasses, "scalarizeVectorGuards");
 
@@ -1431,7 +1433,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
           weft::createHoistInvariantBlockInputsPass(retainFragmentWords));
     if (failed(pipelinePM.run(*src))) return 1;
   }
-  if (!cpsat.enabled() && blockScheduling) {
+  // Speculate from a deep module snapshot through physical LDS reuse. Any
+  // budget retry reruns lowering from the original BlockIR, with fresh analyses.
+  auto lowerSharedCandidate = [&](bool allowOptionalSchedules) -> LogicalResult {
+  if (allowOptionalSchedules && !cpsat.enabled() && blockScheduling) {
     PassManager pipelinePM(ctx.get());
     auto storage = mlir::pipeline::createMultiVersionBufferPass();
     if (failed(storage->initializeOptions(
@@ -1439,9 +1444,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
                 " double-buffer=" + (vDoubleBuffer ? "true" : "false") +
                 " cross-iteration=" + (crossBNK0 ? "true" : "false"),
             [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
-      return 1;
+      return failure();
     pipelinePM.addNestedPass<func::FuncOp>(std::move(storage));
-    if (failed(pipelinePM.run(*src))) return 1;
+    if (failed(pipelinePM.run(*src))) return failure();
     pipelinePM.clear();
     llvm::outs() << "\n---------- after weft-multiversion-buffer ---------\n";
     llvm::outs().flush(); src->dump();
@@ -1451,10 +1456,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
                 " cross-iteration=" + (crossBNK0 ? "true" : "false") +
                 " prefetch-distance=" + std::to_string(autoPipelineDistance),
             [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
-      return 1;
+      return failure();
     pipelinePM.addNestedPass<func::FuncOp>(std::move(autoPipeline));
     if (failed(pipelinePM.run(*src)))
-      return 1;
+      return failure();
   }
   llvm::outs() << "\n---------- after weft-auto-pipeline ---------\n";
   llvm::outs().flush(); src->dump();
@@ -1486,20 +1491,21 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   tilingOptions += std::string(" async-direct-only=") + (copyMode == "hybrid" ? "true" : "false");
   tilingOptions += " dma-pack-mode=" + dmaPackMode.str() + swizzleOptions;
   tilingOptions += dmaExport == "asm128" ? " dma-export-widths=4,8,16" : " dma-export-widths=4,16";
+  std::string candidateCopyConstraints = sharedCopyConstraints;
   if (legacyDMAMode != "128") {
-    if (!sharedCopyConstraints.empty()) sharedCopyConstraints += ",";
-    sharedCopyConstraints += std::to_string(legacyDMAArgument) + ":8";
-    if (legacyDMAMode == "64-swizzle") sharedCopyConstraints += ":9:3";
+    if (!candidateCopyConstraints.empty()) candidateCopyConstraints += ",";
+    candidateCopyConstraints += std::to_string(legacyDMAArgument) + ":8";
+    if (legacyDMAMode == "64-swizzle") candidateCopyConstraints += ":9:3";
   }
-  if (!sharedCopyConstraints.empty())
-    tilingOptions += " shared-copy-constraints=" + sharedCopyConstraints;
+  if (!candidateCopyConstraints.empty())
+    tilingOptions += " shared-copy-constraints=" + candidateCopyConstraints;
   if (failed(tiling->initializeOptions(
           tilingOptions,
           [&](const llvm::Twine &message) {
             llvm::errs() << message << '\n';
             return failure();
           })))
-    return 1;
+    return failure();
   AddFuncPass(std::move(tiling));
   llvm::outs() << "\n---------- after convert-weftbase-to-fragment ---------\n"; llvm::outs().flush();src->dump();
 
@@ -1521,7 +1527,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
   PassManager fragmentPM(ctx.get());
   weft::buildFragmentSchedulingPipeline(fragmentPM, fragmentScheduling);
-  if (failed(fragmentPM.run(src->getOperation()))) return 1;
+  if (failed(fragmentPM.run(src->getOperation()))) return failure();
   llvm::outs() << "\n---- after weft-fragment-scheduling -----\n";
   llvm::outs().flush(); src->dump();
 
@@ -1535,10 +1541,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     });
     llvm::errs() << "CP-SAT owns Fragment scheduling: legacy reorder/prefetch/"
                     "double-buffer/cross-iteration and LLVM scheduling disabled\n";
-    if (failed(pipeline::processScheduleJSON(*src, cpsat))) return 1;
+    if (failed(pipeline::processScheduleJSON(*src, cpsat))) return failure();
     llvm::outs() << "\n---------- after cpsat-fragment-schedule ---------\n";
     llvm::outs().flush(); src->dump();
-    if (cpsatStopAfter) return 0;
+    if (cpsatStopAfter) return success();
   }
   AddFuncPass(weft::createAnalyzeShmLivenessPass());
   llvm::outs() << "\n---- after fragment-level optimization -----\n";
@@ -1556,12 +1562,20 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
 
   auto sharedExecution = weft::createLowerWeftFragmentsPass();
   if (failed(sharedExecution->initializeOptions(
-          std::string("double-buffer=") + (vDoubleBuffer && !cpsat.enabled() ? "true" : "false") +
-              " cross-iteration=" + (crossBNK0 && !cpsat.enabled() ? "true" : "false") +
+          std::string("double-buffer=") + (allowOptionalSchedules && vDoubleBuffer && !cpsat.enabled() ? "true" : "false") +
+              " cross-iteration=" + (allowOptionalSchedules && crossBNK0 && !cpsat.enabled() ? "true" : "false") +
               " reschedule-async-copies=" + (fragmentSchedulingEnabled ? "true" : "false"),
           [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
-    return 1;
+    return failure();
   AddFuncPass(std::move(sharedExecution));
+    return success();
+  };
+  if (cpsat.enabled()) {
+    if (failed(lowerSharedCandidate(true))) return 1;
+    if (cpsatStopAfter) return 0;
+  } else if (failed(pipeline::runWithSharedMemoryBudget(src, lowerSharedCandidate))) {
+    return 1;
+  }
   // Preserve fragment scheduling opportunities, then hoist invariant storage
   // and address calculations after physical storage planning and unrolling.
   AddFuncPass(mlir::bufferization::createBufferLoopHoistingPass());

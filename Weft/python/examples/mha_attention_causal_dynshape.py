@@ -16,7 +16,7 @@ from weft import kernel_global
 from weft.language import _BlockIdx, _ThreadIdx
 
 
-B, H, D = 1, 32, 128
+B, H, D = 8, 32, 128
 BM, BN = 128, 128
 SQ, SK = wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
@@ -41,6 +41,7 @@ OType = wl.global_mem(
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("attention.causal.pipeline.json"),
     outputs=("O",),
+    shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index):
@@ -64,20 +65,20 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     m_init = wl.full((BM, 1), max_init, wl.f32)
 
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
+    q = wl.load(
+        Q, starts=(bz, by, bx * BM, 0), shape=(BM, D),
+        mask=q_mask, other=zero_half,
+    )
     # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
     with wl.affine_for(
         0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
+        attrs={"weft.pipeline_hint": 2}
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args
         k_mask = wl.mem_mask(starts=(0, kv0), limits=(D, kvLen), shape=(D, BN))
         v_mask = wl.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
-
-        q = wl.load(
-            Q, starts=(bz, by, bx * BM, 0), shape=(BM, D),
-            mask=q_mask, other=zero_half,
-        )
         k = wl.load(
             K, starts=(bz, by, 0, kv0), shape=(D, BN),
             mask=k_mask, other=zero_half,
@@ -109,7 +110,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         v = wl.load(
             V, starts=(bz, by, kv0, 0), shape=(BN, D),
             mask=v_mask, other=zero_half,
-        )
+        ) # partial_load_hint=(BN, D/4)
         pv = wl.gemm(
             p_half, v, wl.zeros((BM, D), wl.f32), transA=False, transB=False
         )

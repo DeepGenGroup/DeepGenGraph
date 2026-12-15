@@ -40,6 +40,7 @@ OType = wl.global_mem(
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("attention.noncausal.pipeline.json"),
     outputs=("O",),
+    shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index):
@@ -65,6 +66,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     with wl.affine_for(
         0, kvLen, step=BN,
         iter_args=(acc_init, l_init, m_init),
+        attrs={"weft.pipeline_hint": 2}
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args

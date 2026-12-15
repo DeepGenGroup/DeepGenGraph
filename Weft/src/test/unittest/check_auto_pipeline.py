@@ -187,10 +187,14 @@ def main():
             execute_cpu(out, work, f"stages{stages}-{hint == 'unit'}")
             print(f"PASS stages={stages}: guards, negative/nonzero/extreme bounds, step=3, short loops, ring wraps, two recurrences")
 
-        # Both synchronous copy handles and explicit async transfers are accepted.
-        out, err = run([TOOL, "--weft-multiversion-buffer", PASS, "--verify-each"], fixture(asynchronous=False))
+        # Promotion resolves synchronous result aliases before scheduling;
+        # scheduling must not create async transfers on its own.
+        source = fixture(asynchronous=False) + fixture(None, "reference") + main_ir()
+        out, err = run([TOOL, "--weft-promote-gm-to-shm-async",
+                        "--weft-multiversion-buffer", PASS, "--verify-each"], source)
         assert "pipeline.scheduled" in out and "skipped" not in err
         assert "weft.copy " not in out
+        execute_cpu(out, work, "promoted-copy-aliases")
         multi, _ = run([TOOL, "--weft-multiversion-buffer", PASS], fixture() + fixture("3 : i64", "other"))
         assert multi.count("pipeline.scheduled") == 2
         no_carriers = fixture().replace(" -> (f32, f32)", "", 1)

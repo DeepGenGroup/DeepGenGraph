@@ -167,8 +167,9 @@ schedule, before `weft-lower-async-copy`. MyTest's existing
 `--elide-backedge-barrier=0|1` switch controls it (default: enabled). There is no
 LLVM backedge-barrier pass or legacy-exporter elision option.
 
-The pass requires a block-uniform affine/scf loop marked by the shared execution
-plan. It removes only a trailing `gpu.barrier` when the next iteration starts
+The pass requires a block-uniform outer affine/scf loop marked by the shared
+execution plan, including loops inside uniform `scf.if` IO guards. It removes
+only a trailing `gpu.barrier` when the next iteration starts
 with readiness for a loop-carried task, and the loop exit drains that exact task
 result. Only region-free, pure operations and register-only GPU shuffles may
 separate the barriers. Memory accesses, DMA, unknown effects and control regions

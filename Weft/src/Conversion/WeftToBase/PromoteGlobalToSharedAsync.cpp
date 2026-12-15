@@ -127,6 +127,10 @@ struct PromoteGlobalToSharedAsyncPass
       // A caller may explicitly guarantee more via the copy's alignment attr.
       auto issue = b.create<weft::AsyncCopyGmToShmOp>(loc, source, destination,
                                                      alignment);
+      // Full-tile specialization proves dynamic row pitches at runtime. Keep
+      // that proof with the transfer even when no loop is software-pipelined.
+      if (Attribute strideAlignment = copy->getAttr("weft.dynamic_stride_alignment"))
+        issue->setAttr("weft.dynamic_stride_alignment", strideAlignment);
       auto wait = b.create<weft::WaitBufferReadyOp>(loc, issue.getToken());
       if (schedule.count(copy)) {
         schedule[issue] = schedule.lookup(copy);

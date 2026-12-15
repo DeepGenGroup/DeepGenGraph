@@ -1027,7 +1027,7 @@ struct ForTypeConversionPattern : public OpConversionPattern<affine::AffineForOp
         adaptor.getUpperBoundOperands(), op.getUpperBoundMap(),
         op.getStepAsInt(),
         newIterArgs);  // ✅ 关键：传入转换后的 args
-    for (StringRef name : {"weft.pipeline_opt", "weft.pipeline_hint", "weft.buffer_slots"})
+    for (StringRef name : {"weft.pipeline_hint", "weft.buffer_slots"})
       if (Attribute hint = op->getAttr(name)) newForOp->setAttr(name, hint);
     if (Attribute hint = op->getAttr("weft.simplify_loop"))
       newForOp->setAttr("weft.simplify_loop", hint);
@@ -1170,7 +1170,7 @@ struct AffineForEmptyInitsAndYieldPattern : public OpConversionPattern<affine::A
       }
     );
 
-    for (StringRef name : {"weft.pipeline_opt", "weft.pipeline_hint", "weft.buffer_slots"})
+    for (StringRef name : {"weft.pipeline_hint", "weft.buffer_slots"})
       if (Attribute hint = op->getAttr(name)) newForOp->setAttr(name, hint);
     if (Attribute hint = op->getAttr("weft.simplify_loop"))
       newForOp->setAttr("weft.simplify_loop", hint);
@@ -1270,7 +1270,7 @@ struct SCFForToAffineFor : public OpConversionPattern<scf::ForOp> {
     }
     
     auto affineFor = rewriter.create<affine::AffineForOp>(op->getLoc(), lbvr, lbMap, ubvr, ubMap, stepNum, op.getInitArgs());
-    for (StringRef name : {"weft.pipeline_opt", "weft.pipeline_hint", "weft.buffer_slots"})
+    for (StringRef name : {"weft.pipeline_hint", "weft.buffer_slots"})
       if (Attribute hint = op->getAttr(name)) affineFor->setAttr(name, hint);
     if (Attribute hint = op->getAttr("weft.simplify_loop"))
       affineFor->setAttr("weft.simplify_loop", hint);

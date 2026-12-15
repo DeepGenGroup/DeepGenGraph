@@ -42,9 +42,11 @@ def MultiVersionBuffer : Pass<"weft-multiversion-buffer", "::mlir::func::FuncOp"
   let summary = "Rotate shared buffer versions while retaining the original loop schedule";
   let constructor = "mlir::pipeline::createMultiVersionBufferPass()";
   let description = [{
-    Process loops carrying weft.pipeline_opt = N, weft.buffer_slots = N,
-    or the legacy weft.pipeline_hint = N. A unit pipeline hint means 2 stages;
+    Process loops carrying weft.pipeline_hint = N or weft.buffer_slots = N.
+    A unit pipeline hint means 2 stages;
     a stage count of 1 leaves automatic pipelining disabled.
+    Respect the function weft.shm_max_budget byte limit on total shared storage
+    after versioning; over-budget candidates retain their original loop.
     Establish owned buffer families, version accesses and reader release.
     AutoPipeline may subsequently consume these storage contracts.
     Only allocate/select buffer versions: copies and waits stay in their original

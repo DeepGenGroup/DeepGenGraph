@@ -6,7 +6,7 @@
 //   simplifyThreadExpressions   枚举所有线程号，把长的地址表达式换成等价的“掩码 + 移位”。
 //   scheduleMathConsumers       把数学结果的消费者紧贴生产者，尽早 fptrunc 打包成 half。
 //   AddressRematerializer       就地重建线程相关地址，纯计算分支汇合时复用支配块的缓存。
-//   compactIntegerComparisons   把一组 64-bit 比较拆成共享的高位比较 + 独立的低位比较。
+//   compactIntegerComparisons   常量 mask 在各个 add 处重算；64-bit 比较拆成共享高位 + 局部低位。
 //
 // 执行顺序（文件末尾的 optimizeRegisterLifetimes）：
 //   simplifyThreadExpressions -> InstCombine -> OptimizeRegisterLifetimesPass
@@ -26,6 +26,7 @@
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include <map>
+#include <functional>
 #include <tuple>
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/CFG.h"
@@ -41,6 +42,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/Reassociate.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 namespace mlir::weft {
 namespace {
@@ -351,6 +353,64 @@ bool hasVectorInput(llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &se
   return false;
 }
 
+// A shared constant-valued mask can keep one float per score column live
+// across an entire MMA group. Rebuild its comparison AND select at each add,
+// before compactIntegerComparisons installs the low-word lifetime anchors.
+// Moving only the select would merely replace the float with a long-lived
+// predicate; running after compaction would leave its anchored indices early.
+// Keep the original fadd (including its FP flags): +0, infinities and NaNs
+// retain their exact original semantics. No loads, calls or FP work are cloned.
+unsigned localizeConstantMasks(llvm::SmallVectorImpl<llvm::ICmpInst *> &comparisons) {
+  llvm::SmallVector<llvm::ICmpInst *> localized;
+  unsigned changed = 0;
+  for (auto *compare : comparisons) {
+    auto *mask = compare->hasOneUse()
+        ? llvm::dyn_cast<llvm::SelectInst>(*compare->user_begin()) : nullptr;
+    if (!mask || mask->getCondition() != compare ||
+        mask->getParent() != compare->getParent() ||
+        !mask->getType()->isFloatTy() ||
+        !llvm::isa<llvm::ConstantFP>(mask->getTrueValue()) ||
+        !llvm::isa<llvm::ConstantFP>(mask->getFalseValue()) ||
+        mask->use_empty() || mask->getNumUses() > 8) {
+      localized.push_back(compare);
+      continue;
+    }
+    llvm::SmallVector<llvm::Instruction *> users;
+    bool legal = true;
+    for (auto *user : mask->users()) {
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(user);
+      if (!add || add->getOpcode() != llvm::Instruction::FAdd ||
+          add->getParent() != mask->getParent() ||
+          (add->getOperand(0) == mask && add->getOperand(1) == mask)) {
+        legal = false;
+        break;
+      }
+      users.push_back(add);
+    }
+    if (!legal || (users.size() == 1 && mask->getNextNode() == users.front() &&
+                   compare->getNextNode() == mask)) {
+      localized.push_back(compare);
+      continue;
+    }
+    llvm::sort(users, [](auto *a, auto *b) { return a->comesBefore(b); });
+    for (auto *user : users) {
+      auto *localCompare = llvm::cast<llvm::ICmpInst>(compare->clone());
+      localCompare->insertBefore(user->getIterator());
+      auto *localMask = llvm::cast<llvm::SelectInst>(mask->clone());
+      localMask->setCondition(localCompare);
+      localMask->insertBefore(user->getIterator());
+      user->replaceUsesOfWith(mask, localMask);
+      localized.push_back(localCompare);
+    }
+    mask->eraseFromParent();
+    compare->eraseFromParent();
+    ++changed;
+  }
+  llvm::sort(localized, [](auto *a, auto *b) { return a->comesBefore(b); });
+  comparisons.assign(localized.begin(), localized.end());
+  return changed;
+}
+
 // Integer predicates often compare a collection of low-word offsets against
 // the same bounds. Keeping all their i64 operands alive costs two VGPRs per
 // element. Compare the shared upper words once, and construct each low word
@@ -366,7 +426,7 @@ bool hasVectorInput(llvm::Value *value, llvm::SmallPtrSetImpl<llvm::Value *> &se
 unsigned compactIntegerComparisons(llvm::Function &function) {
   constexpr llvm::StringLiteral comparisonMarker = "weft.register_comparisons";
   if (function.hasFnAttribute(comparisonMarker)) return 0;
-  unsigned changed = 0, materializationID = 0;
+  unsigned changed = 0, materializationID = 0, localizedMasks = 0;
   for (llvm::BasicBlock &block : function) {
     // Key：(谓词, lhs 根, rhs 根)，相同的比较分为一组。
     // groups：每组的比较指令。
@@ -401,6 +461,7 @@ unsigned compactIntegerComparisons(llvm::Function &function) {
             seen.clear();
             return hasVectorInput(value, seen);
           })) continue;
+      localizedMasks += localizeConstantMasks(comparisons);
       auto pred = static_cast<llvm::CmpInst::Predicate>(predicate);
       llvm::IRBuilder<> b(comparisons.front());
       b.SetCurrentDebugLocation(comparisons.front()->getDebugLoc());
@@ -459,7 +520,8 @@ unsigned compactIntegerComparisons(llvm::Function &function) {
   function.addFnAttr(comparisonMarker, "1");
   if (changed)
     llvm::errs() << "Compact integer comparisons: " << function.getName()
-                 << ": " << changed << " shared-high-word predicates\n";
+                 << ": " << changed << " shared-high-word predicates, "
+                 << localizedMasks << " localized constant masks\n";
   return changed;
 }
 
@@ -756,7 +818,221 @@ public:
     }
   }
 };
+
+// Targetless O3 creates vector<i32> comparison thresholds and hoists the
+// offsets introduced by buffer DMA export. Neither exists in this form when
+// the early address / scalar-i64 comparison optimizations run. Retain a small
+// scalar frontier, not every final threshold or DMA offset, across the loop.
+// The empty tied-register identities pin the frontier at the consumer; cloning
+// only the final OR would let backend LICM immediately undo the transformation.
+class LateOperandPlan {
+  llvm::SmallVector<llvm::Instruction *> order;
+  llvm::SmallPtrSet<llvm::Value *, 32> seen;
+  llvm::SmallPtrSet<llvm::Value *, 8> bases;
+
+  bool collect(llvm::Value *value) {
+    if (llvm::isa<llvm::Constant>(value)) return true;
+    if (!seen.insert(value).second) return true;
+    if (seen.size() > 96) return false;
+    auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+    bool clone = false;
+    if (auto *binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(inst)) {
+      // Exact integer operations only. Keep the original poison/overflow flags;
+      // no reassociation, narrowing, speculative loads or address-range changes.
+      unsigned op = binary->getOpcode();
+      clone = op == llvm::Instruction::Or || op == llvm::Instruction::Xor ||
+          (llvm::isa<llvm::Constant>(binary->getOperand(1)) &&
+           (op == llvm::Instruction::Add || op == llvm::Instruction::Shl));
+    }
+    if (inst && inst->getType()->isVectorTy()) {
+      auto *type = llvm::dyn_cast<llvm::FixedVectorType>(inst->getType());
+      if (!type || !type->getElementType()->isIntegerTy(32) ||
+          type->getNumElements() > 128) return false;
+      clone |= llvm::isa<llvm::InsertElementInst, llvm::ShuffleVectorInst>(inst);
+      if (auto *insert = llvm::dyn_cast<llvm::InsertElementInst>(inst))
+        if (!llvm::isa<llvm::ConstantInt>(insert->getOperand(2))) return false;
+    }
+    if (clone) {
+      for (llvm::Value *operand : inst->operand_values())
+        if (!collect(operand)) return false;
+      order.push_back(inst);
+      return true;
+    }
+    // Unknown vector values, PHIs, loads and calls cannot become a retained
+    // vector frontier. A scalar frontier must already exist and be divergent.
+    llvm::SmallPtrSet<llvm::Value *, 32> inputs;
+    if (!value->getType()->isIntegerTy(32) || !hasVectorInput(value, inputs))
+      return false;
+    bases.insert(value);
+    return bases.size() <= 4;
+  }
+public:
+  llvm::Value *rebuild(llvm::Value *value, llvm::Instruction *use, unsigned &id) {
+    auto *root = llvm::dyn_cast<llvm::Instruction>(value);
+    if (!root || root->getParent() == use->getParent() || !collect(value) ||
+        order.empty() || bases.empty()) return nullptr;
+    // Validation is complete before inserting anything. Operand definitions
+    // dominated the old use, so their copies are never speculated onto a path.
+    llvm::DenseMap<llvm::Value *, llvm::Value *> copies;
+    for (auto *inst : order) {
+      auto *copy = inst->clone();
+      for (llvm::Use &operand : copy->operands()) {
+        auto *old = operand.get();
+        if (llvm::isa<llvm::Constant>(old)) continue;
+        auto found = copies.find(old);
+        if (found == copies.end()) {
+          assert(bases.contains(old));
+          found = copies.insert({old, materialize(old, use,
+              "operand.local.base", ++id)}).first;
+        }
+        operand.set(found->second);
+      }
+      copy->insertBefore(use->getIterator());
+      copy->setName("operand.local");
+      copies[inst] = copy;
+    }
+    return copies.lookup(value);
+  }
+};
+
+// ISel can combine (base + C) << 1 into v_lshl_add_u32. Its non-inline
+// literal then needs a VGPR, which machine LICM keeps across the whole loop.
+// Separate the cheap operations at DMA uses so constants stay in the two-input
+// instruction encodings. Do not move the DMA, change arithmetic, or pin data.
+unsigned separateDMAArithmetic(llvm::Instruction *dma, unsigned &id) {
+  llvm::SmallPtrSet<llvm::Instruction *, 16> seen;
+  unsigned count = 0;
+  auto eligible = [&](llvm::Value *value) {
+    auto *op = llvm::dyn_cast<llvm::BinaryOperator>(value);
+    return op && op->getType()->isIntegerTy(32) &&
+        op->getParent() == dma->getParent() &&
+        (op->getOpcode() == llvm::Instruction::Or ||
+         op->getOpcode() == llvm::Instruction::Xor ||
+         op->getOpcode() == llvm::Instruction::Add ||
+         op->getOpcode() == llvm::Instruction::Shl);
+  };
+  std::function<void(llvm::Value *)> visit = [&](llvm::Value *value) {
+    if (!eligible(value) || seen.size() >= 16) return;
+    auto *inst = llvm::cast<llvm::Instruction>(value);
+    if (!seen.insert(inst).second) return;
+    for (llvm::Use &operand : inst->operands()) {
+      auto *child = operand.get();
+      if (!eligible(child)) continue;
+      visit(child);
+      operand.set(materialize(child, inst, "dma.local.step", ++id));
+      ++count;
+    }
+  };
+  visit(dma->getOperand(1));
+  return count;
+}
+
+// HCU matrix reads do not have the ordinary LDS load's constant-offset folding.
+// O3 shares their final addresses between distant PV groups. Rebuild only the
+// constant index suffix, keeping the common i32 lane index across those groups.
+bool localizeMatrixAddress(llvm::CallInst *read, unsigned &id) {
+  auto *callee = read->getCalledFunction();
+  if (!callee || callee->getName() != "llvm.hcu.ds.read.m32x16.b16.v4i32.p3" ||
+      read->arg_size() != 2 || !read->getArgOperand(1)->getType()->isIntegerTy(32) ||
+      read->getType() != llvm::FixedVectorType::get(
+          llvm::Type::getInt32Ty(read->getContext()), 4)) return false;
+  auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(read->getArgOperand(0));
+  if (!gep || gep->getPointerAddressSpace() != 3 || gep->getNumIndices() != 1 ||
+      !llvm::isa<llvm::Constant>(gep->getPointerOperand())) return false;
+  llvm::SmallVector<llvm::Instruction *> suffix{gep};
+  llvm::Value *base = gep->getOperand(1);
+  if (auto *extend = llvm::dyn_cast<llvm::ZExtInst>(base)) {
+    suffix.push_back(extend);
+    base = extend->getOperand(0);
+  }
+  if (!base->getType()->isIntegerTy(32)) return false;
+  while (auto *op = llvm::dyn_cast<llvm::BinaryOperator>(base)) {
+    if (!llvm::isa<llvm::ConstantInt>(op->getOperand(1)) ||
+        (op->getOpcode() != llvm::Instruction::Or &&
+         op->getOpcode() != llvm::Instruction::Xor &&
+         op->getOpcode() != llvm::Instruction::Add)) break;
+    if (suffix.size() >= 8) return false;
+    suffix.push_back(op);
+    base = op->getOperand(0);
+  }
+  if (!llvm::isa<llvm::BinaryOperator, llvm::PHINode, llvm::Argument>(base))
+    return false;
+  llvm::Value *local = materialize(base, read, "matrix.local.base", ++id);
+  llvm::Value *old = base;
+  for (auto *inst : llvm::reverse(suffix)) {
+    auto *copy = inst->clone();
+    for (llvm::Use &operand : copy->operands())
+      if (operand.get() == old) operand.set(local);
+    copy->insertBefore(read->getIterator());
+    copy->setName("matrix.local");
+    old = inst;
+    local = copy;
+    // A scaled GEP can otherwise fuse this constant suffix into a VOP3 and
+    // recreate a long-lived literal VGPR, just like the DMA address path.
+    if (llvm::isa<llvm::BinaryOperator>(copy))
+      local = materialize(copy, read, "matrix.local.index", ++id);
+  }
+  read->setArgOperand(0, local);
+  llvm::RecursivelyDeleteTriviallyDeadInstructions(gep);
+  return true;
+}
 } // namespace
+
+void localizeLateRegisterOperands(llvm::Module &module, bool preserveSchedule) {
+  if (preserveSchedule) return;
+  constexpr llvm::StringLiteral lateMarker = "weft.register_late_operands";
+  for (llvm::Function &function : module) {
+    if (function.isDeclaration() || !isAMDGPU(function) ||
+        !function.hasFnAttribute(marker) ||
+        function.getFnAttribute(lateMarker).getValueAsString() == "2" ||
+        function.hasFnAttribute(llvm::Attribute::StrictFP) ||
+        function.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+    unsigned comparisons = 0, offsets = 0, id = 10000;
+    bool alreadyLocalized = function.hasFnAttribute(lateMarker);
+    for (llvm::BasicBlock &block : function) {
+      llvm::SmallVector<llvm::Instruction *> uses;
+      for (llvm::Instruction &inst : block)
+        if (!alreadyLocalized &&
+            (llvm::isa<llvm::ICmpInst>(inst) || detail::dmaBytesPerLane(&inst)))
+          uses.push_back(&inst);
+      llvm::Instruction *previous = nullptr;
+      llvm::DenseMap<llvm::Value *, llvm::Value *> adjacent;
+      for (auto *use : uses) {
+        if (!previous || previous->getNextNode() != use) adjacent.clear();
+        unsigned count = llvm::isa<llvm::ICmpInst>(use) ? 2 : 1;
+        for (unsigned i = 0; i < count; ++i) {
+          unsigned index = count == 2 ? i : 1;
+          auto *old = use->getOperand(index);
+          auto *type = llvm::dyn_cast<llvm::FixedVectorType>(old->getType());
+          if (count == 2 && (!type || type->getNumElements() < 4 ||
+                            !type->getElementType()->isIntegerTy(32))) continue;
+          auto *local = adjacent.lookup(old);
+          if (!local) local = LateOperandPlan().rebuild(old, use, id);
+          if (!local) continue;
+          adjacent[old] = local;
+          use->setOperand(index, local);
+          ++(count == 2 ? comparisons : offsets);
+          llvm::RecursivelyDeleteTriviallyDeadInstructions(old);
+        }
+        previous = use;
+      }
+    }
+    unsigned dmaSteps = 0, matrixAddresses = 0;
+    llvm::SmallVector<llvm::CallInst *> calls;
+    for (auto &inst : llvm::instructions(function))
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) calls.push_back(call);
+    for (auto *call : calls) {
+      if (detail::dmaBytesPerLane(call)) dmaSteps += separateDMAArithmetic(call, id);
+      else if (localizeMatrixAddress(call, id)) ++matrixAddresses;
+    }
+    function.addFnAttr(lateMarker, "2");
+    llvm::errs() << "Late register operands: " << function.getName() << ": "
+                 << comparisons << " threshold operands, " << offsets
+                 << " DMA offsets localized, " << dmaSteps
+                 << " DMA arithmetic boundaries, " << matrixAddresses
+                 << " matrix addresses localized\n";
+  }
+}
 
 llvm::PreservedAnalyses OptimizeRegisterLifetimesPass::run(
     llvm::Function &function, llvm::FunctionAnalysisManager &analyses) {

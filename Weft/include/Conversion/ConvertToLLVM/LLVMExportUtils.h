@@ -43,6 +43,11 @@ void canonicalizeLLVMExport(llvm::Module &module);
 /// AMDGPU can then retain the comparisons/combines in wave predicate registers.
 void scalarizeVectorGuards(llvm::Module &module);
 
+/// Finish register-lifetime optimization after DMA export and targetless O3.
+/// Rebuild cheap i32 threshold vectors / buffer DMA offsets at their uses.
+/// Requires the existing register-lifetimes opt-in; explicit schedules opt out.
+void localizeLateRegisterOperands(llvm::Module &module, bool preserveSchedule = false);
+
 /// Pin each complete global-to-LDS DMA source address before final export.
 /// Prevent backend source-offset folding from also shifting the LDS address.
 /// Retains DMA and synchronization; safe to call repeatedly.

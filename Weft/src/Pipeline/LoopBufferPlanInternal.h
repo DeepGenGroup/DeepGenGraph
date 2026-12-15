@@ -24,6 +24,7 @@ public:
 
   // Analysis is transactional: a rejected hint never leaves half a schedule.
   bool analyze();
+  bool fitsSharedMemoryBudget(uint64_t budget);
   void allocateVersions(OpBuilder &b);
   void buildVersionedLoop();
   void buildPrefetchLoop();

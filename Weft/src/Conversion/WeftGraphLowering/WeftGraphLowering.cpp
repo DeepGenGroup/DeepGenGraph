@@ -133,6 +133,8 @@ class GraphLowering {
         b.create<weft::MaskYieldOp>(loc, args[0]);
         results.push_back(mask.getResult());
       }
+    } else if (auto registers = dyn_cast<fg::ToRegisterOp>(op)) {
+      results.push_back(convert(args[0], controlType(registers.getType()), loc));
     } else if (auto castOp = dyn_cast<fg::CastOp>(op)) {
       Type type = isTile(castOp.getType()) ? Type(resultType(castOp.getResult())) : castOp.getType();
       results.push_back(convert(args[0], type, loc));

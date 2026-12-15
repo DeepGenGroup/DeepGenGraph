@@ -109,7 +109,7 @@ LogicalResult ElementwiseFragOp::verify() {
   unsigned count = (kind == "exp2" || kind == "cast") ? 1 : 2;
   if (kind != "add" && kind != "sub" && kind != "mul" && kind != "div" &&
       kind != "max" && kind != "maximum" && kind != "exp2" && kind != "cast" &&
-      kind != "softmax_rebase_delta")
+      kind != "softmax_rebase_delta" && kind != "softmax_rebase_delta_seen")
     return emitOpError("unsupported elementwise fragment operation");
   if (getInputs().size() != count) return emitOpError("wrong operand count");
   auto result = cast<FragmentType>(getResult().getType());
@@ -188,6 +188,9 @@ LogicalResult LaneReduceFragOp::verify() {
 }
 
 LogicalResult SoftmaxRebaseRequiredOp::verify() {
+  if ((*this)->hasAttr("weft.empty_row_peak") &&
+      (!getMass() || !(*this)->getAttrOfType<UnitAttr>("weft.empty_row_peak")))
+    return emitOpError("empty_row_peak requires a row-state operand and a unit attribute");
   auto type = dyn_cast<ShapedType>(getPeak().getType());
   auto limit = getThreshold().convertToFloat();
   if (!type || !type.hasStaticShape() || type.getRank() != 2 ||

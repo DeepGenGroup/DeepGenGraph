@@ -18,6 +18,7 @@ class AttentionExampleTests(unittest.TestCase):
     def test_execution_modes_and_flash_attention_arguments(self):
         variants = (
             ('mha_attention_causal_dynshape.py', 32, True, -1, -1),
+            ('mha_attention_causal_dynshape_tileD.py', 32, True, -1, -1),
             ('mha_attention_noncausal_dynshape.py', 32, False, -1, -1),
             ('gqa_attention_causal_dynshape.py', 8, True, -1, -1),
             ('swa_attention_causal_dynshape.py', 32, True, 511, 0),

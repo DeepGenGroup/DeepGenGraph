@@ -75,6 +75,16 @@ class ThreadBackedgeBarrier(unittest.TestCase):
           %sum = arith.addi %peer, %c0 : i32
         '''), True)
 
+    def test_uniform_outer_branch_and_divergent_rejection(self):
+        for loop in ('affine', 'scf'):
+            for predicate, allowed in (('%bound', True), ('%tid', False)):
+                source = fixture(loop).replace('  %result =',
+                    f'  %guard = arith.cmpi slt, %zero, {predicate} : index\n'
+                    '  scf.if %guard {\n  %result =', 1)
+                source = source.replace('  return', '  }\n  return', 1)
+                with self.subTest(loop=loop, predicate=predicate):
+                    self.check(source, allowed)
+
     def test_memory_dma_unknown_effects_and_control_rejected(self):
         hazards = [
             '%bad = memref.load %shm[%zero] : memref<64xi32, 3>',
@@ -124,6 +134,19 @@ class ThreadBackedgeBarrier(unittest.TestCase):
                         self.assertNotIn('!weft.async_task', lowered)
                         before_lowering, _ = run(source, '--weft-lower-async-copy')
                         self.assertEqual(lowered.count('gpu.barrier'), before_lowering.count('gpu.barrier') - 1)
+
+    def test_guarded_execution_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'guarded.mlir'
+            source = planned_fixture(dynamic=True).replace('affine.for %iv =',
+                '%guard = arith.cmpi slt, %c0, %bound : index\n'
+                'scf.if %guard {\naffine.for %iv =', 1)
+            source = source.replace('} {weft.cross_iteration_plan}',
+                                    '} {weft.cross_iteration_plan}\n} else {\n}', 1)
+            planned, _ = plan(path, source)
+            after = self.check(planned, True)
+            for bound in (0, 1, 4):
+                simulate(after, bound)
 
 
 if __name__ == '__main__':

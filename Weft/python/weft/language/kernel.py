@@ -63,17 +63,22 @@ class Kernel:
 
 def kernel_global(function=None, *, grid=(1, 1, 1), block=(256, 1, 1),
                   query_tile=None, attention_tiles=None, block_warps=None, pipeline=None,
-                  outputs=()):
+                  outputs=(), shm_max_budget=None):
     """Capture the DSL body; calls compile/launch it with metadata-derived geometry.
 
     ``kernel(stage="compile")`` returns the LLVM path without tensor arguments.
     ``kernel(*args)`` compiles and executes; ``stage="run", hsaco=...`` executes
     an existing binary with metadata parsed from this DSL. ``pipeline`` supplies a default
     backend configuration, overridable on individual compilation calls.
+    ``shm_max_budget`` limits physical shared storage after automatic scheduling
+    and lifetime reuse, with module rollback on overflow; None leaves it unrestricted.
+    ``attention_tiles=False`` disables automatic attention tiling even when the
+    backend configuration supplies qk-tile/vo-tile (for explicit DSL tiling).
     ``outputs`` names returned buffer arguments: one tensor, a tuple, or None.
     """
     options = dict(grid=grid, block=block, query_tile=query_tile,
                    attention_tiles=attention_tiles, block_warps=block_warps, pipeline=pipeline,
+                   shm_max_budget=shm_max_budget,
                    outputs=(outputs,) if isinstance(outputs, str) else tuple(outputs))
     def decorate(fn):
         return Kernel(fn, options)

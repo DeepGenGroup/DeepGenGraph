@@ -46,25 +46,67 @@ def main():
         # Execute the delayed-task model to check ring rotation and recurrences,
         # not just the presence of an attribute in printed IR.
         for hint, stages in (("2 : i64", 2), ("3 : i64", 3), (None, 2)):
-            attribute = "weft.pipeline_opt" + (" = " + hint if hint else "")
+            attribute = "weft.pipeline_hint" + (" = " + hint if hint else "")
             source = fixture().replace("weft.pipeline_hint = 2 : i64", attribute)
             source += fixture(None, "reference") + main_ir()
             out, err = run([TOOL, VERSION, PASS, "--verify-each"], source)
             assert "skipped" not in err, err
             assert f"pipeline.num_stages = {stages} : i64" in out
             assert f"pipeline.slots = {stages} : i64" in out
-            assert "weft.pipeline_opt" not in out
-            execute_cpu(out, work, f"pipeline-opt-{stages}-{hint is None}")
-        disabled = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_opt = 1 : i64")
+            assert "weft.pipeline_hint" not in out
+            execute_cpu(out, work, f"pipeline-hint-{stages}-{hint is None}")
+        disabled = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_hint = 1 : i64")
         out, _ = run([TOOL, VERSION, PASS], disabled)
         assert "pipeline.buffer_versioned" not in out and "pipeline.scheduled" not in out
         for hint in ('0 : i64', '-1 : i64', 'true', '"two"'):
-            source = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_opt = " + hint)
-            assert "weft.pipeline_opt" in run([TOOL, VERSION], source, ok=False)[1]
-        conflict = fixture().replace("weft.pipeline_hint = 2 : i64",
-                                     "weft.pipeline_hint = 2 : i64, weft.pipeline_opt = 2 : i64")
-        assert "only one" in run([TOOL, VERSION], conflict, ok=False)[1]
-        print("PASS pipeline_opt: 2/3 stages, unit marker, delayed DMA, disabled and invalid hints")
+            source = fixture().replace("weft.pipeline_hint = 2 : i64", "weft.pipeline_hint = " + hint)
+            assert "weft.pipeline_hint" in run([TOOL, VERSION], source, ok=False)[1]
+        print("PASS pipeline_hint: 2/3 stages, unit marker, delayed DMA, disabled and invalid hints")
+
+        def with_budget(source, value):
+            return source.replace("-> (f32, f32) {", "-> (f32, f32) attributes "
+                                  "{weft.shm_max_budget = " + value + "} {", 1)
+
+        # Two 4-byte buffers, each aligned to 16 bytes, with two slots each:
+        # the post-versioning total is 64 bytes, not the original 32 bytes.
+        for budget in (0, 31, 32, 63, 64, 65):
+            source = with_budget(fixture(), f"{budget} : i64")
+            out, err = run([TOOL, VERSION, PASS, "--verify-each"], source)
+            assert ("pipeline.scheduled" in out) == (budget >= 64), err
+            if budget < 64:
+                assert "pipeline.buffer_versioned" not in out
+                assert out.count("weft.alloc_buffer") == 2
+                assert "post-pipeline total shared storage exceeds" in err
+                assert run([TOOL, VERSION], source)[0] == run([TOOL], source)[0]
+                executable, _ = run([TOOL, VERSION, PASS],
+                                    source + fixture(None, "reference") + main_ir())
+                execute_cpu(executable, work,
+                            f"budget-{budget}-serial")
+        # Account for unrelated storage and actual slot overrides, not hint alone.
+        extra = fixture().replace("  %c0 =", '  %other = weft.alloc_buffer '
+                                  '{scope = "shared", alignment = 16} -> memref<8xf32, 3>\n  %c0 =', 1)
+        for source, option, threshold in ((extra, VERSION, 96),
+                                          (extra.replace('weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<8xf32, 3>',
+                                                         'memref.alloc() alignment = 16 : memref<8xf32, 3>'), VERSION, 96),
+                                          (fixture(), VERSION + "=slots=3", 96)):
+            for budget in (threshold - 1, threshold):
+                out, _ = run([TOOL, option, PASS], with_budget(source, f"{budget} : i64"))
+                assert ("pipeline.scheduled" in out) == (budget == threshold)
+        unknown = fixture().replace("  %c0 =", "  %unknown = memref.alloc(%ub) : memref<?xf32, 3>\n  %c0 =", 1)
+        out, err = run([TOOL, VERSION, PASS], with_budget(unknown, "9223372036854775807 : i64"))
+        assert "cannot bound shared storage" in err
+        assert "pipeline.buffer_versioned" not in out and "pipeline.scheduled" not in out
+        # Two loops share a function budget. The first accepted plan costs 64
+        # plus the other loop's original 32; accepting both would cost 128.
+        second_loop = "  %r2:2 =" + fixture().split("  %r:2 =", 1)[1].split("  return", 1)[0]
+        source = fixture().replace("  return %r#0, %r#1", second_loop + "  return %r#0, %r#1")
+        for budget, scheduled in ((95, 0), (96, 1), (127, 1), (128, 2)):
+            out, _ = run([TOOL, VERSION, PASS], with_budget(source, f"{budget} : i64"))
+            assert out.count("pipeline.scheduled") == scheduled
+        for invalid in ('-1 : i64', 'true', '"64"', '18446744073709551615 : ui64'):
+            _, err = run([TOOL, VERSION], with_budget(fixture(), invalid), ok=False)
+            assert "weft.shm_max_budget must be" in err
+        print("PASS post-pipeline total budget: boundary, serial execution, other buffers, slots, cumulative loops, invalid values")
 
         for slots in (1, 2, 3, 4):
             source = fixture().replace("weft.pipeline_hint = 2 : i64",

@@ -77,6 +77,15 @@ bool usesOnly(Value v, const llvm::SmallPtrSetImpl<Operation *> &allowed) {
   }
   return true;
 }
+bool accumulatorUsesOnly(Value value, GemmOp next) {
+  for (OpOperand &use : value.getUses()) {
+    if (use.getOwner() == next && use.getOperandNumber() == 2) continue;
+    auto cast = dyn_cast<CastOp>(use.getOwner());
+    if (!cast || peel(cast.getResult()) != peel(value) ||
+        !accumulatorUsesOnly(cast.getResult(), next)) return false;
+  }
+  return true;
+}
 bool whole(CopyOp copy) {
   auto map = copy.getOffsetMap();
   return !copy.getNumResults() && map.getNumResults() == 1 &&
@@ -87,13 +96,13 @@ struct Plan {
   GemmOp directQK;
   MaxOp maximum;
   ReduceOp peak;
-  SubOp shift, diff;
-  Exp2Op alpha;
+  SubOp shift;
+  SmallVector<SubOp> diffs;
+  SmallVector<Exp2Op> alphas;
   SmallVector<MulOp> scales;
   CopyOp maxWrite;
   unsigned baseIndex;
   Value scores;
-  Value denominatorState;
   bool finiteMaxInit = false;
 };
 bool match(MaxOp maximum, Plan &p, std::string &why) {
@@ -101,7 +110,6 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
   p.maximum = maximum;
   p.loop = dyn_cast<Loop>(maximum->getParentOp());
   if (!p.loop || !isa<func::FuncOp>(p.loop->getParentOp()) ||
-      !p.loop.hasConstantLowerBound() || p.loop.getConstantLowerBound() != 0 ||
       !llvm::all_of(p.loop.getControlOperands(), uniform)) return fail("nonuniform or nested key loop");
   auto base = dyn_cast<BlockArgument>(peel(maximum.getRhs()));
   if (!base || base.getOwner() != p.loop.getBody() || base.getArgNumber() == 0)
@@ -140,7 +148,7 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
   p.scores = peel(p.peak.getSrc());
   for (Operation *u : maximum->getUsers()) {
     if (auto sub = dyn_cast<SubOp>(u); sub && sub.getRhs() == maximum) {
-      if (peel(sub.getLhs()) == base) { if (p.diff) return fail("duplicate alpha exponent"); p.diff = sub; }
+      if (peel(sub.getLhs()) == base) p.diffs.push_back(sub);
       else if (peel(sub.getLhs()) == p.scores) { if (p.shift) return fail("duplicate score shift"); p.shift = sub; }
       else return fail("unknown max subtraction");
     } else if (auto copy = dyn_cast<CopyOp>(u); copy && copy.getDst() == base && whole(copy)) {
@@ -152,17 +160,23 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
       // The unique maximum backedge was checked above.
     } else return fail("escaped maximum");
   }
-  if (!p.diff || !p.shift || (!ssa && !p.maxWrite) || !p.diff->hasOneUse()) return fail("incomplete max recurrence");
-  p.alpha = dyn_cast<Exp2Op>(*p.diff->getUsers().begin());
-  if (!p.alpha) return fail("rescale is not exp2");
-  llvm::SmallPtrSet<Operation *, 16> baseUses{maximum, p.diff};
+  if (p.diffs.empty() || !p.shift || (!ssa && !p.maxWrite)) return fail("incomplete max recurrence");
+  llvm::SmallPtrSet<Operation *, 16> baseUses{maximum};
+  for (auto diff : p.diffs) {
+    if (diff->getBlock() != p.loop.getBody() || !diff->hasOneUse())
+      return fail("escaped alpha exponent");
+    auto alpha = dyn_cast<Exp2Op>(*diff->getUsers().begin());
+    if (!alpha || alpha->getBlock() != p.loop.getBody()) return fail("rescale is not exp2");
+    p.alphas.push_back(alpha);
+    baseUses.insert(diff);
+  }
   if (!ssa) { baseUses.insert(p.maxWrite); baseUses.insert(backedge); }
   if (!usesOnly(base, baseUses)) return fail("escaped base state");
   llvm::SmallPtrSet<void *, 8> states;
   SmallVector<std::pair<Value, Operation *>> updates;
-  for (Operation *u : p.alpha->getUsers()) {
+  for (auto alpha : p.alphas) for (Operation *u : alpha->getUsers()) {
     auto scale = dyn_cast<MulOp>(u);
-    if (!scale || scale->getBlock() != p.loop.getBody() || scale.getRhs() != p.alpha)
+    if (!scale || scale->getBlock() != p.loop.getBody() || scale.getRhs() != alpha)
       return fail("escaped alpha");
     auto state = dyn_cast<BlockArgument>(peel(scale.getLhs()));
     auto type = state ? dyn_cast<VectorType>(state.getType()) : VectorType();
@@ -235,7 +249,6 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
         return fail("denominator does not sum weights");
       weightUsers.insert(sum);
       denominator = state.getArgNumber() - 1;
-      p.denominatorState = state;
     }
     Operation *consumer = add ? add.getOperation() : gemm.getOperation();
     if (!usesOnly(scale, llvm::SmallPtrSet<Operation *, 4>{consumer}) ||
@@ -297,7 +310,21 @@ bool match(MaxOp maximum, Plan &p, std::string &why) {
         !usesOnly(acc, llvm::SmallPtrSet<Operation *, 4>{gemm, copy, yield})) return fail("escaped QK seed");
   } else {
     p.directQK = product.getDefiningOp<GemmOp>();
-    if (!p.directQK || !constant(p.directQK.getAcc())) return fail("missing zero-seeded QK");
+    if (!p.directQK) return fail("missing zero-seeded QK");
+    // Explicit split-D is a straight SSA accumulation chain. Seed only the
+    // first GEMM, preserving every partial product and its original order.
+    while (!constant(p.directQK.getAcc())) {
+      Value previous = peel(p.directQK.getAcc());
+      auto gemm = previous.getDefiningOp<GemmOp>();
+      if (!gemm || gemm->getBlock() != p.loop.getBody() ||
+          !gemm->isBeforeInBlock(p.directQK) ||
+          gemm.getType() != p.directQK.getType() ||
+          !accumulatorUsesOnly(previous, p.directQK))
+        return fail("QK chain is not zero-seeded or has escaped partial scores");
+      p.directQK = gemm;
+    }
+    if (p.directQK->getBlock() != p.loop.getBody())
+      return fail("QK seed is outside the key loop");
   }
   Operation *scoreUser = p.scores.getDefiningOp();
   if (!usesOnly(product, llvm::SmallPtrSet<Operation *, 4>{p.peak, p.shift, scoreUser}))
@@ -315,6 +342,37 @@ void uniformAttrs(scf::IfOp op, bool block, OpBuilder &b) {
   op->setAttr("weft.lazy_rebase", b.getUnitAttr());
   op->setAttr("weft.block_tile_if", b.getUnitAttr());
 }
+// Keep row visibility independent of the normalization recurrence. In a row
+// with finite scores, its first nonempty tile is rebased to peak zero, so its
+// mass is positive; every later rebase also contributes exp2(0) = 1. All-masked
+// tiles leave zero mass and peak -inf. A NaN/inf-poisoned mass stays observable
+// through the final division, irrespective of this auxiliary state. Tracking
+// the maximum of previously seen (shifted) peaks thus preserves empty rows
+// without observing the full lane sum on every iteration.
+Value addSeenPeakState(Plan &p) {
+  OpBuilder b(p.loop);
+  auto loc = p.loop.getLoc();
+  auto row = cast<VectorType>(p.loop.getRegionIterArgs()[p.baseIndex].getType());
+  Value initial = b.create<arith::ConstantOp>(loc,
+      DenseElementsAttr::get(row, b.getFloatAttr(row.getElementType(), -INFINITY)));
+  SmallVector<Value> inits(p.loop.getInits());
+  inits.push_back(initial);
+  auto next = b.create<Loop>(loc, p.loop.getLowerBoundOperands(),
+      p.loop.getLowerBoundMap(), p.loop.getUpperBoundOperands(),
+      p.loop.getUpperBoundMap(), p.loop.getStepAsInt(), inits);
+  for (NamedAttribute attr : p.loop->getAttrs())
+    if (attr.getName() != "operandSegmentSizes")
+      next->setAttr(attr.getName(), attr.getValue());
+  next.getRegion().takeBody(p.loop.getRegion());
+  Value seen = next.getBody()->addArgument(row, loc);
+  auto yield = cast<affine::AffineYieldOp>(next.getBody()->getTerminator());
+  yield->insertOperands(yield.getNumOperands(), seen);
+  for (auto [oldResult, newResult] : llvm::zip(p.loop.getResults(), next.getResults()))
+    oldResult.replaceAllUsesWith(newResult);
+  p.loop.erase();
+  p.loop = next;
+  return seen;
+}
 void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   // match() proves the complete recurrence, including *all* observers of the
   // weights, running maximum, denominator and unnormalized output. A NaN
@@ -331,6 +389,7 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
     p.peak->removeAttr("weft.nan_propagate");
     llvm::errs() << "Whole softmax NaN elimination: row-max=1, propagation=denominator\n";
   }
+  Value seenPeak = p.finiteMaxInit ? addSeenPeakState(p) : Value{};
   auto loc = p.maximum.getLoc();
   Value base = p.loop.getRegionIterArgs()[p.baseIndex];
   Type row = base.getType();
@@ -352,11 +411,17 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   if (p.qk) p.qk.getInitsMutable()[0].set(seed);
   else p.directQK.getAccMutable().assign(seed);
   b.setInsertionPoint(p.maximum);
-  Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
-  Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, p.loop.getInductionVar(), c0);
+  // Sliding-window loops start at a runtime max lower bound. Their first
+  // iteration is still well-defined; comparing against zero disabled the
+  // optimization (or would miss the initial rebase) for nonzero windows.
+  Value lower = b.create<affine::AffineMaxOp>(loc, p.loop.getLowerBoundMap(),
+                                             p.loop.getLowerBoundOperands());
+  Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                      p.loop.getInductionVar(), lower);
   Value peak = p.peak.getDst();
-  Value take = b.create<SoftmaxRebaseRequiredOp>(loc, b.getI1Type(), peak, first,
-      b.getF32FloatAttr(threshold), p.finiteMaxInit ? p.denominatorState : Value{});
+  auto take = b.create<SoftmaxRebaseRequiredOp>(loc, b.getI1Type(), peak, first,
+      b.getF32FloatAttr(threshold), seenPeak);
+  if (seenPeak) take->setAttr("weft.empty_row_peak", b.getUnitAttr());
   SmallVector<Type> types{p.shift.getType()};
   for (auto scale : p.scales) types.push_back(scale.getType());
   types.push_back(p.maximum.getType());
@@ -369,7 +434,9 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
     // Empty rows keep base=0 until their first visible tile. Clamping -inf to
     // the lowest float would instead seed QK with FLT_MAX and lose its scores.
     // A row may first become visible after iteration zero (e.g. window masks).
-    delta = b.create<SoftmaxRebaseDeltaOp>(loc, row, peak, p.denominatorState);
+    auto shift = b.create<SoftmaxRebaseDeltaOp>(loc, row, peak, seenPeak);
+    shift->setAttr("weft.empty_row_peak", b.getUnitAttr());
+    delta = shift;
     Value positive = b.create<MaxOp>(loc, row, delta, zero);
     Value negative = b.create<SubOp>(loc, row, zero, positive);
     rescale = b.create<Exp2Op>(loc, row, negative);
@@ -411,6 +478,14 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   for (auto scale : p.scales) fast.push_back(castTo(b, loc, scale.getLhs(), scale.getType()));
   fast.push_back(castTo(b, loc, base, p.maximum.getType()));
   b.create<scf::YieldOp>(loc, fast);
+  if (seenPeak) {
+    // Consume the old marker and peak immediately after the rebase decision;
+    // keeping this update at the backedge extends both across all PV GEMMs.
+    b.setInsertionPointAfter(branch);
+    Value updated = b.create<MaxOp>(loc, row, seenPeak, peak);
+    auto yield = cast<affine::AffineYieldOp>(p.loop.getBody()->getTerminator());
+    yield.setOperand(yield.getNumOperands() - 1, updated);
+  }
   p.shift.replaceAllUsesWith(branch.getResult(0));
   for (auto [i, scale] : llvm::enumerate(p.scales)) {
     scale.replaceAllUsesWith(branch.getResult(i + 1)); scale.erase();
@@ -418,7 +493,10 @@ void apply(Plan &p, float threshold, bool eliminateNaNGuards) {
   // Preserve either the SSA cast/yield boundary or the legacy copy writer.
   // The subtraction users are erased immediately below.
   p.maximum.replaceAllUsesWith(branch.getResults().back());
-  p.shift.erase(); p.alpha.erase(); p.diff.erase(); p.maximum.erase();
+  p.shift.erase();
+  for (auto alpha : p.alphas) alpha.erase();
+  for (auto diff : p.diffs) diff.erase();
+  p.maximum.erase();
 }
 class BlockLazySoftmaxBasePass : public PassWrapper<BlockLazySoftmaxBasePass, OperationPass<func::FuncOp>> {
 public:

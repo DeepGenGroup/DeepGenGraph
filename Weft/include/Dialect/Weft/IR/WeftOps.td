@@ -839,6 +839,9 @@ def Weft_Exp2Op : Weft_UnaryArithmeticOp<"exp2">;
 // Lazy-softmax shift for a row with peak lhs and accumulated mass rhs.
 // Before its first visible key, use the peak (or zero for an all-masked tile).
 // Once populated, only positive shifts may rescale the accumulated state.
+// With unit attribute weft.empty_row_peak, rhs is instead a running max of
+// previous tile peaks, initialized to -inf; -inf denotes an empty row. This
+// auxiliary recurrence lets normalization sums remain lane-local in a loop.
 def Weft_SoftmaxRebaseDeltaOp : Weft_ArithmeticOp<"softmax_rebase_delta">;
 
 // Element-wise data type conversion.

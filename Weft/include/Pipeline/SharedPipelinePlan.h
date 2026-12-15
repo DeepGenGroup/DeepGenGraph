@@ -2,8 +2,21 @@
 #define DEEPGENGRAPH_PIPELINE_SHARED_PIPELINE_PLAN_H
 
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace mlir::pipeline {
+// An outer compute loop may be versioned by uniform IO guards. Do not cross
+// another loop or an opaque region; callers also prove control uniformity.
+inline bool isOuterPipelineLoop(Operation *op) {
+  if (!isa<affine::AffineForOp, scf::ForOp>(op)) return false;
+  for (Operation *parent = op->getParentOp(); parent; parent = parent->getParentOp()) {
+    if (isa<func::FuncOp>(parent)) return true;
+    if (!isa<scf::IfOp>(parent)) return false;
+  }
+  return false;
+}
 // AutoPipeline's provisional straight-line schedule, carried by each DMA:
 // [stage, stage count, issue-after stage (-1 = ordinary safe
 // hoisting, with no preceding stream readiness constraining the first issue)].

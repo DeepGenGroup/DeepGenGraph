@@ -228,12 +228,48 @@ def main():
       %v = memref.load %a[%tid] : memref<128xf32, 3>
       return %v : f32
     """), 1024, 1024, 0)
-    check("conditional_loop_not_collective", kernel(full_allocs + f"""
+    check("uniform_conditional_loop", kernel(full_allocs + f"""
       scf.if %cond {{
         scf.for %i = %c0 to %n step %c1 {{ {full_a} {full_b} }}
       }}
       return %x : f32
+    """), 1024, 512, 2)
+    check("divergent_conditional_loop", kernel(full_allocs + f"""
+      %lane_cond = arith.cmpi eq, %tid, %c0 : index
+      scf.if %lane_cond {{
+        scf.for %i = %c0 to %n step %c1 {{ {full_a} {full_b} }}
+      }}
+      return %x : f32
     """), 1024, 1024, 0)
+    check("separate_uniform_arms_remain_conservative", kernel(ALLOCS + f"""
+      scf.if %cond {{ {A} }} else {{ {B} }}
+      return %x : f32
+    """), 96, 96, 0)
+    for name, condition, after, barriers in (
+        ("uniform_branch_local_storage", "%cond", 64, 1),
+        ("uniform_branch_switching", "%loop_cond", 64, 1),
+        ("divergent_branch_local_storage", "%lane_cond", 96, 0),
+    ):
+        check(name, kernel(f"""
+          %tid = gpu.thread_id x
+          %lane_cond = arith.cmpi eq, %tid, %c0 : index
+          scf.for %i = %c0 to %n step %c1 {{
+            %loop_cond = arith.cmpi slt, %i, %c4 : index
+            scf.if {condition} {{
+              %a = memref.alloc() alignment = 16 : memref<16xf32, 3>
+              {A}
+            }} else {{
+              %b = memref.alloc() alignment = 16 : memref<8xf32, 3>
+              {B}
+            }}
+          }}
+          return %x : f32
+        """), 96, after, barriers)
+    check("uniform_branch_with_escaping_read", kernel(ALLOCS + f"""
+      scf.if %cond {{ {A} {B} }}
+      %outside = memref.load %a[%c0] : memref<16xf32, 3>
+      return %outside : f32
+    """), 96, 96, 0)
     check("partial_write_inside_full_sized_buffer", kernel(full_allocs + f"""
       scf.for %i = %c0 to %n step %c1 {{
         {full_a.replace('%a[%tid]', '%a[%c0]')} {full_b}

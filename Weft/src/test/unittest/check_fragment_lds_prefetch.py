@@ -282,7 +282,8 @@ def main():
             '-> (vector<4xf32>, f32) attributes {weft.fragment_lds_prefetch = "2:0"} {')
 
     def without_anchors(text):
-        return run(re.sub(r'weft\.(?:lds_prefetch_anchor|scheduled_mma|register_mma),? ?', '', text))
+        text = re.sub(r'weft\.(?:lds_prefetch_anchor|scheduled_mma|register_mma),? ?', '', text)
+        return run(re.sub(r',\s*}', '}', text))
 
     for spacing in (128, 4096):
         source = run(outstanding(spacing))

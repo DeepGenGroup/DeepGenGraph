@@ -2327,7 +2327,8 @@ public:
       peak = peak ? b.create<arith::MaxNumFOp>(op.getLoc(), peak, scalar) : scalar;
       if (mass) {
         Value sum = b.create<vector::ExtractOp>(op.getLoc(), mass, ArrayRef<int64_t>{r, 0});
-        Value empty = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OEQ, sum, zero);
+        Value sentinel = op->hasAttr("weft.empty_row_peak") ? negInf : zero;
+        Value empty = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OEQ, sum, sentinel);
         Value visible = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OGT, scalar, negInf);
         Value fresh = b.create<arith::AndIOp>(op.getLoc(), empty, visible);
         initialize = initialize ? b.create<arith::OrIOp>(op.getLoc(), initialize, fresh) : fresh;
@@ -2344,7 +2345,8 @@ public:
 
 // The mass is zero until a row sees its first key. Do not turn an all-masked
 // peak into an infinite base, and normalize a late first tile even if negative.
-static Value softmaxRebaseDelta(OpBuilder &b, Location loc, Value peak, Value mass) {
+static Value softmaxRebaseDelta(OpBuilder &b, Location loc, Value peak, Value mass,
+                               bool seenPeak = false) {
   auto type = cast<VectorType>(peak.getType());
   Value zero = b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
   Value negInf = b.create<arith::ConstantOp>(loc,
@@ -2352,7 +2354,8 @@ static Value softmaxRebaseDelta(OpBuilder &b, Location loc, Value peak, Value ma
   Value masked = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, peak, negInf);
   Value initial = b.create<arith::SelectOp>(loc, masked, zero, peak);
   Value positive = b.create<arith::MaxNumFOp>(loc, peak, zero);
-  Value empty = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, mass, zero);
+  Value empty = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, mass,
+                                      seenPeak ? negInf : zero);
   return b.create<arith::SelectOp>(loc, empty, initial, positive);
 }
 
@@ -2387,15 +2390,18 @@ public:
           Value b = transferFragment(rewriter, op.getLoc(), *rhs, type, origins);
           if (emitTypedFragments) {
             StringRef name = FromOp::getOperationName();
-            StringRef kind = name.drop_front(6);
+            StringRef kind = name.split('.').second;
             if (kind == "max" && op->hasAttr("weft.nan_propagate")) kind = "maximum";
+            if (kind == "softmax_rebase_delta" && op->hasAttr("weft.empty_row_peak"))
+              kind = "softmax_rebase_delta_seen";
             return elementwiseFragment(rewriter, op.getLoc(), kind,
                                        ValueRange{a, b}, type);
           }
           if (isa<weft::MaxOp>(op) && op->hasAttr("weft.nan_propagate"))
             return rewriter.create<arith::MaximumFOp>(op.getLoc(), a, b);
           if (isa<SoftmaxRebaseDeltaOp>(op))
-            return softmaxRebaseDelta(rewriter, op.getLoc(), a, b);
+            return softmaxRebaseDelta(rewriter, op.getLoc(), a, b,
+                                     op->hasAttr("weft.empty_row_peak"));
           auto newop = rewriter.create<ToOp>(op.getLoc(), a, b);
           newop->setAttr("origin",rewriter.getStringAttr(op->getName().getStringRef()));
           return newop;
@@ -6133,6 +6139,7 @@ public:
         else if (kind == "maximum") result = b.create<arith::MaximumFOp>(loc, values[0], values[1]);
         else if (kind == "exp2") result = b.create<math::Exp2Op>(loc, values[0]);
         else if (kind == "softmax_rebase_delta") result = softmaxRebaseDelta(b, loc, values[0], values[1]);
+        else if (kind == "softmax_rebase_delta_seen") result = softmaxRebaseDelta(b, loc, values[0], values[1], true);
         else if (kind == "cast") {
           auto casted = finalizeNumericCast(b, loc, values[0], registers);
           if (failed(casted)) { op->emitError("unsupported fragment cast"); return signalPassFailure(); }

@@ -431,6 +431,7 @@ public:
   void runOnOperation() final {
     auto kernel = getOperation();
     if (!kernel->hasAttr("thread_num")) return;
+    if (kernel->hasAttr("weft.disable_attention_tiling")) return;
     if (kernel->hasAttr("weft.attention_tiled")) return;
     auto hints = kernel->getAttrOfType<DenseI64ArrayAttr>("weft.attention_tiles");
     if (!qkTile && !voTile && !hints) return;

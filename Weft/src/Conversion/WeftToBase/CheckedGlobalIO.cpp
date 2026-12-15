@@ -778,7 +778,7 @@ struct PeelMaskedLoopTailsPass
       OpBuilder b(loop);
       auto markTail = [&](affine::AffineForOp epilogue) {
         // The request belongs to the full-tile loop, not its <=1-iteration tail.
-        for (StringRef name : {pipeline::loopPipelineOptAttr, pipeline::loopPipelineHintAttr,
+        for (StringRef name : {pipeline::loopPipelineHintAttr,
                                pipeline::loopBufferSlotsAttr})
           epilogue->removeAttr(name);
         epilogue->setAttr("weft.peeled_tail", b.getUnitAttr());
@@ -935,24 +935,34 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
 // is redundant only in the rounded main loop, never in its optional epilogue.
 bool foldCompleteScorePadding(MaskOp mask) {
   auto type = dyn_cast<MemRefType>(mask.getType());
-  auto triangle = causal_mask::match(&mask.getRegion().front(), /*allowPadding=*/true);
+  auto &body = mask.getRegion().front();
   if (!type || type.getRank() != 2 || !type.hasStaticShape() ||
-      mask.getStarts().size() != 2 || !triangle || !triangle->keyLimit ||
-      !completeLoopTile(mask.getStarts()[1], triangle->keyLimit, type.getDimSize(1)))
+      mask.getStarts().size() != 2 || body.getNumArguments() != 2)
     return false;
-  // The matcher recognizes exactly triangle OR padding. Use the mask's
-  // selected condition rather than assuming the triangle has only one user.
-  for (Operation *user : triangle->predicate.getUsers()) {
-    auto op = dyn_cast<arith::OrIOp>(user);
-    if (!op || op.getLhs() != triangle->predicate) continue;
-    auto padding = op.getRhs().getDefiningOp<arith::CmpIOp>();
-    if (!padding || padding.getRhs() != triangle->keyLimit) continue;
-    op.replaceAllUsesWith(triangle->predicate);
-    op.erase();
-    if (padding->use_empty()) padding.erase();
-    return true;
+  // The full-key-tile proof is independent of the other mask predicate.
+  // In particular, a sliding window is not a Triangle, but its padding
+  // comparison is just as redundant in the peeled main loop. Replace only
+  // the proven comparison; preserve all other predicates and computations.
+  bool changed = false;
+  for (auto cmp : llvm::make_early_inc_range(body.getOps<arith::CmpIOp>())) {
+    if (cmp.getPredicate() != arith::CmpIPredicate::uge ||
+        cmp.getLhs() != body.getArgument(1) ||
+        !completeLoopTile(mask.getStarts()[1], cmp.getRhs(), type.getDimSize(1)))
+      continue;
+    DenseSet<Operation *> users(cmp->user_begin(), cmp->user_end());
+    for (Operation *user : users) {
+      auto either = dyn_cast<arith::OrIOp>(user);
+      if (!either) continue;
+      Value other = either.getLhs() == cmp.getResult() ? either.getRhs() : either.getLhs();
+      either.replaceAllUsesWith(other);
+      either.erase();
+    }
+    OpBuilder b(cmp);
+    cmp.replaceAllUsesWith(b.create<arith::ConstantIntOp>(cmp.getLoc(), 0, 1).getResult());
+    cmp.erase();
+    changed = true;
   }
-  return false;
+  return changed;
 }
 
 // Fold a padding-only score mask when its comparison is constant over the
@@ -1147,8 +1157,7 @@ static unsigned specializePipelineLoops(func::FuncOp kernel) {
   SmallVector<affine::AffineForOp> loops;
   kernel.walk([&](affine::AffineForOp loop) {
     if (!pipeline::hasLoopPipelineHint(loop) || hasAnyScheduleAttr(loop)) return;
-    Attribute hint = loop->getAttr(pipeline::loopPipelineOptAttr);
-    if (!hint) hint = loop->getAttr(pipeline::loopPipelineHintAttr);
+    Attribute hint = loop->getAttr(pipeline::loopPipelineHintAttr);
     if (auto count = dyn_cast<IntegerAttr>(hint); count && count.getInt() <= 1) return;
     loops.push_back(loop);
   });
@@ -1234,7 +1243,7 @@ static unsigned specializePipelineLoops(func::FuncOp kernel) {
     }
     b.create<scf::YieldOp>(loop.getLoc(), fast.getResults());
     loop->moveBefore(&branch.getElseRegion().front(), branch.getElseRegion().front().end());
-    for (StringRef name : {pipeline::loopPipelineOptAttr, pipeline::loopPipelineHintAttr,
+    for (StringRef name : {pipeline::loopPipelineHintAttr,
                            pipeline::loopBufferSlotsAttr}) loop->removeAttr(name);
     b.setInsertionPointToEnd(&branch.getElseRegion().front());
     b.create<scf::YieldOp>(loop.getLoc(), loop.getResults());

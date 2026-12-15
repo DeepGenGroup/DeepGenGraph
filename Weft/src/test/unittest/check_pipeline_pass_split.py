@@ -6,9 +6,40 @@ from check_auto_pipeline_cross_iteration import fixture as attention_fixture
 
 STORAGE = '--weft-multiversion-buffer'
 PREPARE = '--weft-prepare-pipeline'
+PROMOTE = '--weft-promote-gm-to-shm-async'
 
 
 def main():
+    # Copy promotion is independent of hints, storage versions and scheduling.
+    for hint in (None, '2 : i64'):
+        source = fixture(hint=hint, asynchronous=False)
+        promoted, _ = run([TOOL, PROMOTE, '--verify-each'], source)
+        assert promoted.count('weft.async_copy_gm_to_shm') == 2
+        assert promoted.count('weft.wait_buffer_ready') == 2
+        assert 'weft.copy ' not in promoted
+        assert 'pipeline.buffer_versioned' not in promoted and 'pipeline.scheduled' not in promoted
+        assert run([TOOL, PROMOTE], promoted)[0] == promoted
+        stored, _ = run([TOOL, STORAGE, '--verify-each'], source)
+        unchanged, err = run([TOOL, PASS, '--verify-each'], stored)
+        assert unchanged == stored and 'weft.async_copy_gm_to_shm' not in unchanged
+        if hint:
+            assert 'prefetch requires explicit async copies' in err
+        scheduled, err = run([TOOL, STORAGE, PASS, '--verify-each'], promoted)
+        assert ('pipeline.scheduled' in scheduled) == bool(hint)
+        assert 'skipped' not in err, err
+    # Promotion may leave an ineligible FP16 copy synchronous. A hint cannot
+    # bypass the missing alignment proof, even alongside a valid async copy.
+    mixed = fixture(asynchronous=False).replace('f32', 'f16')
+    mixed = mixed.replace('[affine_map<() -> (1)>] :',
+                          '[affine_map<() -> (1)>] {alignment = 16 : i64} :', 1)
+    promoted, _ = run([TOOL, PROMOTE], mixed)
+    assert promoted.count('weft.async_copy_gm_to_shm') == 1
+    assert promoted.count('weft.copy ') == 1
+    stored, _ = run([TOOL, STORAGE], promoted)
+    unchanged, err = run([TOOL, PASS, '--verify-each'], stored)
+    assert unchanged == stored and 'prefetch requires explicit async copies' in err
+    print('PASS independent promotion: with/without hints, serial async, sync storage, mixed alignment rejection')
+
     source = fixture()
     original = run([TOOL], source)[0]
     unchanged, err = run([TOOL, PASS], source)

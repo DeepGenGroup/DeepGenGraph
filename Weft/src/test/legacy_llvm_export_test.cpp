@@ -159,6 +159,7 @@ int main(int argc, char **argv) {
   bool cleanupMMA = argc == 3 && llvm::StringRef(argv[1]) == "--cleanup-register-mma";
   bool lifetimes = argc == 3 && llvm::StringRef(argv[1]) == "--optimize-register-lifetimes";
   bool scheduledLifetimes = argc == 3 && llvm::StringRef(argv[1]) == "--scheduled-register-lifetimes";
+  bool lateLifetimes = argc == 3 && llvm::StringRef(argv[1]) == "--late-register-lifetimes";
   lifetimes |= scheduledLifetimes;
   bool nativeExp2 = argc == 3 && llvm::StringRef(argv[1]) == "--native-exp2";
   bool reciprocal = argc == 3 && llvm::StringRef(argv[1]) == "--reciprocal";
@@ -170,7 +171,7 @@ int main(int argc, char **argv) {
   bool dynamicDMA = argc == 3 && llvm::StringRef(argv[1]) == "--dynamic-buffer-asm-dma";
   bool asmDMA = argc == 3 && llvm::StringRef(argv[1]) == "--buffer-asm-dma";
   bool unboundedDMA = argc == 3 && llvm::StringRef(argv[1]) == "--unbounded-buffer-asm-dma";
-  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA && !dynamicDMA && !unboundedDMA) {
+  if (argc != 2 && !contractsOnly && !cleanupOnly && !ldsGeps && !ldsGepsOnly && !approximate && !cleanupMMA && !lifetimes && !lateLifetimes && !nativeExp2 && !reciprocal && !prefetch && !ldsReuse && !guardDMA && !hcuDMA && !splitDMA && !asmDMA && !dynamicDMA && !unboundedDMA) {
     llvm::errs() << "usage: LegacyLLVMExportTest [--export-contracts-only|--cleanup-llvm-only|--canonicalize-lds-geps|--canonicalize-lds-geps-only|--legalize-text|--approx-register-math|--cleanup-register-mma|--optimize-register-lifetimes|--native-exp2|--reciprocal|--prefetch-global-packets|--reuse-lds-fragments|--guard-dma-addresses|--hcu-wide-dma] [--cross-bn-k0=0|1] <input.ll or ->\n";
     return 1;
   }
@@ -207,6 +208,8 @@ int main(int argc, char **argv) {
     mlir::weft::cleanupLLVMInstructions(*module, /*simplifyCFG=*/true);
   else if (lifetimes)
     mlir::weft::optimizeRegisterLifetimes(*module, scheduledLifetimes);
+  else if (lateLifetimes)
+    mlir::weft::localizeLateRegisterOperands(*module);
   else if (nativeExp2 || reciprocal)
     mlir::weft::optimizeRegisterMath(*module, reciprocal);
   else if (prefetch)
