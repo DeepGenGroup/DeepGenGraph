@@ -25,7 +25,11 @@ class KVCacheTests(unittest.TestCase):
         kernel = self.example['Attn_kvcache']
         metadata = kernel.metadata
         dimensions = dict(qLen=129, cacheCapacity=512, batch=2)
-        self.assertEqual(metadata.launch_config(**dimensions)['gridDims'], [2, 32, 2])
+        self.assertEqual(metadata.launch_config(**dimensions)['gridDims'], [3, 32, 2])
+        for qlen, tiles in ((1, 1), (64, 1), (65, 2), (128, 2)):
+            launch = metadata.launch_config(**{**dimensions, 'qLen': qlen})
+            self.assertEqual(launch['gridDims'], [tiles, 32, 2])
+            self.assertEqual(launch['blockDims'], [256, 1, 1])
         k_type = metadata.arguments[1].type
         self.assertEqual(tuple(evaluate(x, dimensions) for x in k_type.shape), (2, 32, 128, 512))
         self.assertEqual(tuple(evaluate(x, dimensions) for x in k_type.physical_strides),
@@ -34,6 +38,9 @@ class KVCacheTests(unittest.TestCase):
         self.assertIn('%kvLen', ir)
         self.assertIn('%cacheCapacity', ir)
         self.assertIn('arith.subi %kvLen, %qLen', ir)
+        loop = next(line for line in ir.splitlines() if 'affine.for' in line)
+        self.assertIn('%kvLen', loop)
+        self.assertIn('%cacheCapacity', loop)
         # Valid-length limits must survive lowering even with a larger allocation.
         masks = [line for line in ir.splitlines() if 'weftgraph.mem_mask(' in line]
         self.assertEqual(sum('%kvLen' in line for line in masks), 2)

@@ -39,11 +39,20 @@ def main():
             '%local = zext i32 %source.plus to i64\n'
             '  %offset = add i64 %displacement, %local\n'
             '  %src = getelementptr i8, ptr addrspace(1) %0, i64 %offset')
+        # Same addresses, but the subtract of a runtime value cannot be
+        # split by the window proof. Exercise both sides of the fallback.
+        unproven = source.replace('%offset = add i64 %displacement, %local',
+            '%negative = sub i64 0, %displacement\n  %offset = sub i64 %local, %negative')
         converted = subprocess.run([args.export_tool, '--unbounded-buffer-asm-dma', '-'],
-            input=source, text=True, capture_output=True, check=True).stdout
+            input=unproven, text=True, capture_output=True, check=True).stdout
         assert 'buffer_load_dwordx4' in converted
         assert 'llvm.amdgcn.ballot.i64' in converted
         assert 's_waitcnt vmcnt(0)' in converted
+        # The original uniform base plus bounded lane offsets permits DMA
+        # even when the displacement crosses 4 GiB.
+        rebased = subprocess.run([args.export_tool, '--unbounded-buffer-asm-dma', '-'],
+            input=source, text=True, capture_output=True, check=True).stdout
+        assert 'buffer_load_dwordx4' in rebased and 'dma.buffer.fits' not in rebased
         # Test the post-cleanup CFG as well as the original export. The boundary
         # cases select different paths in different waves of the same block.
         optimized = subprocess.run([args.llvm_bin / 'opt', '-S',
@@ -55,6 +64,9 @@ def main():
         for offset in (0, (1 << 32) - 8192, (1 << 32) - 4096,
                        (1 << 32) - 16, 1 << 32, 1 << 34):
             expected = VirtualInput(source, q, k, v, offset).run()
+            model = VirtualInput(rebased, q, k, v, offset)
+            np.testing.assert_array_equal(model.run(), expected)
+            assert model.dma_count == 1
             for tid in range(participants):
                 start = (tid ^ 37) * 16 + 8
                 np.testing.assert_array_equal(expected[tid * 8:(tid + 1) * 8],

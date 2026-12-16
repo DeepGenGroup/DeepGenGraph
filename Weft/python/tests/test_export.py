@@ -40,13 +40,14 @@ class ExportTests(unittest.TestCase):
                 ('gqa_attention_causal_dynshape.py', True, None, 8),
                 ('swa_attention_causal_dynshape.py', True, 512, 32)):
             with self.subTest(name=name):
+                batch = runpy.run_path(str(EXAMPLES / name))['B']
                 metadata = self.metadata(name)
                 export_attention_runner(metadata, self.output, causal=causal, window=window,
                                         q_len=4100, kv_len=4097)
                 report = self.describe('--q-len', '129', '--kv-len', '131')
-                self.assertEqual(report['shapes']['q'], [1, 32, 129, 128])
-                self.assertEqual(report['shapes']['k'], [1, heads, 131, 128])
-                self.assertEqual(report['grid'], [2, 32, 1])
+                self.assertEqual(report['shapes']['q'], [batch, 32, 129, 128])
+                self.assertEqual(report['shapes']['k'], [batch, heads, 131, 128])
+                self.assertEqual(report['grid'], [2, 32, batch])
                 self.assertEqual(report['block'], [256, 1, 1])
                 self.assertEqual(report['window'], window)
                 self.assertIs(report['causal'], causal)

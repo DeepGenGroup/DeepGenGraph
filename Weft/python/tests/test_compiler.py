@@ -58,7 +58,8 @@ class StagedCompilerTests(unittest.TestCase):
         reopened = CompiledKernel.load(compiled.directory)
         self.assertIsNone(reopened.module)
         self.assertEqual(reopened.metadata, compiled.metadata)
-        self.assertEqual(reopened.launch_config(qLen=129, kvLen=11)['gridDims'], [2, 32, 1])
+        self.assertEqual(reopened.launch_config(qLen=129, kvLen=11)['gridDims'],
+                         [2, self.example['H'], self.example['B']])
         self.assertTrue((compiled.directory / 'kernel.ast.txt').is_file())
 
     def test_pipeline_json_and_rebuild_failure_invalidates_artifacts(self):

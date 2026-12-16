@@ -46,16 +46,23 @@ exit:
 '''
 
 
-def dma(name='dma', asm=DMA):
+def dma(name='dma', asm=DMA, swizzle=False, issues=4):
     lines = [f'define void @{name}(i32 %tid, i32 %x, ptr %out) {ATTR} {{',
              'entry:', 'store i32 0, ptr @count', '%base = and i32 %tid, -16',
              '%low = and i32 %x, 7', '%joined = or i32 %base, %low',
              '%scaled = shl i32 %joined, 1',
              '%limit = and i32 %tid, 1', '%trip = add i32 %limit, 1']
-    for i in range(4):
-        lines.append(f'%offset{i} = add i32 %scaled, {i*80}')
+    for i in range(issues):
+        if swizzle:
+            lines += [f'%bits{i} = or i32 %low, {40+i*8}',
+                      f'%lane{i} = or i32 %base, %bits{i}',
+                      f'%offset{i} = shl i32 %lane{i}, 1']
+        else:
+            lines.append(f'%offset{i} = add i32 %scaled, {i*80}')
     lines += ['br label %loop', 'loop:', '%i = phi i32 [0, %entry], [%next, %loop]']
-    for i in range(4):
+    for i in range(issues):
+        if swizzle and i == 2:
+            lines.append('call void asm sideeffect "", "~{memory}"()')
         lines.append(f'%issue{i} = call i32 asm sideeffect "{asm}", '
                      f'"={{m0}},s,v,s,~{{memory}}"(i32 0, i32 %offset{i}, <4 x i32> zeroinitializer)')
     lines += ['%next = add i32 %i, 1', '%again = icmp ult i32 %next, %trip',
@@ -86,6 +93,8 @@ def main():
     source = ('target triple = "amdgcn-amd-amdhsa"\n@count = global i32 0\n'
               '@captured = global [16 x i32] zeroinitializer\n')
     source += ''.join(threshold(p, p) for p in preds) + dma()
+    source += dma('swizzle', swizzle=True)
+    source += dma('burst', issues=5)
     source += threshold('strict', attrs='strictfp ' + ATTR)
     source += threshold('disabled', attrs='noinline optnone ' + ATTR)
     source += threshold('off', attrs='') + threshold('load_base', loaded=True)
@@ -102,6 +111,11 @@ def main():
             assert 'operand.local.base' not in preheader
             assert 'operand.local.base' in loop
         assert 'dma.local.step' in body(text, 'dma')
+        # Both scalar inputs are shared by the four adjacent offsets. In
+        # the swizzled case the clobber splits them into two separate runs.
+        for name, expected in [('dma', 2), ('swizzle', 4), ('burst', 4)]:
+            assert len(re.findall(r'%operand.local.base\w* = ', body(text, name))) == expected
+        assert len(re.findall(r'%dma.local.step\w* = ', body(text, 'swizzle'))) == 4
         for name in ('strict', 'disabled', 'off', 'load_base', 'unknown_asm'):
             assert 'operand.local.base' not in body(text, name), name
     # Control-flow/instruction placement changes must not alter integer results,
@@ -121,7 +135,7 @@ def main():
         cases = [(t, x) for t in range(256) for x in values]
         cases += [(rng.getrandbits(32), rng.getrandbits(32)) for _ in range(512)]
         count = 0
-        for name in (*preds, 'dma'):
+        for name in (*preds, 'dma', 'swizzle'):
             funcs = [getattr(lib, name) for lib in libs]
             for f in funcs:
                 f.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
@@ -132,7 +146,7 @@ def main():
                     data = (ctypes.c_uint32*16)()
                     f(tid, x, data)
                     records.append(bytes((ctypes.c_uint32*8).in_dll(lib, 'captured'))
-                                   if name == 'dma' else bytes(data))
+                                   if name in ('dma', 'swizzle') else bytes(data))
                 assert records[0] == records[1] == records[2], (name, tid, x)
                 count += 1
         run([LLVM/'llc', '-O3', '-mcpu=gfx900', '-o', path/'gpu.s', '-'], optimized)

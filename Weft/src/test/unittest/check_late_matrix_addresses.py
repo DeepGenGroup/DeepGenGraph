@@ -13,21 +13,31 @@ READ = 'llvm.hcu.ds.read.m32x16.b16.v4i32.p3'
 ATTR = '"weft.register_lifetimes"="1"'
 
 
-def fixture(name, op='or', attrs=ATTR, variable=False):
+def fixture(name, op='or', attrs=ATTR, variable=False, grouped=False,
+            reads=8, split=4):
     pointer = '%memory' if variable else '@memory'
     lines = [f'define void @{name}(i32 %tid, ptr %out, ptr addrspace(3) %memory) {attrs} {{',
              'entry:', '%base = and i32 %tid, 120']
-    for i, c in enumerate((0, 128, 256, 384)):
-        lines += [f'%index{i} = {op} i32 %base, {c}',
-                  f'%wide{i} = zext i32 %index{i} to i64',
-                  f'%ptr{i} = getelementptr [2 x i8], ptr addrspace(3) {pointer}, i64 %wide{i}']
-    for i in range(8):
-        if i == 4:
+
+    def address(i):
+        return [f'%index{i} = {op} i32 %base, {i * 128}',
+                f'%wide{i} = zext i32 %index{i} to i64',
+                f'%ptr{i} = getelementptr [2 x i8], ptr addrspace(3) {pointer}, i64 %wide{i}']
+
+    if not grouped:
+        for i in range(4):
+            lines += address(i)
+    stores = []
+    for i in range(reads):
+        if grouped and i < 4:
+            lines += address(i)
+        if i == split:
             lines.append('call void asm sideeffect "", "~{memory}"()')
-        lines += [f'%r{i} = call <4 x i32> @{READ}(ptr addrspace(3) %ptr{i % 4}, i32 0)',
-                  f'%dst{i} = getelementptr i32, ptr %out, i32 {4*i}',
-                  f'store <4 x i32> %r{i}, ptr %dst{i}, align 4']
-    return '\n'.join(lines + ['ret void', '}']) + '\n'
+        lines.append(f'%r{i} = call <4 x i32> @{READ}(ptr addrspace(3) %ptr{i % 4}, i32 0)')
+        target = stores if grouped else lines
+        target += [f'%dst{i} = getelementptr i32, ptr %out, i32 {4*i}',
+                   f'store <4 x i32> %r{i}, ptr %dst{i}, align 4']
+    return '\n'.join(lines + stores + ['ret void', '}']) + '\n'
 
 
 def cpu(text):
@@ -57,6 +67,10 @@ def main():
     source += fixture('strict', attrs='strictfp ' + ATTR)
     source += fixture('disabled', attrs='noinline optnone ' + ATTR)
     source += fixture('off', attrs='') + fixture('variable', variable=True)
+    source += fixture('packets', 'or disjoint', grouped=True)
+    source += fixture('burst', 'or disjoint', grouped=True, reads=9, split=None)
+    source += fixture('wide', 'or disjoint', grouped=True).replace(
+        'and i32 %tid, 120', 'and i32 %tid, -1024')
     result = run([tool, '--late-register-lifetimes', '-'], source)
     assert normalize_metadata_ids(run([tool, '--late-register-lifetimes', '-'], result)) == normalize_metadata_ids(result)
     optimized = run([LLVM/'opt', '-S', '-passes=default<O3>', '-'], result)
@@ -71,6 +85,16 @@ def main():
         for name in ('strict', 'disabled', 'off', 'variable'):
             assert 'matrix.local.base' not in body(text, name)
         assert 'matrix.local.index' in body(text, 'matrix_or')
+        # Four consecutive reads share a byte base. The intervening memory
+        # clobber starts a fresh group. An unknown sign bit forbids scaling.
+        packets = body(text, 'packets')
+        assert len(re.findall(r'%matrix.local.base\w* = ', packets)) == 2
+        assert 'matrix.local.index' not in packets
+        # Even without a clobber, packet nine starts a new group.
+        burst = body(text, 'burst')
+        groups = re.split(r'%matrix.local.base\w* = ', burst)
+        assert [section.count(READ) for section in groups] == [0, 8, 1]
+        assert 'matrix.local.index' in body(text, 'wide')
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
         libs = []
@@ -81,7 +105,7 @@ def main():
             run(['cc', '-shared', obj, '-o', so])
             libs.append(ctypes.CDLL(str(so)))
         count = 0
-        for name in names:
+        for name in (*names, 'packets'):
             functions = [getattr(lib, name) for lib in libs]
             for f in functions:
                 f.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]

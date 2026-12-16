@@ -625,7 +625,17 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     auto *i32 = b.getInt32Ty();
     auto *v4i32 = llvm::FixedVectorType::get(i32, 4);
     std::optional<DMAWindow> window;
-    if (!dynamicBytesPerSeq.empty()) {
+    // The window proof uses the GEP itself and does not depend on the
+    // six-argument attention ABI. A generic dynamic buffer (zero size entry)
+    // can also use a 64-bit tile base and bounded 32-bit packet offsets.
+    uint64_t staticBytes = 0;
+    if (dynamicBytesPerSeq.empty()) {
+      auto bounds = staticSourceBytes.find(base->getParent()->getName());
+      if (bounds == staticSourceBytes.end() || arg >= bounds->second.size())
+        llvm::report_fatal_error("buffer asm requires a source argument bounds entry");
+      staticBytes = bounds->second[arg];
+    }
+    if (!staticBytes) {
       llvm::DominatorTree dominators(*call->getFunction());
       llvm::LoopInfo loops(dominators);
       window = boundedDMAWindow(source, width->getZExtValue(), loops, module.getDataLayout(), b);
@@ -653,16 +663,13 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
                                 b.getInt64(dynamicBytesPerSeq[arg]));
       byteRange = b.CreateTrunc(bytes, i32, "dma.buffer.bytes");
     } else {
-      auto bounds = staticSourceBytes.find(base->getParent()->getName());
-      if (bounds == staticSourceBytes.end() || arg >= bounds->second.size())
-        llvm::report_fatal_error("buffer asm requires a source argument bounds entry");
       // A zero entry denotes an allocation whose extent/layout is not static.
       // The tile copy already proves source validity. Use a raw byte window,
       // checking every packet's 64-bit displacement before truncating it for
       // the descriptor. This also supports ordinary dynamic kernel signatures
       // without interpreting their scalar arguments as attention lengths.
-      guardedPointerRange = !bounds->second[arg];
-      byteRange = b.getInt32(guardedPointerRange ? UINT32_MAX : bounds->second[arg]);
+      guardedPointerRange = !staticBytes;
+      byteRange = b.getInt32(guardedPointerRange ? UINT32_MAX : staticBytes);
     }
     rsrc = b.CreateInsertElement(rsrc, byteRange, 2);
     // CK's gfx9 raw byte-addressed buffer descriptor: stride=0, no swizzle.
@@ -691,7 +698,6 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
         // boundary. The synchronous fallback retains the full source pointer.
         fits = b.CreateICmpEQ(b.CreateCall(ballot, {packetFits}),
             b.CreateCall(ballot, {b.getTrue()}), "dma.buffer.fits");
-        ++guarded;
       } else {
         fits = b.CreateICmpULE(call->getFunction()->getArg(arg == 0 ? 4 : 5),
             b.getInt64(UINT32_MAX / dynamicBytesPerSeq[arg]), "dma.buffer.fits");
@@ -727,7 +733,7 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     issue->setDoesNotThrow();
     call->eraseFromParent();
   }
-  if (!dynamicBytesPerSeq.empty())
+  if (rebased || guarded)
     llvm::errs() << "Dynamic DMA windows: rebased=" << rebased << ", capacity-guarded=" << guarded << "\n";
   // Inline asm is opaque to asyncmark bookkeeping. This path only accepts
   // drain-all waits, and emits an explicit hardware wait before publication.

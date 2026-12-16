@@ -97,10 +97,12 @@ Boolean values are not stage counts.
 
 `@kernel_global(shm_max_budget=16384)` emits the function attribute
 `weft.shm_max_budget = 16384 : i64` (bytes). The `weftc` automatic pipeline path
-deep-clones the module before versioning/scheduling, lowers through physical LDS
-reuse, then checks actual remaining shared allocations (including unpooled
-storage and alignment). Over-budget candidates restore the original module and
-retry with stream/K0 scheduling without loop hints, then serial storage. Unknown
+deep-clones the module after tail peeling and before IO specialization can
+clone a hinted loop. It checks remaining shared allocations after physical LDS
+reuse, including unpooled storage and alignment. On overflow the compiler
+restores the snapshot, removes loop hints and repeats IO specialization, so
+the retry drops any full-tile and fallback loop copies created for the rejected
+schedule. It tries stream/K0 scheduling first, then serial storage. Unknown
 physical storage or a serial result still above the limit fails compilation.
 Every retry rebuilds analyses from the restored IR; accepted candidates discard
 the backup. Standalone storage/scheduling passes retain conservative early

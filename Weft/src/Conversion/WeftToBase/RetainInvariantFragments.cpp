@@ -430,7 +430,11 @@ public:
       // pair independently proves every speculative input address safe.
       // Only this guarded block-input path may hoist from an empty loop;
       // unconditional fragment DMA retention still requires nonempty().
-      bool checkedDynamic = f->hasAttr("weft.seq_len_args") &&
+      // Generic DSL kernels also carry explicit buffer shapes and strides.
+      // Their checked fallback is valid even when the logical sequence
+      // length differs from the storage dimension (e.g. a KV cache).
+      bool checkedDynamic = (f->hasAttr("weft.seq_len_args") ||
+                             f->hasAttr("weft.kernel_signature")) &&
           loop->hasAttr("weft.peeled_tail");
       bool mayHoist = nonempty(loop) || checkedDynamic;
       if ((!mayHoist && !loop->hasAttr("weft.peeled_tail")) || hasAnyScheduleAttr(loop) || loop->hasAttr("weft.retained_words") ||

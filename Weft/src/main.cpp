@@ -1,5 +1,6 @@
 // Include LLVM codegen headers before LowerInfo.h's legacy TID macro.
 #include "llvm/Passes/PassBuilder.h"
+#include "Conversion/ConvertToLLVM/AttentionLoop.h"
 #include "Conversion/ConvertToLLVM/CanonicalizeThreadLDSAddresses.h"
 #include "Conversion/ConvertToLLVM/ThreadLazySoftmaxBase.h"
 #include "Conversion/ConvertToLLVM/SoftmaxCvtPack.h"
@@ -434,9 +435,31 @@ LogicalResult validateStaticDMAInputs(ArrayRef<Type> inputs) {
   return success();
 }
 
+void runExportO3(llvm::Module &module) {
+  llvm::LoopAnalysisManager loops;
+  llvm::FunctionAnalysisManager functions;
+  llvm::CGSCCAnalysisManager cgscc;
+  llvm::ModuleAnalysisManager modules;
+  // opt's default<O3> alias enables both vectorizers; the library's
+  // PipelineTuningOptions defaults leave SLP disabled.
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = true;
+  llvm::PassBuilder builder(nullptr, tuning);
+  builder.registerModuleAnalyses(modules);
+  builder.registerCGSCCAnalyses(cgscc);
+  builder.registerFunctionAnalyses(functions);
+  builder.registerLoopAnalyses(loops);
+  builder.crossRegisterProxies(loops, functions, cgscc, modules);
+  auto pipeline = builder.buildPerModuleDefaultPipeline(
+      llvm::OptimizationLevel::O3);
+  pipeline.run(module, modules);
+}
+
 bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
                              bool splitPackedDMA,
                              const weft::StaticDMAInputSizes &asmSourceBytes,
+                             weft::AttentionLoopOptions attentionLoop,
                              bool cleanupLate,
                              bool canonicalizeExport = false,
                              bool reuseLeaderRead = false,
@@ -448,7 +471,16 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
   // late export cleanup. In particular V's affine inverse still contains
   // redundant casts/selects after address rematerialization. Normalize before
   // choosing a capacity fallback, while keeping explicit schedules untouched.
-  if (!dynamicDMABytesPerSeq.empty() && canonicalizeExport && !preserveSchedule)
+  bool dynamicDMA = !dynamicDMABytesPerSeq.empty() ||
+      llvm::any_of(asmSourceBytes, [&](const auto &entry) {
+        auto *fn = module.getFunction(entry.getKey());
+        if (!fn) return false;
+        for (auto &arg : fn->args())
+          if (arg.getType()->isPointerTy() && arg.getArgNo() < entry.getValue().size() &&
+              !entry.getValue()[arg.getArgNo()]) return true;
+        return false;
+      });
+  if (dynamicDMA && canonicalizeExport && !preserveSchedule)
     mlir::weft::canonicalizeLLVMExport(module);
   if (!asmSourceBytes.empty() || !dynamicDMABytesPerSeq.empty())
     mlir::weft::lowerWideAsyncDMAToBufferAsm(module, asmSourceBytes, reuseLeaderRead,
@@ -507,24 +539,7 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
       llvm::errs() << "Invalid LLVM IR after export roundtrip\n";
       return false;
     }
-    llvm::LoopAnalysisManager loops;
-    llvm::FunctionAnalysisManager functions;
-    llvm::CGSCCAnalysisManager cgscc;
-    llvm::ModuleAnalysisManager modules;
-    // opt's default<O3> alias enables both vectorizers; the library's
-    // PipelineTuningOptions defaults leave SLP disabled.
-    llvm::PipelineTuningOptions tuning;
-    tuning.LoopVectorization = true;
-    tuning.SLPVectorization = true;
-    llvm::PassBuilder builder(nullptr, tuning);
-    builder.registerModuleAnalyses(modules);
-    builder.registerCGSCCAnalyses(cgscc);
-    builder.registerFunctionAnalyses(functions);
-    builder.registerLoopAnalyses(loops);
-    builder.crossRegisterProxies(loops, functions, cgscc, modules);
-    auto pipeline = builder.buildPerModuleDefaultPipeline(
-        llvm::OptimizationLevel::O3);
-    pipeline.run(*exportModule, modules);
+    runExportO3(*exportModule);
     if (llvm::verifyModule(*exportModule, &llvm::errs())) {
       llvm::errs() << "Invalid LLVM IR after export optimization\n";
       return false;
@@ -538,6 +553,17 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
   mlir::weft::localizeLateRegisterOperands(*exportModule, preserveSchedule);
   if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
   dumpLLVMPass(*exportModule, dumpPasses, "scalarizeVectorGuards");
+
+  // Final address identities and packed fragment order are visible only after
+  // late operand localization. Re-run LICM/CSE only when a rewrite matched.
+  if (optimizeLLVM && !preserveSchedule && attentionLoop.enabled() &&
+      weft::optimizeAttentionLoops(*exportModule, attentionLoop)) {
+    if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
+    dumpLLVMPass(*exportModule, dumpPasses, "attentionLoop");
+    runExportO3(*exportModule);
+    if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
+    dumpLLVMPass(*exportModule, dumpPasses, "attentionLoopO3");
+  }
 
   std::string text;
   llvm::raw_string_ostream buffer(text);
@@ -598,6 +624,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   unsigned kLDSPrefetch = 0;
   unsigned kTailPrefetch = 0;
   bool crossBNK0 = false;
+  weft::AttentionLoopOptions attentionLoop;
   bool lazySoftmaxBase = false;
   bool softmaxCvtPack = false;
   float lazyBaseThreshold = 8.0f;
@@ -726,6 +753,28 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
       cpsatStopAfter = option == "1"; continue;
     }
     if (option.starts_with("--cpsat-")) { llvm::errs() << "unknown CP-SAT option: " << option << '\n'; return 1; }
+    auto [key, value] = option.split('=');
+    if (key == "--local-reduce-tree") {
+      if (value != "0" && value != "3") {
+        llvm::errs() << "use --local-reduce-tree=0|3\n";
+        return 1;
+      }
+      attentionLoop.localReduceTree = value == "3" ? 3 : 0;
+      continue;
+    }
+    bool *loopFlag = key == "--selective-address-hoist" ? &attentionLoop.selectiveAddressHoist
+                   : key == "--qk-init-mov64" ? &attentionLoop.qkInitMov64
+                   : key == "--defer-lane-max" ? &attentionLoop.deferLaneMax
+                   : key == "--interleave-pv-packs" ? &attentionLoop.interleavePVPacks
+                   : nullptr;
+    if (loopFlag) {
+      if (value != "0" && value != "1") {
+        llvm::errs() << key << " must be 0 or 1\n";
+        return 1;
+      }
+      *loopFlag = value == "1";
+      continue;
+    }
     bool consumed = false;
     if (option.consume_front("--auto-pipeline-slots=")) {
       if (option.getAsInteger(10, autoPipelineSlots) || autoPipelineSlots < 0) {
@@ -846,7 +895,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     } else if (option.consume_front("--workgroup-")) {
       auto pair = option.split('=');
       if (pair.second.empty() || !llvm::is_contained(
-          {StringRef("group-size"), StringRef("reverse"), StringRef("query-axis"), StringRef("head-axis")}, pair.first)) {
+          {StringRef("group-size"), StringRef("reverse"), StringRef("query-axis"), StringRef("head-axis"), StringRef("flatten-batch")}, pair.first)) {
         llvm::errs() << "unknown or missing workgroup option: " << option << "\n";
         return 1;
       }
@@ -1367,15 +1416,6 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // retain the rebasing decisions of the original recurrence.
   if (!cpsat.enabled() && !isPipelineSched)
     AddFuncPass(weft::createPeelMaskedLoopTailsPass());
-  auto specializeIO = weft::createSpecializeBlockIOPass();
-  if (failed(specializeIO->initializeOptions(
-          std::string("bypass-zero-score-add=") +
-              (blockCompute && maskAddBypass == "approx" ? "true" : "false"),
-          [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
-    return 1;
-  AddFuncPass(std::move(specializeIO));
-  llvm::outs() << "\n---------- after weft-specialize-block-io ---------\n";
-  llvm::outs().flush(); src->dump();
 
   // Preserve logical block-id bounds through invariant input retention and
   // bounded affine simplification. Partial dispatch groups introduce min/div/
@@ -1392,7 +1432,22 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     llvm::outs().flush(); src->dump();
     return success();
   };
-  if (!deferWorkgroupReorder && failed(reorderWorkgroups())) return 1;
+
+  // Snapshot the peeled loops before IO specialization clones hinted loops.
+  // On retry the hints are stripped from that snapshot, so the entire path
+  // from IO guards through physical LDS reuse matches an unhinted compilation.
+  auto lowerSharedCandidate = [&](bool allowOptionalSchedules) -> LogicalResult {
+  auto specializeIO = weft::createSpecializeBlockIOPass();
+  if (failed(specializeIO->initializeOptions(
+          std::string("bypass-zero-score-add=") +
+              (blockCompute && maskAddBypass == "approx" ? "true" : "false"),
+          [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
+    return failure();
+  AddFuncPass(std::move(specializeIO));
+  llvm::outs() << "\n---------- after weft-specialize-block-io ---------\n";
+  llvm::outs().flush(); src->dump();
+
+  if (!deferWorkgroupReorder && failed(reorderWorkgroups())) return failure();
   // Block input types already define the launch ABI, including K's logical
   // transpose; frontend layout/permutation metadata is not needed there.
   // Only older graph fixtures leave launch storage unspecified.
@@ -1409,7 +1464,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
       if (failed(promote->initializeOptions(
               std::string("assume-alignment=") + alignment,
               [](const llvm::Twine &message) { llvm::errs() << message << "\n"; return failure(); })))
-        return 1;
+        return failure();
     }
     AddFuncPass(std::move(promote));
     llvm::outs() << "\n---------- after promote-gm-to-shm-async ---------\n";
@@ -1421,7 +1476,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     PassManager pipelinePM(ctx.get());
     if (vDoubleBuffer || crossBNK0) {
       pipelinePM.addNestedPass<func::FuncOp>(mlir::pipeline::createPreparePipelinePass());
-      if (failed(pipelinePM.run(*src))) return 1;
+      if (failed(pipelinePM.run(*src))) return failure();
       pipelinePM.clear();
       llvm::outs() << "\n---------- after weft-prepare-pipeline ---------\n";
       llvm::outs().flush(); src->dump();
@@ -1431,11 +1486,8 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     if (retainFragmentWords && !isPipelineSched)
       pipelinePM.addNestedPass<func::FuncOp>(
           weft::createHoistInvariantBlockInputsPass(retainFragmentWords));
-    if (failed(pipelinePM.run(*src))) return 1;
+    if (failed(pipelinePM.run(*src))) return failure();
   }
-  // Speculate from a deep module snapshot through physical LDS reuse. Any
-  // budget retry reruns lowering from the original BlockIR, with fresh analyses.
-  auto lowerSharedCandidate = [&](bool allowOptionalSchedules) -> LogicalResult {
   if (allowOptionalSchedules && !cpsat.enabled() && blockScheduling) {
     PassManager pipelinePM(ctx.get());
     auto storage = mlir::pipeline::createMultiVersionBufferPass();
@@ -1830,8 +1882,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   // Automatically widened packets and explicit packed modes both preserve
   // complete wave64 packets. Narrow/partial-wave DMA remains unchanged.
+  // Approximate attention only. Explicit schedules and strict math stay intact.
+  if (mathMode != "approx" || !lazySoftmaxBase) attentionLoop = {};
   bool exported = printLLVM22CompatibleIR(*llvmModule, os,
-      dmaExport == "split32", asmSourceBytes, /*cleanupLate=*/!cpsat.enabled() && mathMode != "strict" &&
+      dmaExport == "split32", asmSourceBytes, attentionLoop, /*cleanupLate=*/!cpsat.enabled() && mathMode != "strict" &&
           (llvmCleanup == "both" || llvmCleanup == "late"), kLDSPrefetch != 0,
       hoistLDSBases, dumpLLVMPasses, optimizeLLVM && !cpsat.enabled(), cpsat.enabled(),
       dynamicDMABytesPerSeq);
@@ -1863,6 +1917,9 @@ int main(int argc, char** argv) {
                  << "--qk-guard-group=-1|0..32 (default 2), "
                  << "--qk-prefetch-words=N (default 32 words/thread)\n";
     llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [uniform-masks:0] [prefetch-packets:0] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pv-interleave=0|1|2|4] [--v-double-buffer=0|1] [--auto-pipeline-slots=0] [--auto-pipeline-distance=-1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--k-lds-prefetch=0..8] [--k-tail-prefetch=0..8] [--cross-bn-k0=0|1] [--causal-mask=off|i32|finite] [--simplify-bounded-affine=1] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--elide-backedge-barrier=1] [--retain-fragment-words=0] [--simplify-loop-control=1] [--coalesce-waits=1] [--swizzle-q/k/v=off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false] [--workgroup-query-axis=y] [--workgroup-head-axis=x]\n";
+    llvm::errs() << "Attention options (default 0): --workgroup-flatten-batch=0|1 "
+                    "--selective-address-hoist=0|1 --qk-init-mov64=0|1 "
+                    "--defer-lane-max=0|1 --local-reduce-tree=0|3 --interleave-pv-packs=0|1\n";
     llvm::errs() << "Named aliases (use --name=value; legacy positional arguments remain supported):\n  --input=VALUE\n  --pipeline=VALUE\n  --output=VALUE\n  --reorder=VALUE\n  --pack-shared=VALUE\n  --wmma-layout=VALUE\n  --math=VALUE\n  --threads=VALUE\n  --block-warps=VALUE\n  --register-lifetimes=VALUE\n  --uniform-masks=VALUE\n  --prefetch-packets=VALUE\n  --fuse-mask-add=VALUE\n  --lds-reuse-words=VALUE\n  --dma-pack=VALUE\n  --dma-export=VALUE\n  --qk-tile=VALUE\n  --vo-tile=VALUE\nNamed and positional values for the same argument cannot be combined.\n";
     return help ? 0 : 1;
   }

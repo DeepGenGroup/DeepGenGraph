@@ -55,6 +55,38 @@ def causal_fixture(upper='(s0 * 8 + 8)', blocks=3):
         f'affine_map<()[s0] -> {upper}>()[%block]')
 
 
+def check_dynamic_grid():
+    # The dispatch extent must bind the physical dimension exactly.
+    source = '''module {
+  func.func @cache(%src: memref<?x1x8xf16, 1>, %batch: index, %other: index)
+      attributes {thread_num = 64 : i32,
+        weft.kernel_signature = [{shape = [{argument = 1 : i64}, 1, 8]}],
+        weftgraph.grid = ["1", "1", "batch"],
+        weftgraph.dim_args = {batch = 1 : i64, other = 2 : i64}} {
+    %b = gpu.block_id z
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %zero = arith.constant 0.0 : f16
+    %mask = weft.mem_mask(%c0, %c0, %c1, %c8) : tensor<1x8xi1>
+    %tile = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<1x8xf16, 3>
+    %view = weft.buffer_view %src[%b, 0, 0], ranges = [1, 8]
+      : memref<?x1x8xf16, 1> -> memref<1x8xf16, 1>
+    weft.copy %view to %tile [affine_map<() -> (2)>] mask %mask : tensor<1x8xi1> other %zero
+      : memref<1x8xf16, 1>, memref<1x8xf16, 3>
+    return
+  }
+}'''
+    specialize = '--weft-specialize-block-io'
+    assert 'masks-removed=1' in run(source, specialize)[1]
+    for changed in (source.replace('"batch"', '"other"'),
+                    source.replace('"batch"', '"ceildiv(batch, 2)"'),
+                    source.replace('block_id z', 'block_id y'),
+                    source.replace('%src[%b,', '%src[%b + 1,')):
+        result, log = run(changed, specialize)
+        assert 'masks-removed=0' in log and ' mask %' in result, log
+
+
 def main():
     global TOOL
     parser = argparse.ArgumentParser(description=__doc__)
@@ -67,6 +99,7 @@ def main():
     if args.llvm:
         numerics(args.llvm.read_text(), args.sequence)
         return
+    check_dynamic_grid()
     peeled, log = run(fixture(), PEEL)
     assert '1 iterations peeled' in log
     assert 'to 16 step 8' in peeled and peeled.count('affine.for') == 1
@@ -168,7 +201,7 @@ def main():
     assert 'pipeline-loops-versioned=1' in run(empty, PEEL, '--weft-specialize-block-io')[1]
 
     # Use a committed input and preserve physical strides for non-divisible S.
-    source = (ROOT / 'blockIR_noncausal.mlir').read_text()
+    source = (ROOT / 'blockIR_noncausal.mlir').read_text().replace('frisk.', 'weft.')
     source = source.replace('16777216', '1064960').replace('524288', '33280')
     source = source.replace('4096', '260')
     # The query dimension is x in this fixture; head extent stays 32.

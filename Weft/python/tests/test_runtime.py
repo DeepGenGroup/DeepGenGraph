@@ -14,6 +14,7 @@ from weft import compiler, runtime
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / 'Weft/python/examples/mha_attention_causal_dynshape.py'
+BATCH = runpy.run_path(str(EXAMPLE))['B']
 
 
 class BuildTests(unittest.TestCase):
@@ -45,7 +46,7 @@ class BuildTests(unittest.TestCase):
                 second = compiler.compile_kernel(self.example['Attn_p2'], stage='block_ir',
                     output_dir=directory, compiler=tool)
             self.assertNotEqual(compiled.directory, second.directory)
-            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11)['gridDims'], [2, 32, 1])
+            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11)['gridDims'], [2, 32, BATCH])
             self.assertIn('--input_ir=weft.graph_ir', commands[0][0])
             self.assertIn('--emit=block-ir', commands[0][0])
             self.assertIn('--input_ir=weft.block_ir', commands[1][0])
@@ -87,9 +88,9 @@ class BuildTests(unittest.TestCase):
 
     def test_attention_variants_compile_without_gpu_dependencies(self):
         variants = (
-            ('mha_attention_noncausal_dynshape.py', 'noncausal'),
-            ('gqa_attention_causal_dynshape.py', 'causal'),
-            ('swa_attention_causal_dynshape.py', 'swa'),
+            ('mha_attention_noncausal_dynshape.py', 'attention.noncausal'),
+            ('gqa_attention_causal_dynshape.py', 'gqa'),
+            ('swa_attention_causal_dynshape.py', 'attention.swa'),
         )
         for filename, pipeline in variants:
             with self.subTest(example=filename), tempfile.TemporaryDirectory() as directory, \
@@ -107,20 +108,20 @@ class BuildTests(unittest.TestCase):
                     self.assertEqual(result, built.llvm_ir)
                     self.assertEqual(compile_.call_args.kwargs['stage'], 'llvm')
                     self.assertEqual(Path(example['Attn_p2'].options['pipeline']).name,
-                                     f'attention.{pipeline}.pipeline.json')
+                                     f'{pipeline}.pipeline.json')
                     self.assertEqual(built.launch_config(qLen=q_len, kvLen=kv_len)['gridDims'],
                                      [(q_len + 127) // 128, 32, 1])
 
 
 class Tensor:
     def __init__(self, length=17, ptr=0x100000, device=0, gpu=True):
-        self.shape, self.ndim = (1, 32, length, 128), 4
+        self.shape, self.ndim = (BATCH, 32, length, 128), 4
         self.dtype, self.device, self.is_cuda = 'half', device, gpu
         self.ptr, self.contiguous = ptr, True
 
     def data_ptr(self): return self.ptr
     def is_contiguous(self): return self.contiguous
-    def numel(self): return 32 * self.shape[2] * 128
+    def numel(self): return self.shape[0] * 32 * self.shape[2] * 128
     def element_size(self): return 2
     def stride(self):
         return (32 * self.shape[2] * 128, self.shape[2] * 128, 128, 1)
@@ -138,7 +139,7 @@ class RuntimeTests(unittest.TestCase):
             cuda=SimpleNamespace(device=lambda d: nullcontext(), current_device=lambda: 0,
                                  current_stream=lambda: self.stream))
         self.inputs = [Tensor(ptr=(i + 1) * 0x100000) for i in range(4)]
-        self.inputs[1].shape = self.inputs[2].shape = (1, 32, 11, 128)
+        self.inputs[1].shape = self.inputs[2].shape = (BATCH, 32, 11, 128)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.hsaco = Path(self.directory.name) / 'kernel.hsaco'
@@ -159,7 +160,7 @@ class RuntimeTests(unittest.TestCase):
                 return 0
             def hipModuleLaunchKernel(self, fn, gx, gy, gz, bx, by, bz, shm, stream, params, extra):
                 owner.events.append('launch')
-                owner.assertEqual((gx, gy, gz, bx, by, bz, shm), (1, 32, 1, 256, 1, 1, 0))
+                owner.assertEqual((gx, gy, gz, bx, by, bz, shm), (1, 32, owner.inputs[0].shape[0], 256, 1, 1, 0))
                 owner.assertEqual(stream.value, 1234)
                 pointers = [ctypes.cast(params[i], ctypes.POINTER(ctypes.c_void_p)).contents.value
                             for i in range(4)]
@@ -176,7 +177,13 @@ class RuntimeTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def use_single_batch_inputs(self):
+        # The legacy six-argument helper has a fixed B=1 contract.
+        for tensor in self.inputs:
+            tensor.shape = (1, *tensor.shape[1:])
+
     def test_six_argument_abi_stream_and_lifetime(self):
+        self.use_single_batch_inputs()
         args = runtime.build_attention_args(*self.inputs)
         with runtime.loaded_hsaco(self.hsaco, 'Attn_p2', args, (1, 32, 1), (256, 1, 1)) as launch:
             launch()
@@ -187,6 +194,7 @@ class RuntimeTests(unittest.TestCase):
             launch()
 
     def test_unload_after_caller_error(self):
+        self.use_single_batch_inputs()
         args = runtime.build_attention_args(*self.inputs)
         with self.assertRaisesRegex(RuntimeError, 'caller'):
             with runtime.loaded_hsaco(self.hsaco, 'Attn_p2', args, (1, 32, 1), (256, 1, 1)):
@@ -263,9 +271,9 @@ class RuntimeTests(unittest.TestCase):
             for q_len, kv_len in ((17, 11), (129, 131), (4100, 4097)):
                 q, k, v, out = [Tensor(length=n) for n in (q_len, kv_len, kv_len, q_len)]
                 invoke(q, k, v, out, q_len, kv_len)
-        self.assertEqual(launches, [([1, 32, 1], [256, 1, 1], 17, 11),
-                                    ([2, 32, 1], [256, 1, 1], 129, 131),
-                                    ([33, 32, 1], [256, 1, 1], 4100, 4097)])
+        self.assertEqual(launches, [([1, 32, BATCH], [256, 1, 1], 17, 11),
+                                    ([2, 32, BATCH], [256, 1, 1], 129, 131),
+                                    ([33, 32, BATCH], [256, 1, 1], 4100, 4097)])
 
     def test_run_ignores_stale_or_invalid_metadata_file(self):
         kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
@@ -339,6 +347,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.hip_available(), (False, 'no torch'))
 
     def test_invalid_buffers_and_aliasing(self):
+        self.use_single_batch_inputs()
         for mutate in (lambda: setattr(self.inputs[1], 'contiguous', False),
                        lambda: setattr(self.inputs[1], 'device', 1),
                        lambda: setattr(self.inputs[1], 'is_cuda', False),

@@ -5,6 +5,12 @@
     "pack-shared": 1,
     "wmma-layout": "3.3",
     "math": "approx",
+    "selective-address-hoist": 0,
+    "qk-init-mov64": 0,
+    "local-reduce-tree": 0,
+    "defer-lane-max": 0,
+    "interleave-pv-packs": 0,
+    "workgroup-flatten-batch": 0,
     "qk-tile": 32,
     "vo-tile": 32
   },

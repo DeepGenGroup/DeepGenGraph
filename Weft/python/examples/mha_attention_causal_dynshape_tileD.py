@@ -81,8 +81,8 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     # 上界 <= 0 的块不读 KV，直接写零。
     with wl.affine_for(
         0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
+        # 直接使用分片流水，省去外层 pipeline_hint 触发的整轮双缓冲尝试和超预算回退。
         iter_args=(acc_init, acc_init, acc_init, acc_init, l_init, m_init),
-        attrs={"weft.pipeline_hint": 2}
     ) as loop:
         kv0 = loop.iv
         acc0, acc1, acc2, acc3, l, m = loop.iter_args
@@ -127,12 +127,16 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
 
     # 空行/零次循环的 acc 和 l 都为零；非空行至少有一个 exp2(0)=1。
     denominator = wl.max(loop.results[4], wl.constant(1.0, wl.f32))
+    # 先归一化所有分块，让相邻的写回共用一次 Q 行边界判断。
+    outputs = ()
+    for part in wl.static_range(SPLIT_D):
+        result = wl.div(loop.results[part], denominator)
+        outputs = outputs + (wl.cast(result, wl.f16),)
     for part in wl.static_range(SPLIT_D):
         d0 = part * BD
-        result = wl.div(loop.results[part], denominator)
         o_mask = wl.mem_mask(starts=(q0, d0), limits=(qLen, D), shape=(BM, BD))
         wl.store(
-            O, wl.cast(result, wl.f16),
+            O, outputs[part],
             starts=(bz, by, q0, d0), mask=o_mask,
         )
 

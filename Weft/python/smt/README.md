@@ -1,4 +1,117 @@
-# Weft Fragment CP-SAT 调度框架
+# Weft BlockIR / Fragment CP-SAT 调度
+
+## DSL 循环的 BlockIR 粒度模型（新增独立入口）
+
+针对 `Weft/python/examples/mha_attention_causal_dynshape_tileD.py:82`：
+
+```bash
+# 仓库根目录；无需 GPU，也无需构建 C++ 编译器。
+python -m pip install -r Weft/python/smt/requirements.txt
+python Weft/python/smt/schedule_block_loop.py --time-limit 60 --export-model
+python -m unittest discover -s Weft/python/smt -p test_block_modulo.py -v
+```
+
+使用 **Google OR-Tools CP-SAT**，没有使用 Z3。当前默认输入得到 `OPTIMAL`：
+**II=51，寄存器峰值=196 f32 VGPR/thread，SHM 峰值=16384 Bytes/block**。
+这个模型每轮共 51 个发射节点，因此单发射给出 `II >= 51`；上述解同时达到
+两项资源预算，加权目标达到下界 51，构成该模型内的最优性证明。
+等价最优解的具体 op 顺序可能随 worker 数和 OR-Tools 版本变化。
+
+默认输出目录为 `Weft/python/smt/output/tileD/`，也可以传 `--output-dir PATH`：
+
+| 产物 | 内容 |
+|---|---|
+| `graph.mlir` | 从当前 Python DSL 导出的 GraphIR，包含源位置，static_range 已展开 |
+| `problem.json` | BlockIR 粒度节点、SSA 值、shape、存储用量、消费者和迭代距离 |
+| `schedule.json` | 求解状态、II、真实峰值、目标上下界、stage/phase/start/end、独立验证结果 |
+| `schedule.svg` / `schedule.png` | 两轮时序图和稳态资源曲线；SVG 可缩放查看文字 |
+| `model.pbtxt` | `--export-model` 时输出的完整 CP-SAT 模型 |
+
+图中横坐标为抽象时间，方块宽度等于 IO/GEMM/ALU 的执行耗时，方块内写完整名称。
+蓝色表示第 0 轮、橙色表示第 1 轮，内层展开节点使用 `load_K[i][j]`、`qk[i][j]`、
+`load_V[i][j]`、`pv[i][j]` 等形式，其中 `i` 是外层迭代，`j` 是内层 unroll 序号。
+两轮只是显示范围；资源曲线包含显示范围外的迭代所持有的活跃值。
+输出失败状态时不会继续画图，也会删除同目录中旧的时序图，防止混淆。
+
+### 节点提取与存储假设
+
+`block_graph.py` 调用 Weft 自带的 Python 前端做类型检查和 `static_range` 展开，
+从带源位置的 SSA 中提取当前循环，而非手写固定的 attention DAG。
+`online_softmax` 按 `WeftGraphLowering.cpp` 的规则拆成两个归约和八个算术节点。
+当前模型包括 8 个 IO、8 个 GEMM、35 个 ALU/归约/zero/mask 节点；
+初始化 `zeros` 也是耗时 1 的计算节点。支持单个顶层 affine_for 和一层静态内循环，
+不支持的节点、额外动态循环、无法解析的值会显式报错。
+`--source`、`--kernel`、`--loop-line` 可选择源文件、函数及循环源行。
+源模块通过 `runpy` 导入，仅应用于可信的本地 DSL；不会调用示例的 `run()`。
+
+这是 **按 DSL 计算结构建立的逻辑 BlockIR 模型**，采用以下显式存储策略：
+
+* Q 的四份 `to_register` tile 在整个稳态常驻寄存器，共 32 VGPR/thread。
+* K/V load 的结果放 shared，每份 `128×32×f16` 为 8192 Bytes。
+* GEMM、softmax 和其它计算结果放寄存器；Q/P 直接作为寄存器操作数。
+  没有引入物理 lowering 的 shared staging cast 或额外读写节点。
+* 寄存器量为 `ceil(元素数 × dtype字节数 / (4 × block线程数))`，当前为 256 线程。
+  f16 假设两元素打包进一个 f32 VGPR；每个行归约结果独立向上取整。
+* `mem_mask` 是地址/边界描述符，`mask` 默认按需生成，不物化完整 bias tile；
+  二者仍各计一个 ALU 节点。`--materialize-mask` 会将完整 bias 计入寄存器，
+  不会因无解自动放宽预算或退回按需 mask。
+* 寄存器值在生产者完成时产生，在最后消费者完成时释放；shared 从 load 发射
+  起占用，到最后消费者完成时释放。使用半开区间 `[begin,end)`，允许同一完成时刻
+  的旧值/新值复用空间。这是 SSA 值活跃度模型，不估算执行单元内部的临时寄存器。
+* 四个 acc、l、m 通过 yield 映射为距离 1 的循环依赖，跨轮存活值同样计入预算。
+  `--register-reserve N` 可为地址、临时值等增加常驻预留，默认 0。
+
+**不能把该结果当作原始 BlockIR 的物理资源证明。** 当前 C++ lowering 的
+shared softmax 中间值单份可能达到 65536 Bytes，已经超过 16384 Bytes，
+直接保留其全部存储语义则无解。上述逻辑模型假定计算值保留在寄存器，并不实现这些
+存储变换，也不将结果回写到编译器。SGPR、布局复制、bank conflict、寄存器分配、
+spill、同步以及归约内部 scratch 不在当前简化模型内；要实际执行该方案，仍需
+编译器实现对应存储策略，并检查最终 VGPR/LDS。
+
+### 周期约束与目标
+
+`block_modulo.py` 定义整数起始时间 `s[o]` 和整数 `II`：
+
+```text
+start(o, i) = s[o] + i * II
+latency(IO) = 5; latency(GEMM) = 2; latency(ALU/reduce) = 1
+s[v] + distance(u,v) * II >= s[u] + latency(u)
+min(s) = 0
+max(s[o] + latency(o)) <= max_stages * II
+```
+
+默认 `--issue-mode single`：全部 op 共用一个发射槽，每 tick 最多发射一个，
+执行期间可以重叠；延迟不等于发射槽占用时间。
+如果“单发射”指 IO 和计算各自一个槽，可用 `--issue-mode per-kind`；
+如果要求所有执行区间互斥，可用 `--issue-mode serial`。
+默认最多两级（`--max-stages 2`），`II` 上界为本轮全部 op 耗时之和 91。
+`--ii-min` / `--ii-max` 可以指定搜索范围；`OPTIMAL` 的范围限制也写入 JSON。
+
+发射使用周期复制区间的 `NoOverlap`，资源使用 `Cumulative`。
+复制范围由 stage 上界及距离 1 的依赖推导，覆盖无限重复调度的一个完整周期，
+包括可能同时存活的三轮或更多轮值，不能只验证图中两轮。
+每种资源还设置一个 `[0,II)` 内的峰值见证时刻：该时刻的实际占用等于峰值变量，
+并用此变量作为 Cumulative 容量，确保优化器无法虚增峰值。
+求解后由独立数值扫描再次验证依赖、所有取模发射槽及稳态峰值。
+
+硬约束为 `R_peak <= 196`、`S_peak <= 16384`；默认归一化资源差值，使用权重 5、5、1：
+
+```text
+min 5 * (196 - R_peak) / 196 + 5 * (16384 - S_peak) / 16384 + II
+```
+
+归一化仅用于资源差值，II 保持原始时间单位。CP-SAT 内使用公分母转为精确整数目标，
+不使用浮点近似。如果希望按原始 VGPR 数、SHM 字节数加权，使用
+`--objective-units raw`，得到 `5*(196-R_peak) + 5*(16384-S_peak) + II`。
+`--weights 5 5 1` 可以修改三项权重。该目标会鼓励接近资源上限，可能刻意延长值的
+存活时间；这正是指定的资源利用率目标，并非通常的最小寄存器占用目标。
+当前默认案例两种目标都能达到两项预算且 II=51。
+
+`--time-limit`、`--workers`、`--seed` 控制求解预算。
+`FEASIBLE` 仅代表找到合法解；只有 `OPTIMAL` 表示在模型搜索范围内证明最优。
+`UNKNOWN`、`INFEASIBLE` 不输出调度图。可用 `--log-search` 查看求解日志。
+
+## 原有 Fragment CP-SAT 调度框架
 
 MyTest 在 `ConvertWeftBaseToFragmentIR` 和累加器融合之后、`ConvertFragmentToThreadIR` 之前交换 JSON。
 此时 LowerInfo/shared layout 已确定，寄存器 fragment 与真实 SHM 访问已经分离：

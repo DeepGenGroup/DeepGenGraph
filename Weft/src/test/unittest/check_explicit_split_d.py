@@ -51,13 +51,19 @@ def check(text):
     pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
     assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
     print(f'Shared pool: {sum(map(int, pools))} bytes', flush=True)
-    loops = llvm_report(text)['repeated_mma_regions']
-    assert loops, 'expected full-tile KV loops'
-    for loop in loops:
-        assert loop['lane_shuffles'] == 4, loop  # row max only; sum is at exit
-        assert loop['mma'] == 256 and loop['barriers'] == 8, loop
-        assert loop['dma64'] == 16 and loop['dma128'] == 8, loop
-    print('PASS hot loops: 4 shuffles, 256 MMAC, 8 barriers; unchanged K/V DMA', flush=True)
+    report = llvm_report(text)
+    loops = report['repeated_mma_regions']
+    assert len(loops) == 1, f'expected one full-tile KV loop, got {loops}'
+    loop = loops[0]
+    assert loop['lane_shuffles'] == 4, loop  # row max only; sum is at exit
+    assert loop['mma'] == 256 and loop['barriers'] == 8, loop
+    assert loop['dma64'] == 16 and loop['dma128'] == 8, loop
+    # The peeled KV tail should consume all four native PV accumulators.
+    # Allow 4 exit sum shuffles, 8 tail reductions and 64 final O exchanges.
+    total = report['total']
+    assert total['mma'] == 2 * loop['mma'], total
+    assert total['lane_shuffles'] - loop['lane_shuffles'] <= 4 + 8 + 64, total
+    print('PASS single KV loop and native accumulator handoff to the tail', flush=True)
     rng = np.random.default_rng(20261211)
     # Includes KV tails, multiple KV iterations, query tails, unequal lengths,
     # completely masked rows, a zero-trip KV loop, distinct head data, the

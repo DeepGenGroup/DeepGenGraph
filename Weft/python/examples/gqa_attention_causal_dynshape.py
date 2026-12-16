@@ -42,7 +42,7 @@ OType = wl.global_mem(
     query_tile=BM,
     attention_tiles=(32, 32),
     block_warps=(4, 1),
-    pipeline=Path(__file__).with_name("attention.causal.pipeline.json"),
+    pipeline=Path(__file__).with_name("gqa.pipeline.json"),
     outputs=("O",),
 )
 def Attn_p2(Q: QType, K: KType, V: VType, O: OType,

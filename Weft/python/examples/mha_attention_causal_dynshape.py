@@ -16,7 +16,7 @@ from weft import kernel_global
 from weft.language import _BlockIdx, _ThreadIdx
 
 
-B, H, D = 8, 32, 128
+B, H, D = 1, 32, 128
 BM, BN = 128, 128
 SQ, SK = wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
@@ -73,7 +73,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     with wl.affine_for(
         0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
         iter_args=(acc_init, l_init, m_init),
-        attrs={"weft.pipeline_hint": 2}
+        attrs={}
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args

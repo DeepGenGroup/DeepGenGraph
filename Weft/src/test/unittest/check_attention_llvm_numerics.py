@@ -166,6 +166,11 @@ class LLVMWorkgroupModel:
         if re.search(r'\basm(?: sideeffect)? "', body):
             operands = re.search('"\\((.*)\\)', body)[1]
             args = [self.typed(x) for x in split_args(operands)] if operands else []
+            if 'v_mov_b64_e32' in body:
+                assert '"v_mov_b64_e32 $0, $1", "=&v,v,i"' in body
+                assert len(args) == 2 and args[0].shape == (self.t, 2)
+                assert args[0].dtype == np.float32 and np.all(args[1] == args[1][0])
+                return args[0].copy()
             if 'v_cvt_pkrtz_f16_f32' in body:
                 assert len(args) == 2 and '"=v,v,v"' in body
                 halves = []

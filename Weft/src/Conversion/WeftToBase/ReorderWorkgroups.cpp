@@ -48,7 +48,11 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     if (q < 0 || h < 0 || q == h || groupSize < 0)
       return reject("workgroup reorder requires distinct x/y/z axes and positive group-size");
     OpBuilder b(f.getContext());
-    auto config = b.getDenseI64ArrayAttr({groupSize, q, h, reverse ? 1 : 0});
+    if (flattenBatch && (q != 0 || h != 1))
+      return reject("flatten-batch requires query=x, head=y, batch=z");
+    SmallVector<int64_t> order{groupSize, q, h, reverse ? 1 : 0};
+    if (flattenBatch) order.push_back(1);
+    auto config = b.getDenseI64ArrayAttr(order);
     if (auto old = f->getAttr("weft.workgroup_order")) {
       if (old != config) reject("workgroup order already set with different options");
       return;
@@ -66,7 +70,7 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     bool invalid = false;
     f.walk([&](gpu::BlockIdOp id) {
       int d = int(id.getDimension());
-      if (d != q && d != h) return;
+      if (d != q && d != h && !flattenBatch) return;
       ids.push_back(id);
       auto range = id->getAttrOfType<IntegerAttr>("range");
       if (!range && d == q && dynamicQuery) return;
@@ -78,9 +82,16 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     dynamicQuery &= sizes[q] == 0;
     if (invalid || (!sizes[q] && !dynamicQuery) || !sizes[h])
       return reject("workgroup reorder needs consistent positive block_id ranges, or weft.seq_len_args and weft.query_tile for a dynamic query axis");
+    // A short final group spans every batch-head, just like a full group.
+    int64_t heads = sizes[h];
+    if (flattenBatch) {
+      if (!sizes[2] || heads > std::numeric_limits<int64_t>::max() / sizes[2])
+        return reject("flatten-batch requires a positive, bounded z range");
+      heads *= sizes[2];
+    }
     if ((dynamicQuery ? int64_t(UINT32_MAX) : sizes[q]) >
-        std::numeric_limits<int64_t>::max() / sizes[h] ||
-        groupSize > std::numeric_limits<int64_t>::max() / sizes[h])
+        std::numeric_limits<int64_t>::max() / heads ||
+        groupSize > std::numeric_limits<int64_t>::max() / heads)
       return reject("workgroup grid product overflows index arithmetic");
     // Newly created physical IDs are excluded from replacement. Entry-block
     // definitions dominate every original use, including nested loop bounds.
@@ -107,11 +118,12 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
     }
     // 按 x + y*X 的方式还原硬件线性编号：维度编号小的是快变维。
     // 这里假设硬件大致按这个顺序派发（优化汇总.py 中标为未确认的前提）。
+    if (flattenBatch) ph = add(ph, mul(id(2), c(sizes[h])));
     Value linear = q < h ? add(pq, mul(ph, queries))
                          : add(ph, mul(pq, c(sizes[h])));
     // 下面按文件头的公式生成 IR，变量名与公式一一对应。
     int64_t group = dynamicQuery ? int64_t(groupSize) : std::min<int64_t>(groupSize, sizes[q]);
-    Value groupSpan = c(group * sizes[h]);
+    Value groupSpan = c(group * heads);
     Value start = mul(div(linear, groupSpan), c(group));
     Value width = c(group);
     if (dynamicQuery || sizes[q] % group) {
@@ -142,8 +154,14 @@ class ReorderWorkgroups : public impl::ReorderWorkgroupsBase<ReorderWorkgroups> 
       logicalQ = b.create<arith::SubIOp>(loc,
           b.create<arith::SubIOp>(loc, queries, c(1)), logicalQ);
     // 把所有旧 block_id 的使用替换成逻辑坐标。新创建的物理 block_id 不在 ids 中，不会被替换。
+    Value batch;
+    if (flattenBatch) {
+      batch = div(logicalH, c(sizes[h]));
+      logicalH = rem(logicalH, c(sizes[h]));
+    }
     for (auto old : ids) {
-      old.replaceAllUsesWith(int(old.getDimension()) == q ? logicalQ : logicalH);
+      int d = int(old.getDimension());
+      old.replaceAllUsesWith(d == q ? logicalQ : d == h ? logicalH : batch);
       old.erase();
     }
     f->setAttr("weft.workgroup_order", config);

@@ -19,6 +19,7 @@ def ReorderWorkgroups: Pass<"weft-reorder-workgroups", "::mlir::func::FuncOp"> {
   let constructor = "mlir::weft::createReorderWorkgroupsPass()";
   let options = [Option<"groupSize", "group-size", "int64_t", "0", "Query tiles per head group; 0 disables">,
     Option<"reverse", "reverse", "bool", "false", "Reverse logical query order">,
+    Option<"flattenBatch", "flatten-batch", "bool", "false", "Group all batch-heads for an x/y/z query/head/batch grid">,
     Option<"queryAxis", "query-axis", "std::string", "\"y\"", "Logical query block axis: x/y/z">,
     Option<"headAxis", "head-axis", "std::string", "\"x\"", "Logical head block axis: x/y/z">];
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::gpu::GPUDialect"];

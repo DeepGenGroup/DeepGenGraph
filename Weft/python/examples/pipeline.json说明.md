@@ -1,6 +1,6 @@
 # pipeline.json 调优参数说明
 
-本文说明下方示例中的 **68 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
+本文说明下方示例中的 **74 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
 
 ## 配置格式与默认值
 
@@ -12,7 +12,7 @@
 
 ## 配置示例
 
-保留原有参数值；实际使用时将代码块保存为 `.json` 文件，通过示例程序的 `--pipeline` 参数加载。
+下方示例与 `attention.causal.pipeline.json` 一致，适用于 B8、H32、D128 的动态因果 MHA。
 
 ```json
 {
@@ -58,7 +58,7 @@
 
     "causal-mask": "finite",
     "mask-add-bypass": "approx",
-    "softmax-fragments": "pv",
+    "softmax-fragments": "fragment",
     "lazy-softmax-base": 8,
     "softmax-cvt-pack": "rtz",
     "local-reduce": "approx",
@@ -68,7 +68,13 @@
     "defer-lane-sum": "approx",
     "defer-lane-sum-wave-size": 0,
 
-    "workgroup-group-size": 4,
+    "selective-address-hoist": 1,
+    "qk-init-mov64": 1,
+    "local-reduce-tree": 3,
+    "defer-lane-max": 1,
+    "interleave-pv-packs": 1,
+    "workgroup-flatten-batch": 1,
+    "workgroup-group-size": 16,
     "workgroup-reverse": 1,
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",
@@ -185,16 +191,31 @@ Guard 是约束编译器指令调度的屏障，不是额外的 GPU 线程同步
 | `defer-lane-sum` | `"off"` | `"off"` 关闭；`"legal"` 延后符合条件的整数跨 lane 求和；`"approx"` 允许浮点求和延后到循环外，要求 `math="approx"`。只对可证明符合递推条件的循环生效。 |
 | `defer-lane-sum-wave-size` | `0` | `0` 交由驱动确定；启用 `defer-lane-sum` 时当前编译链要求 wave64，因此显式值应为 `64`，`32` 会报错。该值不是 block 的线程数。 |
 
+### 5.1 Attention 主循环的 LLVM 优化
+
+以下五项默认关闭。它们要求 `math="approx"`、`llvm-opt=3`、启用 `lazy-softmax-base` 且未使用 CP-SAT 显式调度。Pass 在寄存器存活期处理之后匹配 wave64 的双行 Max 归约。未匹配的结构保持原状。
+
+| 参数 | 默认值 | 含义与可选值 |
+| --- | --- | --- |
+| `selective-address-hoist` | `0` | `1` 让 LICM 复用 K 读地址、部分 64 位 DMA 偏移和第一组 V 矩阵读地址。保留另一组地址的局部计算以控制寄存器占用。依赖 `register-lifetimes=1` 生成的地址标记。 |
+| `qk-init-mov64` | `0` | `1` 用两条 `v_mov_b64_e32` 初始化每个 QK 累加器的四个元素，保留当前行的动态基准。用于支持该指令的目标，例如 gfx936。 |
+| `local-reduce-tree` | `0` | `3` 将每行 32 个分数和负无穷初值按三路分组构建 Max 归约树。与 `local-reduce-chains` 分开控制。 |
+| `defer-lane-max` | `0` | `1` 先用 lane 局部最大值做 wave 投票，仅在重标定分支执行四次跨 lane 交换。若数值最大值还被其他计算使用，保持原路径。 |
+| `interleave-pv-packs` | `0` | `1` 在前八个 P 片段打包后，交错安排 V 读取、PV 矩阵计算和其余打包。要求 `softmax-fragments="fragment"` 和匹配的读取、同步及数据依赖。 |
+
+可在 `block-to-llvm.log` 搜索 `Attention loop:`。本例完整命中时输出 `addresses=37 qk-init=16 max-tree=1 defer-max=1 pv-packs=1`。其中 `addresses` 是移动或移除的地址标记数。复测各项时可保持 group16 和 PV 交错不变，单独切换前四项。将五项都设为 0 可关闭整个后期优化。
+
 ## 6. Workgroup 顺序
 
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
 | `workgroup-group-size` | `0` | 非负整数，每个 head 分组处理的 query tile 数量。`0` 关闭重排；正值开启，支持不足一个完整组的尾组。改变逻辑 block ID 映射，不改变 launch grid。 |
+| `workgroup-flatten-batch` | `false` | 设为 `1` 将 z 轴 batch 与 y 轴 head 一起分组，要求 query=x、head=y 和静态正的 batch 范围。尾组宽度按剩余 query tile 数计算。仅在 `workgroup-group-size>0` 时生效。 |
 | `workgroup-reverse` | `false` | `0/1`、布尔值 `false/true` 或字符串 `"false"/"true"`。启用分组时反转逻辑 query 顺序；`group-size=0` 时不独立生效。 |
 | `workgroup-query-axis` | `"y"` | `"x"` / `"y"` / `"z"`，query tile 所在的 block 轴。示例设为 `"x"` 以匹配对应 Python DSL。 |
 | `workgroup-head-axis` | `"x"` | `"x"` / `"y"` / `"z"`，head 所在的 block 轴，须与 query 轴不同。示例设为 `"y"`。不接受脚本层的 `"auto"`。 |
 
-重排依赖独立的 workgroup，以及选定轴上可验证的正静态范围；两轴应与实际 DSL 映射一致，不能因后端默认值为 `y/x` 就照搬到当前示例。
+重排要求各 workgroup 相互独立。动态 query 轴通过序列长度参数和 query tile 大小得到范围。head 轴和参与分组的 batch 轴需要静态范围。
 
 ## 7. 地址、循环、同步及 LLVM 清理
 
@@ -250,6 +271,7 @@ Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只
 
 ## 实现依据
 
+- [Attention 主循环优化](../../src/Conversion/ConvertToLLVM/AttentionLoop.cpp) 和 [workgroup 映射](../../src/Conversion/WeftToBase/ReorderWorkgroups.cpp)。
 - [Python 配置加载与参数合并](../weft/pipeline.py)。
 - [weftc 参数解析、默认值和 Pass 接线](../../src/main.cpp)。
 - [共享内存约束解析与规划](../../src/Conversion/WeftToBase/WeftBaseToTheadlevelIR.cpp)、[Attention 分块校验](../../src/Conversion/WeftToBase/TileAttention.cpp)。

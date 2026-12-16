@@ -867,14 +867,15 @@ class LateOperandPlan {
     return bases.size() <= 4;
   }
 public:
-  llvm::Value *rebuild(llvm::Value *value, llvm::Instruction *use, unsigned &id) {
+  llvm::Value *rebuild(llvm::Value *value, llvm::Instruction *use, unsigned &id,
+                       llvm::DenseMap<llvm::Value *, llvm::Value *> &copies) {
     auto *root = llvm::dyn_cast<llvm::Instruction>(value);
     if (!root || root->getParent() == use->getParent() || !collect(value) ||
         order.empty() || bases.empty()) return nullptr;
     // Validation is complete before inserting anything. Operand definitions
     // dominated the old use, so their copies are never speculated onto a path.
-    llvm::DenseMap<llvm::Value *, llvm::Value *> copies;
     for (auto *inst : order) {
+      if (copies.contains(inst)) continue;
       auto *copy = inst->clone();
       for (llvm::Use &operand : copy->operands()) {
         auto *old = operand.get();
@@ -919,6 +920,16 @@ unsigned separateDMAArithmetic(llvm::Instruction *dma, unsigned &id) {
       auto *child = operand.get();
       if (!eligible(child)) continue;
       visit(child);
+      // The K swizzle joins lane bits with a small inline OR constant.
+      // Allow that pair to combine, retaining the boundary before scaling.
+      auto *inner = llvm::cast<llvm::Instruction>(child);
+      if (inst->getOpcode() == llvm::Instruction::Or &&
+          !llvm::isa<llvm::Constant>(inst->getOperand(1)) &&
+          inner->getOpcode() == llvm::Instruction::Or) {
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(
+                inner->getOperand(1));
+            c && c->getValue().ule(64)) continue;
+      }
       operand.set(materialize(child, inst, "dma.local.step", ++id));
       ++count;
     }
@@ -927,10 +938,59 @@ unsigned separateDMAArithmetic(llvm::Instruction *dma, unsigned &id) {
   return count;
 }
 
+// Consecutive HCU reads use the same lane index, with a different column
+// offset per packet. Keep one byte base for at most one eight-packet group.
+// A store, wait, MMA or even an unrelated arithmetic instruction ends it.
+struct MatrixReadGroup {
+  llvm::Value *lane = nullptr;
+  llvm::Value *bytes = nullptr;
+  llvm::Instruction *last = nullptr;
+  unsigned size = 0;
+
+  llvm::Value *address(llvm::CallInst *read, llvm::GetElementPtrInst *gep,
+                       llvm::Value *base, llvm::ArrayRef<llvm::Instruction *> suffix,
+                       unsigned &id) {
+    auto *ext = llvm::dyn_cast<llvm::ZExtInst>(gep->getOperand(1));
+    if (!ext || !ext->getType()->isIntegerTy(64) ||
+        gep->getSourceElementType() != llvm::ArrayType::get(
+            llvm::Type::getInt8Ty(read->getContext()), 2) ||
+        gep->getNoWrapFlags() != llvm::GEPNoWrapFlags::none())
+      return nullptr;
+    // 2 * zext(base | C) == zext((base << 1) | (C << 1)) only
+    // when neither input can lose its high bit in the i32 shift.
+    uint64_t offset = 0;
+    if (ext->getOperand(0) != base) {
+      auto *op = llvm::dyn_cast<llvm::PossiblyDisjointInst>(ext->getOperand(0));
+      if (!op || !op->isDisjoint() || op->getOperand(0) != base) return nullptr;
+      auto *c = llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(1));
+      if (!c || c->isNegative()) return nullptr;
+      offset = c->getZExtValue() * 2;
+    }
+    llvm::IRBuilder<> builder(read);
+    auto *prev = read->getPrevNode();
+    // The first use can still have its original OR/zext/GEP between reads.
+    while (prev && (llvm::isa<llvm::BitCastInst>(prev) ||
+                    llvm::is_contained(suffix, prev)))
+      prev = prev->getPrevNode();
+    if (!last || prev != last || lane != base || size == 8) {
+      if (!llvm::isKnownNonNegative(base, llvm::SimplifyQuery(read->getDataLayout())))
+        return nullptr;
+      lane = base;
+      bytes = materialize(builder.CreateShl(base, 1), read, "matrix.local.base", ++id);
+      size = 0;
+    }
+    last = read;
+    ++size;
+    auto *index = offset ? builder.CreateOr(bytes, offset) : bytes;
+    return builder.CreateGEP(builder.getInt8Ty(), gep->getPointerOperand(),
+                             builder.CreateZExt(index, builder.getInt64Ty()), "matrix.local");
+  }
+};
+
 // HCU matrix reads do not have the ordinary LDS load's constant-offset folding.
 // O3 shares their final addresses between distant PV groups. Rebuild only the
 // constant index suffix, keeping the common i32 lane index across those groups.
-bool localizeMatrixAddress(llvm::CallInst *read, unsigned &id) {
+bool localizeMatrixAddress(llvm::CallInst *read, unsigned &id, MatrixReadGroup &group) {
   auto *callee = read->getCalledFunction();
   if (!callee || callee->getName() != "llvm.hcu.ds.read.m32x16.b16.v4i32.p3" ||
       read->arg_size() != 2 || !read->getArgOperand(1)->getType()->isIntegerTy(32) ||
@@ -957,6 +1017,11 @@ bool localizeMatrixAddress(llvm::CallInst *read, unsigned &id) {
   }
   if (!llvm::isa<llvm::BinaryOperator, llvm::PHINode, llvm::Argument>(base))
     return false;
+  if (auto *address = group.address(read, gep, base, suffix, id)) {
+    read->setArgOperand(0, address);
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(gep);
+    return true;
+  }
   llvm::Value *local = materialize(base, read, "matrix.local.base", ++id);
   llvm::Value *old = base;
   for (auto *inst : llvm::reverse(suffix)) {
@@ -997,9 +1062,17 @@ void localizeLateRegisterOperands(llvm::Module &module, bool preserveSchedule) {
           uses.push_back(&inst);
       llvm::Instruction *previous = nullptr;
       llvm::DenseMap<llvm::Value *, llvm::Value *> adjacent;
+      unsigned dmaRun = 0;
       for (auto *use : uses) {
-        if (!previous || previous->getNextNode() != use) adjacent.clear();
         unsigned count = llvm::isa<llvm::ICmpInst>(use) ? 2 : 1;
+        // Share exact SSA subexpressions only within a short uninterrupted
+        // burst of DMA issues. Keep comparison rematerialization independent.
+        if (!previous || previous->getNextNode() != use || dmaRun == 4 ||
+            (dmaRun != 0) != (count == 1)) {
+          adjacent.clear();
+          dmaRun = 0;
+        }
+        if (count == 1) ++dmaRun;
         for (unsigned i = 0; i < count; ++i) {
           unsigned index = count == 2 ? i : 1;
           auto *old = use->getOperand(index);
@@ -1007,7 +1080,10 @@ void localizeLateRegisterOperands(llvm::Module &module, bool preserveSchedule) {
           if (count == 2 && (!type || type->getNumElements() < 4 ||
                             !type->getElementType()->isIntegerTy(32))) continue;
           auto *local = adjacent.lookup(old);
-          if (!local) local = LateOperandPlan().rebuild(old, use, id);
+          if (!local) {
+            llvm::DenseMap<llvm::Value *, llvm::Value *> isolated;
+            local = LateOperandPlan().rebuild(old, use, id, count == 1 ? adjacent : isolated);
+          }
           if (!local) continue;
           adjacent[old] = local;
           use->setOperand(index, local);
@@ -1021,9 +1097,10 @@ void localizeLateRegisterOperands(llvm::Module &module, bool preserveSchedule) {
     llvm::SmallVector<llvm::CallInst *> calls;
     for (auto &inst : llvm::instructions(function))
       if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) calls.push_back(call);
+    MatrixReadGroup group;
     for (auto *call : calls) {
       if (detail::dmaBytesPerLane(call)) dmaSteps += separateDMAArithmetic(call, id);
-      else if (localizeMatrixAddress(call, id)) ++matrixAddresses;
+      else if (localizeMatrixAddress(call, id, group)) ++matrixAddresses;
     }
     function.addFnAttr(lateMarker, "2");
     llvm::errs() << "Late register operands: " << function.getName() << ": "

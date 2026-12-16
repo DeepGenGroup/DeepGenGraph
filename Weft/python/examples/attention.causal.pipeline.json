@@ -41,7 +41,7 @@
 
     "causal-mask": "finite",
     "mask-add-bypass": "approx",
-    "softmax-fragments": "pv",
+    "softmax-fragments": "fragment",
     "lazy-softmax-base": 8,
     "softmax-cvt-pack": "rtz",
     "local-reduce": "approx",
@@ -51,7 +51,13 @@
     "defer-lane-sum": "approx",
     "defer-lane-sum-wave-size": 0,
 
-    "workgroup-group-size": 4,
+    "selective-address-hoist": 1,
+    "qk-init-mov64": 1,
+    "local-reduce-tree": 3,
+    "defer-lane-max": 1,
+    "interleave-pv-packs": 1,
+    "workgroup-flatten-batch": 1,
+    "workgroup-group-size": 16,
     "workgroup-reverse": 1,
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",

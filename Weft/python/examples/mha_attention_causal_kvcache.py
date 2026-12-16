@@ -23,7 +23,8 @@ from weft.language import _BlockIdx
 
 
 H, D = 32, 128
-BM, BN = 128, 128
+# 四个 wave 各算一个 16 行 MMAC 分片，保留 256 线程并行搬运 K/V。
+BM, BN = 64, 128
 SQ, SC = wl.dim("qLen"), wl.dim("cacheCapacity")
 B = wl.dim("batch")
 
@@ -76,11 +77,11 @@ def Attn_kvcache(Q: QType, K: KType, V: VType, O: OType,
     m_init = wl.full((BM, 1), max_init, wl.f32)
 
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
-    # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
+    # 显式给出逻辑和物理上界，便于证明完整 KV 块的读取都在分配范围内。
+    # 由自动调度在切分尾块、外提 Q 后安排预取。
     with wl.affine_for(
-        0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
+        0, wl.minimum(q0 + BM + causal_offset, kvLen, cacheCapacity), step=BN,
         iter_args=(acc_init, l_init, m_init),
-        attrs={"weft.pipeline_hint": 2}
     ) as loop:
         kv0 = loop.iv
         acc, l, m = loop.iter_args

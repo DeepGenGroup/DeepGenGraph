@@ -1,4 +1,4 @@
-file(GLOB CPP_FILES "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
+file(GLOB CPP_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
 add_weft_library(ConvertThreadToLLVMIR
   ${CPP_FILES}
   DEPENDS

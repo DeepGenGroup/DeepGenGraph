@@ -30,9 +30,10 @@ class AttentionExampleTests(unittest.TestCase):
                     extension.touch()
                     example = runpy.run_path(str(EXAMPLES / filename))
                     q, k, v, out, reference = (MagicMock() for _ in range(5))
+                    batch = example['B']
                     kvlen = 11
-                    q.shape = (1, 32, 129, 128)
-                    k.shape = v.shape = (1, kv_heads, kvlen, 128)
+                    q.shape = (batch, 32, 129, 128)
+                    k.shape = v.shape = (batch, kv_heads, kvlen, 128)
                     # Tensor arithmetic is mocked; this test checks dispatch and reporting.
                     error = MagicMock()
                     error.abs.return_value.max.return_value.item.return_value = 0.25
@@ -69,8 +70,8 @@ class AttentionExampleTests(unittest.TestCase):
                                      '/external/tools/GenHsaco.sh')
                     if stage == 'run':
                         self.assertEqual(kernel.__getitem__.call_args.args[0]['hsacopath'], argv[-1])
-                    self.assertEqual(torch.rand.call_args_list[0].args[0], (1, 32, 129, 128))
-                    self.assertEqual(torch.rand.call_args_list[1].args[0], (1, kv_heads, kvlen, 128))
+                    self.assertEqual(torch.rand.call_args_list[0].args[0], (batch, 32, 129, 128))
+                    self.assertEqual(torch.rand.call_args_list[1].args[0], (batch, kv_heads, kvlen, 128))
                     torch.rand_like.assert_called_once_with(k)
                     invoke.assert_called_once_with(q, k, v, out, 129, kvlen)
                     self.assertEqual(flash.fwd.call_count, 2)

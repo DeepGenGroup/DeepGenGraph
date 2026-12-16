@@ -51,6 +51,12 @@
     "defer-lane-sum": "approx",
     "defer-lane-sum-wave-size": 0,
 
+    "selective-address-hoist": 0,
+    "qk-init-mov64": 0,
+    "local-reduce-tree": 0,
+    "defer-lane-max": 0,
+    "interleave-pv-packs": 0,
+    "workgroup-flatten-batch": 0,
     "workgroup-group-size": 32,
     "workgroup-reverse": 0,
     "workgroup-query-axis": "x",

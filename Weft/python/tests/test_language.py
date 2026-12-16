@@ -64,7 +64,8 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(ns["calls"], [])
 
     def test_dynamic_attention_end_to_end(self):
-        kernel = runpy.run_path(str(ROOT / "Weft/python/examples/mha_attention_causal_dynshape.py"))["Attn_p2"]
+        example = runpy.run_path(str(ROOT / "Weft/python/examples/mha_attention_causal_dynshape.py"))
+        kernel = example["Attn_p2"]
         module = fr.compile(kernel, verify=TOOL.is_file())
         text = module.text
         for op, count in (("weftgraph.load ", 3), ("weftgraph.store ", 1),
@@ -77,8 +78,8 @@ class LanguageTests(unittest.TestCase):
         self.assertIn("weft.seq_len_args = array<i64: 4, 5, 5, 4>", text)
         self.assertIn("weftgraph.buffer_bindings", text)
         self.assertIn("0xFF800000 : f32", text)
-        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097)["gridDims"], [33, 32, 1])
-        self.assertEqual(module.launch_config(qLen=1, kvLen=1)["gridDims"], [1, 32, 1])
+        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097)["gridDims"], [33, 32, example["B"]])
+        self.assertEqual(module.launch_config(qLen=1, kvLen=1)["gridDims"], [1, 32, example["B"]])
         with self.assertRaisesRegex(ValueError, "missing runtime"):
             module.launch_config(qLen=32)
         with self.assertRaisesRegex(ValueError, "positive integer"):

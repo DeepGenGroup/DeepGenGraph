@@ -28,6 +28,12 @@ class ExplicitSplitDTests(unittest.TestCase):
         self.assertEqual(body.count("weftgraph.load %V["), 4)
         self.assertEqual(body.count("weftgraph.gemm"), 8)
         self.assertEqual(body.count("weftgraph.online_softmax"), 1)
+        # Let AutoPipeline schedule the KV stream without versioning the loop.
+        self.assertNotIn("weft.pipeline_hint", body)
+        # Keep all four stores together so they can share the full-row guard.
+        epilogue = body.split("affine.yield", 1)[1]
+        self.assertEqual(epilogue.count("weftgraph.store"), 4)
+        self.assertEqual(epilogue.split("weftgraph.store", 1)[0].count("weftgraph.div"), 4)
         for line in module.text.splitlines():
             if "weftgraph.load " in line:
                 self.assertNotIn("tensor<128x128xf16>", line)

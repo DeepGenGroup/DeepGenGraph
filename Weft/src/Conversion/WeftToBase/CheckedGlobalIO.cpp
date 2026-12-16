@@ -519,9 +519,10 @@ bool cannotFillCopyTile(CopyOp copy) {
          incompleteLoopTile(mask.getColOrigin(), mask.getColLimit(), shape[1]);
 }
 
-bool sameOrigin(ArrayRef<OriginTerm> terms, Value value) {
+Value singleOrigin(ArrayRef<OriginTerm> terms) {
+  if (terms.empty()) return {};
   SmallVector<Value> operands;
-  auto *ctx = value.getContext();
+  auto *ctx = terms.front().expr.getContext();
   AffineExpr sum = getAffineConstantExpr(0, ctx);
   for (const auto &term : terms) {
     SmallVector<AffineExpr> replacements;
@@ -534,8 +535,27 @@ bool sameOrigin(ArrayRef<OriginTerm> terms, Value value) {
   auto map = AffineMap::get(0, operands.size(), sum);
   affine::fullyComposeAffineMapAndOperands(&map, &operands);
   affine::canonicalizeMapAndOperands(&map, &operands);
-  return operands.size() == 1 && operands[0] == value &&
-      map.getResult(0) == (map.getNumDims() ? getAffineDimExpr(0, ctx) : getAffineSymbolExpr(0, ctx));
+  if (operands.size() != 1 ||
+      map.getResult(0) != (map.getNumDims() ? getAffineDimExpr(0, ctx) : getAffineSymbolExpr(0, ctx)))
+    return {};
+  return operands[0];
+}
+
+// A single batch selected by block_id.z is in bounds if grid.z and the
+// allocation dimension bind to the same scalar. Require an exact symbol,
+// never a rounded grid expression or an offset block coordinate.
+bool coveredByGrid(Value origin, Value length, int64_t extent) {
+  auto id = origin ? origin.getDefiningOp<gpu::BlockIdOp>() : gpu::BlockIdOp{};
+  if (!id || !length || extent != 1) return false;
+  auto f = id->getParentOfType<func::FuncOp>();
+  auto grid = f->getAttrOfType<ArrayAttr>("weftgraph.grid");
+  auto dims = f->getAttrOfType<DictionaryAttr>("weftgraph.dim_args");
+  unsigned axis = unsigned(id.getDimension());
+  if (!grid || axis >= grid.size() || !dims) return false;
+  auto symbol = dyn_cast<StringAttr>(grid[axis]);
+  auto arg = symbol ? dims.getAs<IntegerAttr>(symbol.getValue()) : IntegerAttr{};
+  return arg && arg.getInt() >= 0 && arg.getInt() < f.getNumArguments() &&
+      f.getArgument(arg.getInt()) == length;
 }
 
 Value boundSequenceLength(const CopyFootprint &footprint, unsigned axis) {
@@ -560,6 +580,16 @@ Value boundSequenceLength(const CopyFootprint &footprint, unsigned axis) {
       axis != (arg.getArgNumber() == 1 ? 3u : 2u)) return {};
   return f.getArgument(bindings[arg.getArgNumber()]);
 }
+
+bool completeDynamicAxis(const CopyFootprint &footprint, unsigned axis, MemMaskOp mask) {
+  Value length = boundSequenceLength(footprint, axis);
+  if (!length) return false;
+  Value origin = singleOrigin(footprint.origins[axis]);
+  int64_t extent = footprint.extents[axis];
+  return coveredByGrid(origin, length, extent) ||
+      ((origin == mask.getRowOrigin() || origin == mask.getColOrigin()) &&
+       completeLoopTile(origin, length, extent));
+}
 } // namespace
 
 bool canOmitCopyMask(CopyOp copy) {
@@ -581,12 +611,7 @@ bool canOmitCopyMask(CopyOp copy) {
   // view and prove each root coordinate, including leading dimensions.
   for (unsigned i = 0; i < footprint->origins.size(); ++i) {
     if (footprint->rootType.isDynamicDim(i)) {
-      Value length = boundSequenceLength(*footprint, i);
-      bool proven = false;
-      for (Value origin : {mask.getRowOrigin(), mask.getColOrigin()})
-        proven |= length && sameOrigin(footprint->origins[i], origin) &&
-            completeLoopTile(origin, length, footprint->extents[i]);
-      if (!proven) return false;
+      if (!completeDynamicAxis(*footprint, i, mask)) return false;
       continue;
     }
     int64_t limit = footprint->rootType.getDimSize(i);
@@ -909,12 +934,7 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   test(mask.getRowOrigin(), mask.getRowLimit(), shape[0]);
   test(mask.getColOrigin(), mask.getColLimit(), shape[1]);
   for (unsigned i = 0; i < footprint->origins.size(); ++i) {
-    Value bound = boundSequenceLength(*footprint, i);
-    bool complete = false;
-    for (Value origin : {mask.getRowOrigin(), mask.getColOrigin()})
-      complete |= bound && sameOrigin(footprint->origins[i], origin) &&
-          completeLoopTile(origin, bound, footprint->extents[i]);
-    if (complete) continue;
+    if (completeDynamicAxis(*footprint, i, mask)) continue;
     Value origin = zero;
     for (const auto &term : footprint->origins[i]) {
       auto map = AffineMap::get(term.dims, term.operands.size() - term.dims,
