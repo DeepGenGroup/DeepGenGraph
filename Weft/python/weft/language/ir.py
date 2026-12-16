@@ -22,6 +22,21 @@ class AffineExpr:
     def variable(cls, name):
         return cls("variable", (name,))
 
+    def split_offset(self):
+        """Return a symbolic base and an additive compile-time offset."""
+        if self.op == "constant":
+            return None, self.args[0]
+        if self.op in ("+", "-"):
+            lhs, a = self.args[0].split_offset()
+            rhs, b = self.args[1].split_offset()
+            if rhs is None:
+                return lhs, a + b if self.op == "+" else a - b
+            if lhs is None and self.op == "+":
+                return rhs, a + b
+            if lhs == rhs and self.op == "-":
+                return None, a - b
+        return self, 0
+
     def render(self, variables):
         if self.op == "constant":
             return str(self.args[0])

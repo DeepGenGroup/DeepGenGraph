@@ -104,11 +104,13 @@ def check_partial_packet():
     print('PASS dynamic physical extent: runtime guard and partial-packet fallback', flush=True)
 
 
-def physical_position(q_len, head, block):
+def physical_position(q_len, head, block, *, group_size=4, reverse=True):
+    if not group_size:
+        return block, head
     queries = (q_len + 127) // 128
-    logical = queries - 1 - block
-    start = logical // 4 * 4
-    width = min(4, queries - start)
+    logical = queries - 1 - block if reverse else block
+    start = logical // group_size * group_size
+    width = min(group_size, queries - start)
     linear = start * 32 + head * width + logical - start
     return linear % queries, linear // queries
 
@@ -124,8 +126,11 @@ class CheckedModel(DelayedDMA):
         self.global_reads = [0, 0, 0]
         self.barriers = 0
 
+    def workgroup_position(self):
+        return physical_position(self.runtime_lengths[0], self.head, self.block)
+
     def call(self, body):
-        x, y = physical_position(self.runtime_lengths[0], self.head, self.block)
+        x, y = self.workgroup_position()
         for axis, value in zip('xyz', (x, y, 0)):
             if f'@llvm.amdgcn.workgroup.id.{axis}(' in body:
                 return np.full(self.t, value, dtype=np.int64)

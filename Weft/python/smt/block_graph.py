@@ -1,7 +1,7 @@
 """Extract a logical BlockIR graph from the typed Weft DSL frontend.
 
 This is a scheduling abstraction, not a parser for arbitrary MLIR. The frontend
-does static_range expansion and type checking; online_softmax is expanded exactly
+expands fixed-trip loops and checks types. The softmax is expanded exactly
 as in WeftGraphLowering.cpp. Physical storage casts/layouts are not modeled.
 """
 from __future__ import annotations
@@ -82,12 +82,19 @@ def extract(source: str | Path, *, kernel_name="Attn_p2", loop_line=82,
     threads = prod(kernel.options["block"])
     if not isinstance(threads, int) or threads <= 0:
         raise ValueError("a positive static thread count is required")
-    loops = [n for n in kernel.ast.body if isinstance(n, ast.With)
+    loops = [n for n in kernel.ast.body if (isinstance(n, ast.With)
              and any(isinstance(i.context_expr, ast.Call)
                      and isinstance(i.context_expr.func, ast.Attribute)
-                     and i.context_expr.func.attr == "affine_for" for i in n.items)]
+                     and i.context_expr.func.attr == "affine_for" for i in n.items))
+             or (isinstance(n, ast.For) and isinstance(n.iter, ast.Call)
+                 and isinstance(n.iter.func, ast.Attribute)
+                 and n.iter.func.attr == "PipelinedFor")]
     selected = [n for n in loops if kernel.first_line + n.lineno - 1 == loop_line]
-    if len(selected) != 1 or len(loops) != 1:
+    # The frontend decides which PipelinedFor loops survive expansion.
+    # Match the requested source line against the emitted region location.
+    lines = graph_text.splitlines()
+    headers = [i for i, line in enumerate(lines) if "affine.for " in line]
+    if len(selected) != 1 or len(headers) != 1:
         raise ValueError(f"expected one top-level affine_for at source line {loop_line}")
     inner_lines = set()
     for node in selected[0].body:
@@ -97,11 +104,14 @@ def extract(source: str | Path, *, kernel_name="Attn_p2", loop_line=82,
             inner_lines.update(range(kernel.first_line + node.lineno - 1,
                                      kernel.first_line + node.end_lineno))
 
-    lines = graph_text.splitlines()
-    header_i = next(i for i, s in enumerate(lines) if " = affine.for " in s)
+    header_i = headers[0]
     header = lines[header_i]
+    if " = affine.for " not in header:
+        raise ValueError("expected affine_for with loop-carried state")
     yield_i = next(i for i in range(header_i + 1, len(lines))
                    if lines[i].startswith("      affine.yield "))
+    if not re.search(rf'":{loop_line}:\d+\)$', lines[yield_i + 1]):
+        raise ValueError(f"expected one top-level affine_for at source line {loop_line}")
     carried_text, result_text = header.split("iter_args(", 1)[1].split(") ->", 1)
     carried = re.findall(rf"({SSA}) = ({SSA})", carried_text)
     carried_types = tile_types(result_text)

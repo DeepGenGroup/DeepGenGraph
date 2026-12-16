@@ -111,7 +111,7 @@ struct SharedPlanningOptions {
 struct SharedPipelineStage {
   AsyncCopyGmToShmOp issue;
   WaitBufferReadyOp ready;
-  SmallVector<ReadMatrixFromShmOp> reads;
+  SmallVector<Operation *> reads;
   unsigned bufferIndex = 0;
   unsigned slot = 0;
   Operation *issueAfter = nullptr;

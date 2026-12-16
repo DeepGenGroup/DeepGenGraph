@@ -235,7 +235,7 @@ static bool direct(AsyncCopyGmToShmOp issue, memref::AllocOp pool,
 // Consume AutoPipeline's logical schedule. This phase may reject the entire
 // candidate, but must not discover a new stage order, slot or issue anchor.
 // Each stage still owns an independent allocation until physical validation.
-static bool collectPipeline(func::FuncOp f, Block &block,
+static bool collectPipeline(func::FuncOp f, Block &block, int64_t group,
                             const ShmLivenessResult &live, unsigned threads,
                             SharedBufferingPlan &pipeline, std::string &reason) {
   auto fail = [&](StringRef why) { reason = why.str(); return false; };
@@ -249,7 +249,7 @@ static bool collectPipeline(func::FuncOp f, Block &block,
     if (info.reusable) buffers[info.allocation->getResult(0)] = i;
   using pipeline::sharedPipelinePlanAttr;
   for (Operation &op : block) {
-    if (!op.hasAttr(sharedPipelinePlanAttr)) continue;
+    if (!op.hasAttr(sharedPipelinePlanAttr) || pipeline::staticGroup(&op) != group) continue;
     auto logical = op.getAttrOfType<DenseI64ArrayAttr>(sharedPipelinePlanAttr);
     auto issue = dyn_cast<AsyncCopyGmToShmOp>(op);
     unsigned index = pipeline.stages.size();
@@ -275,14 +275,15 @@ static bool collectPipeline(func::FuncOp f, Block &block,
     // Reader footprints are available only after physical lowering. Recover
     // them from this declared buffer's uses, never from the nearest wait.
     for (Operation *access : live.buffers[stage.bufferIndex].accesses)
-      if (auto read = dyn_cast<ReadMatrixFromShmOp>(access)) {
-        Operation *top = topIn(read, &block);
-        if (read->hasAttr(marker) || !top || !ready->isBeforeInBlock(top))
+      if (isa<ReadMatrixFromShmOp>(access) ||
+          (group >= 0 && isa<memref::LoadOp, vector::LoadOp>(access))) {
+        Operation *top = topIn(access, &block);
+        if (access->hasAttr(marker) || !top || !ready->isBeforeInBlock(top))
           return fail("AutoPipeline reader precedes readiness or is already scheduled");
-        stage.reads.push_back(read);
+        stage.reads.push_back(access);
       }
     if (stage.reads.empty()) return fail("AutoPipeline stage has no physical matrix readers");
-    llvm::sort(stage.reads, [&](ReadMatrixFromShmOp a, ReadMatrixFromShmOp b) {
+    llvm::sort(stage.reads, [&](Operation *a, Operation *b) {
       Operation *x = topIn(a, &block), *y = topIn(b, &block);
       return x != y && x->isBeforeInBlock(y);
     });
@@ -311,7 +312,16 @@ static bool collectPipeline(func::FuncOp f, Block &block,
     allowed.insert(stage.ready);
     llvm::SmallPtrSet<Operation *, 16> accesses{stage.issue, stage.ready};
     for (auto read : stage.reads) {
-      if (!containedRead(read, &block, {0, int64_t(info.sizeBytes)}, alloc, threads))
+      // PackSharedMemory can coalesce adjacent scalar LDS reads into a
+      // vector.load. Both forms must read the DMA allocation directly.
+      if (auto load = dyn_cast<memref::LoadOp>(read)) {
+        if (load.getMemRef() != alloc.getResult()) return fail("aliased scalar reader");
+      } else if (auto packet = dyn_cast<vector::LoadOp>(read)) {
+        if (packet.getBase() != alloc.getResult() || packet.getIndices().size() != 1 ||
+            packet.getVectorType().getRank() != 1 || packet.getVectorType().isScalable())
+          return fail("aliased or unsupported vector reader");
+      } else if (!containedRead(cast<ReadMatrixFromShmOp>(read), &block,
+                                {0, int64_t(info.sizeBytes)}, alloc, threads))
         return fail("unknown matrix address or read outside DMA slice");
       accesses.insert(read);
       allowed.insert(read);
@@ -325,6 +335,11 @@ static bool collectPipeline(func::FuncOp f, Block &block,
       return fail("unsupported stage order");
   }
   Operation *last = topIn(pipeline.stages.back().reads.back(), &block);
+  // Only the interval up to the last issue is crossed by issue motion.
+  // In a tagged stream the next group's first DMA may already overlap the
+  // final stage's reads. Their complete lifetimes are still checked above
+  // and during pool placement, including the loop-backedge barrier below.
+  Operation *motionEnd = group >= 0 ? pipeline.stages.back().issue.getOperation() : last;
   for (Operation *op = pipeline.stages.front().ready; ; op = op->getNextNode()) {
     bool unsafe = op->walk([&](Operation *nested) {
       for (Operation *p = nested; p; p = p->getParentOp())
@@ -338,7 +353,7 @@ static bool collectPipeline(func::FuncOp f, Block &block,
       return WalkResult::advance();
     }).wasInterrupted();
     if (unsafe) return fail("explicit synchronization, scheduling or unknown effect in stream");
-    if (op == last) break;
+    if (op == motionEnd) break;
   }
   // The ordinary physical preparation establishes loop-backedge protection.
   // Do not infer cross-wave completion from the last lane's LDS load.
@@ -643,48 +658,51 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel, bool doubleBuffe
           llvm::any_of(blocks, [&](Block *b) { return b != block; })) continue;
       bool hasReads = false;
       block->walk([&](ReadMatrixFromShmOp) { hasReads = true; });
-      if (!hasReads) continue;
-      SharedBufferingPlan pipeline;
-      std::string reason;
-      if (!collectPipeline(kernel, *block, execution.lifetimes, threads.getInt(), pipeline, reason)) {
-        execution.rejectedPipelines.push_back(std::move(reason));
-        continue;
-      }
-      // Project the earlier issue into the allocation lifetime WITHOUT moving
-      // IR. Use the operation after readiness as the conservative first-use
-      // point, so that readiness's collective barrier protects the old reader.
-      auto projected = execution.lifetimes;
-      for (const auto &stage : pipeline.stages) {
-        if (!stage.issueAfter) continue;
-        auto &accesses = projected.buffers[stage.bufferIndex].accesses;
-        for (Operation *&access : accesses)
-          if (access == stage.issue) access = stage.issueAfter->getNextNode();
-      }
-      auto storage = planShmReuse(projected);
-      DenseMap<unsigned, uint64_t> offsets;
-      for (auto placement : storage.placements) offsets[placement.bufferIndex] = placement.offsetBytes;
-      bool valid = true;
-      for (unsigned i = 0; i < 2; ++i) {
-        unsigned buffer = pipeline.stages[i].bufferIndex;
-        valid &= offsets.count(buffer) != 0;
-        pipeline.slotOffsets[i] = offsets.lookup(buffer);
-      }
-      uint64_t a = pipeline.slotOffsets[0], b = pipeline.slotOffsets[1];
-      valid &= a + pipeline.slotBytes <= b || b + pipeline.slotBytes <= a;
-      for (const auto &stage : pipeline.stages)
-        valid &= offsets.count(stage.bufferIndex) &&
-                 offsets.lookup(stage.bufferIndex) == pipeline.slotOffsets[stage.slot];
-      for (const auto &previous : execution.pipelines)
-        for (const auto &stage : previous.stages)
+      auto groups = pipeline::streamGroups(*block, pipeline::sharedPipelinePlanAttr);
+      if (groups.empty() && hasReads) groups.push_back(pipeline::automaticGroup);
+      for (int64_t group : groups) {
+        SharedBufferingPlan pipeline;
+        std::string reason;
+        if (!collectPipeline(kernel, *block, group, execution.lifetimes, threads.getInt(), pipeline, reason)) {
+          execution.rejectedPipelines.push_back(std::move(reason));
+          continue;
+        }
+        // Project the earlier issue into the allocation lifetime WITHOUT moving
+        // IR. Use the operation after readiness as the conservative first-use
+        // point, so that readiness's collective barrier protects the old reader.
+        auto projected = execution.lifetimes;
+        for (const auto &stage : pipeline.stages) {
+          if (!stage.issueAfter) continue;
+          auto &accesses = projected.buffers[stage.bufferIndex].accesses;
+          for (Operation *&access : accesses)
+            if (access == stage.issue) access = stage.issueAfter->getNextNode();
+        }
+        auto storage = planShmReuse(projected);
+        DenseMap<unsigned, uint64_t> offsets;
+        for (auto placement : storage.placements) offsets[placement.bufferIndex] = placement.offsetBytes;
+        bool valid = true;
+        for (unsigned i = 0; i < 2; ++i) {
+          unsigned buffer = pipeline.stages[i].bufferIndex;
+          valid &= offsets.count(buffer) != 0;
+          pipeline.slotOffsets[i] = offsets.lookup(buffer);
+        }
+        uint64_t a = pipeline.slotOffsets[0], b = pipeline.slotOffsets[1];
+        valid &= a + pipeline.slotBytes <= b || b + pipeline.slotBytes <= a;
+        for (const auto &stage : pipeline.stages)
           valid &= offsets.count(stage.bufferIndex) &&
-                   offsets.lookup(stage.bufferIndex) == previous.slotOffsets[stage.slot];
-      if (!valid || storage.pooledBytes > baseline.pooledBytes) {
-        execution.rejectedPipelines.push_back("two alternating slots do not fit the existing LDS budget");
-        continue;
+                   offsets.lookup(stage.bufferIndex) == pipeline.slotOffsets[stage.slot];
+        for (const auto &previous : execution.pipelines)
+          for (const auto &stage : previous.stages)
+            valid &= offsets.count(stage.bufferIndex) &&
+                     offsets.lookup(stage.bufferIndex) == previous.slotOffsets[stage.slot];
+        if (!valid || storage.pooledBytes > baseline.pooledBytes) {
+          execution.rejectedPipelines.push_back("two alternating slots do not fit the existing LDS budget");
+          continue;
+        }
+        execution.lifetimes = std::move(projected);
+        execution.storage = std::move(storage);
+        execution.pipelines.push_back(std::move(pipeline));
       }
-      execution.lifetimes = std::move(projected);
-      execution.storage = std::move(storage);
-      execution.pipelines.push_back(std::move(pipeline));
     }
   }
   execution.materializePool = threads && execution.storage.placements.size() >= 2 &&
@@ -744,7 +762,10 @@ void dumpSharedMemoryExecution(const SharedExecutionPlan &plan, llvm::raw_ostrea
        << ", LDS=" << plan.storage.pooledBytes << '\n';
     // Retain the tuning-log schema. These handoff barriers are now avoided by
     // planning the overlapping lifetimes, rather than inserted then removed.
-    os << "V double buffer: " << pipeline.stages.size() << " slices, slot-bytes="
+    int64_t group = pipeline::staticGroup(pipeline.stages.front().issue);
+    if (group >= 0) os << "Static group " << group;
+    else os << "V";
+    os << " double buffer: " << pipeline.stages.size() << " slices, slot-bytes="
        << pipeline.slotBytes << ", displacement="
        << int64_t(pipeline.slotOffsets[1]) - int64_t(pipeline.slotOffsets[0])
        << ", removed-barriers=" << pipeline.stages.size() - 1
@@ -789,7 +810,8 @@ LogicalResult SharedMemoryPlan::materializeExecution() const {
       auto slot = IntegerAttr::get(IntegerType::get(plan.kernel->getContext(), 64), stage.slot);
       stage.issue->setAttr(marker, slot);
       stage.ready->setAttr(marker, slot);
-      for (auto read : stage.reads) read->setAttr(marker, slot);
+      for (auto *read : stage.reads)
+        if (isa<ReadMatrixFromShmOp>(read)) read->setAttr(marker, slot);
     }
   for (auto cross : plan.crossIterations) materializeCrossIteration(cross);
   if (!plan.crossIterations.empty()) {

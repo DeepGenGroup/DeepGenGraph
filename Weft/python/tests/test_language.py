@@ -203,6 +203,123 @@ class LanguageTests(unittest.TestCase):
                         pass
             """)
 
+    def test_pipelined_for_matches_explicit_state(self):
+        def graph(body):
+            return fr.compile(self.kernel(body), verify=TOOL.is_file(), locations=False).text
+
+        implicit = graph("""
+            @kernel_global()
+            def test(N: fr.index):
+                acc = fr.zeros((2, 3), fr.f32)
+                for i in fr.PipelinedFor(0, N, step=4, num_stages=2):
+                    acc = fr.add(acc, 1.0)
+                result = fr.mul(acc, 2.0)
+        """)
+        explicit = graph("""
+            @kernel_global()
+            def test(N: fr.index):
+                acc = fr.zeros((2, 3), fr.f32)
+                with fr.affine_for(0, N, step=4, iter_args=(acc,),
+                                   attrs={"weft.pipeline_hint": 2}) as loop:
+                    fr.yield_(fr.add(loop.iter_args[0], 1.0))
+                result = fr.mul(loop.results[0], 2.0)
+        """)
+        self.assertEqual(implicit, explicit)
+
+    def test_pipelined_for_nested_tuple_and_zero_trip(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index):
+                count = 0
+                pair = (fr.zeros((2, 3), fr.f32), (count,))
+                for i in fr.PipelinedFor(N):
+                    for j in fr.PipelinedFor(i, i + 4):
+                        count += 1
+                        pair = (fr.add(pair[0], 1.0), (pair[1][0] + j,))
+                for k in fr.PipelinedFor(0):
+                    count = count + 7
+                result = count + pair[1][0]
+                for i in fr.PipelinedFor(4):
+                    tmp = i * 2
+        """).text
+        # Only the N-trip loop survives, even though j has a dynamic base.
+        self.assertEqual(text.count("affine.for "), 1)
+        self.assertEqual(text.count("iter_args("), 1)
+        self.assertEqual(text.count("affine.yield"), 1)
+        self.assertEqual(text.count("weftgraph.add "), 4)
+        self.assertNotIn("arith.constant 7 : index", text)
+        self.assertNotIn("weft.pipeline_hint", text)
+
+    def test_pipelined_for_fixed_trips_and_hints(self):
+        def graph(loop):
+            kernel = self.kernel(f"""
+                @kernel_global()
+                def test(A: fr.global_mem((8, 8), fr.f32)):
+                    parts = ()
+                    for i in {loop}:
+                        part = fr.load(A, starts=(i, 0), shape=(1, 8))
+                        parts += (part,)
+                    fr.store(A, parts[2], starts=(0, 0))
+            """)
+            return fr.compile(kernel, verify=TOOL.is_file(), locations=False).text
+
+        for bounds in ("1, 8, 3", "7, 0, -3"):
+            expected = graph(f"fr.static_range({bounds}, pipeline_hint=2)")
+            self.assertNotIn("affine.for", expected)
+            for option in ("num_stages=2", "pipeline_hint=2", 'attrs={"weft.pipeline_hint": 2}'):
+                with self.subTest(bounds=bounds, option=option):
+                    self.assertEqual(graph(f"fr.PipelinedFor({bounds}, {option})"), expected)
+        self.assertEqual(graph("fr.PipelinedFor(fr.maximum(0, 1), fr.minimum(8, 12), 3)"),
+                         graph("fr.static_range(1, 8, 3)"))
+
+    def test_pipelined_for_affine_base_and_runtime_fallback(self):
+        text = self.compile("""
+            @kernel_global()
+            def test(N: fr.index, M: fr.index):
+                step = fr.constant(3, fr.index)
+                acc = fr.zeros((1, 1), fr.f32)
+                for i in fr.PipelinedFor(N + 1, 8 + N, step=step):
+                    acc = fr.add(acc, 1.0)
+                for j in fr.PipelinedFor(N, M + 8, step=step, pipeline_hint=2):
+                    acc = fr.mul(acc, 2.0)
+                for k in fr.PipelinedFor(4, attrs={"weft.buffer_slots": 3}, num_stages=3):
+                    acc = fr.add(acc, 2.0)
+        """).text
+        self.assertEqual(text.count("affine.for "), 2)
+        self.assertEqual(text.count("weftgraph.add "), 4)
+        self.assertIn("weft.pipeline_hint = 2 : i64", text)
+        self.assertIn("weft.pipeline_hint = 3 : i64", text)
+        self.assertIn("weft.buffer_slots = 3 : i64", text)
+
+    def test_unrolled_loop_scope_and_diagnostics(self):
+        for options, body, message in [
+            (", step=0", "pass", "nonzero i64"),
+            (", num_stages=True", "pass", "positive i64"),
+            (", num_stages=2, pipeline_hint=2", "pass", "cannot both"),
+            ("", "fr.yield_()", "automatically"),
+            ("", "temp = i\n    x = temp", "out-of-scope"),
+            ("", "pass\n    x = i", "out-of-scope"),
+        ]:
+            with self.subTest(options=options, body=body), self.assertRaisesRegex(fr.CompileError, message):
+                self.compile("@kernel_global()\ndef test():\n"
+                             f"    for i in fr.PipelinedFor(4{options}):\n        {body}\n")
+
+    def test_pipelined_for_errors(self):
+        for options, body, message in [
+            (", num_stages=0", "pass", "positive i64"),
+            (", num_stages=N", "pass", "positive i64"),
+            (', num_stages=2, attrs={"weft.pipeline_hint": 2}', "pass", "cannot both"),
+            (", step=-1", "pass", "positive i64"),
+            ("", "fr.yield_(x)", "automatically"),
+            ("", "x = 1.0", "types must match"),
+            ("", "pair = (x,)", "tuple structure"),
+            ("", "temp = i\n    x = temp", "out-of-scope"),
+        ]:
+            with self.subTest(options=options, body=body), self.assertRaisesRegex(fr.CompileError, message):
+                self.compile("@kernel_global()\ndef test(N: fr.index):\n"
+                             "    x = 0\n    pair = (x, x)\n"
+                             f"    for i in fr.PipelinedFor(N{options}):\n        {body}\n")
+
     def test_nested_loops_and_scope(self):
         text = self.compile("""
             @kernel_global()

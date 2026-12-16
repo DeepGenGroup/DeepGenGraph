@@ -269,6 +269,20 @@ Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只
 - `local-reduce-chains=16` 时，`local-reduce-min-inputs` 至少为 `32`；保留默认 `16` 会报错。
 - `pipeline=0`、`auto-pipeline-slots=0`、`auto-pipeline-distance=-1` 都不表示“关闭自动流水”：后两者会读取输入 IR 的循环提示。
 
+## 显式切分 D 的因果 MHA
+
+[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_attention_causal_dynshape_tileD.py`](mha_attention_causal_dynshape_tileD.py) 单独选用。相对默认的 `attention.causal.pipeline.json`，只改 `wmma-layout="3.4"`、`k-dma="64"` 和 `swizzle-k="off"`。在仓库根目录运行以下命令可生成 LLVM IR。
+
+```bash
+PYTHONPATH=Weft/python python3 Weft/python/examples/mha_attention_causal_dynshape_tileD.py \
+  --stage compile --compiler Weft/build/bin/weftc \
+  --pipeline Weft/python/examples/attention.causal.tileD.wmma34.pipeline.json
+```
+
+当前 FP16 配置使用 BM=BN=D=128、BD=32、256 线程和 4×1 个 wave。3.4 在单条 QK 指令内按 `0,4,8,12,1,5,…` 读取 K 的列。使用 8 字节包时，前 16 个 lane 的 K 读取覆盖全部 32 个 4 字节 LDS bank，无需额外 XOR。这里采用仓库的 LDS 地址模型。修改分块、数据类型或 wave 布局后要重新检查。
+
+在 `block-to-llvm.log` 中检查 `Static group 0 double buffer`、`Static group 1 double buffer` 和 `Cross BN K0 plan: buffer=`。如果旧版编译器报告 `AutoPipeline stage has no physical matrix readers`，需要重新构建支持 `vector.load` 的 `weftc`。上卡时可再对照 `k-dma="128"`、`swizzle-k="off"`，它减少了 DMA 指令，但模型预测 K 的 LDS 读取有两路冲突。以目标设备上相同序列长度的实测耗时为准。
+
 ## 实现依据
 
 - [Attention 主循环优化](../../src/Conversion/ConvertToLLVM/AttentionLoop.cpp) 和 [workgroup 映射](../../src/Conversion/WeftToBase/ReorderWorkgroups.cpp)。

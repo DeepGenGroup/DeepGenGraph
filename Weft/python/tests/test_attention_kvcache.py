@@ -138,6 +138,12 @@ class KVCacheTests(unittest.TestCase):
                 self.assertEqual(compile_mock.call_count, int(stage == 'compile-run'))
                 self.assertEqual(load_mock.call_count, int(stage == 'run'))
                 self.assertEqual(output.getvalue().count('==== Pass ====='), 2)
+                summaries = [line for line in output.getvalue().splitlines() if line.startswith('ours_ms=')]
+                self.assertEqual(len(summaries), 2)
+                for step, summary in enumerate(summaries, 1):
+                    self.assertIn(f'B=2, H=32, S_q={chunk}, D=128', summary)
+                    self.assertIn(f'step={step}, S_kv={initial + step * chunk},', summary)
+                    self.assertIn(f'cache_capacity={initial + 2 * chunk + 7}', summary)
 
     def test_invalid_capacity_rejected_before_build(self):
         with self.assertRaisesRegex(ValueError, 'cache_capacity'):

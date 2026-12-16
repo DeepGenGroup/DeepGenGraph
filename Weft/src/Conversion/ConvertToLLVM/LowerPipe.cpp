@@ -213,6 +213,7 @@ struct VectorTypeCastOpIndexBitwidthConversion
 // 将memref lowering到llvm上，因为 passes.h.inc中的base类没有提供可以选择indexBitWidth的options，所以自己写了一个
 struct VectorToLLVMPass : public PassWrapper<VectorToLLVMPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VectorToLLVMPass)
+  StringRef getArgument() const final { return "weft-vector-to-llvm"; }
 
   VectorToLLVMPass(unsigned indexBitWidth_=kLLVMIndexBitwidth) : indexBitWidth(indexBitWidth_) {};
 
@@ -289,6 +290,11 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context) {
 
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInitialCSE) {
   mlir::PassManager pm(context);
+  buildFirstLoweringPipeline(pm, runInitialCSE);
+  return succeeded(pm.run(mod));
+}
+
+void buildFirstLoweringPipeline(OpPassManager &pm, bool runInitialCSE) {
   if (runInitialCSE)
     pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createLowerAffinePass());                     // affine -> scf/vector
@@ -296,9 +302,6 @@ bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInit
   pm.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createSymbolDCEPass());
-  if (mlir::failed(pm.run(mod)))
-    return false;
-  return true;
 }
 
 // Kernel.signature supplies typed arguments and structured shape/stride trees.
@@ -520,9 +523,18 @@ static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
 
 bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
                     Target target, bool coalesceWaits, bool nativeExp2) {
-  if (failed(materializeSignatureABI(mod))) return false;
-  if (failed(materializeDynamicAttentionABI(mod))) return false;
   mlir::PassManager pm(context);
+  return succeeded(buildSecondLoweringPipeline(pm, mod, target, coalesceWaits,
+                                               nativeExp2)) &&
+         succeeded(pm.run(mod));
+}
+
+LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
+                                         Target target, bool coalesceWaits,
+                                         bool nativeExp2) {
+  if (failed(materializeSignatureABI(mod)) ||
+      failed(materializeDynamicAttentionABI(mod)))
+    return failure();
   bool preserveSchedule = false;
   mod.walk([&](mlir::func::FuncOp f) {
     preserveSchedule |= f->hasAttr("cpsat.preserve_schedule");
@@ -589,10 +601,6 @@ bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
   pm.addPass(mlir::createCSEPass());
   pm.addPass(mlir::createSymbolDCEPass());
 
-  if (mlir::failed(pm.run(mod))) {
-    return false;
-  }
-
-  return true;
+  return success();
 }
 }  // namespace mlir::weft

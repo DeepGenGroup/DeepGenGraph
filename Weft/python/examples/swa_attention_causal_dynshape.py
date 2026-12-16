@@ -58,11 +58,11 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     causal_offset = kvLen - qLen
 
     q_mask = wl.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
-    acc_init = wl.zeros((BM, D), wl.f32)
-    l_init = wl.zeros((BM, 1), wl.f32)
+    acc = wl.zeros((BM, D), wl.f32)
+    l = wl.zeros((BM, 1), wl.f32)
     # 首个 KV tile 可能整行过期；有限初值避免 -inf - (-inf) 产生 NaN。
     max_init = wl.constant(-3.4028234663852886e38, wl.f32)
-    m_init = wl.full((BM, 1), max_init, wl.f32)
+    m = wl.full((BM, 1), max_init, wl.f32)
 
     # 只遍历与本 Q 块窗口相交的 KV tiles，避免计算整个因果前缀。
     # 首行最早的 key 是 q0+causal_offset-WINDOW+1；向下对齐 BN，
@@ -72,12 +72,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
     # 使用 pipeline.json 的 shared-copy/V 双缓冲规划；不要在外层强制
     # pipeline_hint=2，它会阻断 Q 的跨迭代/尾块复用并保留重复访存与同步。
-    with wl.affine_for(
-        first_kv, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
-        iter_args=(acc_init, l_init, m_init),
-    ) as loop:
-        kv0 = loop.iv
-        acc, l, m = loop.iter_args
+    for kv0 in wl.PipelinedFor(first_kv, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN):
         k_mask = wl.mem_mask(starts=(0, kv0), limits=(D, kvLen), shape=(D, BN))
         v_mask = wl.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
 
@@ -113,7 +108,7 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
 
         # 整合全部七种 softmax_role，包括输出累加器的 rescale。
         # 四个结果都是 tile，形状和 dtype 按 op 契约推导。
-        p, l_new, m_new, acc_scaled = wl.online_softmax(
+        p, l, m, acc_scaled = wl.online_softmax(
             scores, l, m, acc, axis=1, exp_mode="exp2-v1"
         )
         p_half = wl.cast(p, wl.f16)
@@ -125,15 +120,12 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         pv = wl.gemm(
             p_half, v, wl.zeros((BM, D), wl.f32), transA=False, transB=False
         )
-        acc_new = wl.add(acc_scaled, pv)
+        acc = wl.add(acc_scaled, pv)
 
-        wl.yield_(acc_new, l_new, m_new)
-
-    acc_final, l_final, _ = loop.results
     # qLen > kvLen 时前 qLen-kvLen 行全遮蔽；其输出为零。
     # 非空行至少有一个 exp2(0)=1，因此此处不会改变正常归一化。
-    denominator = wl.max(l_final, wl.constant(1.0, wl.f32))
-    result = wl.div(acc_final, denominator)
+    denominator = wl.max(l, wl.constant(1.0, wl.f32))
+    result = wl.div(acc, denominator)
     wl.store(
         O, wl.cast(result, wl.f16),
         starts=(bz, by, bx * BM, 0), mask=q_mask,
@@ -197,7 +189,10 @@ def run(argv=None):
     result = invoke(q, k, v, o, qlen, kvlen)
     # llvm_path = Attn_p2[dict(stage="compile")]()
     # o = Attn_p2[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen)
+    params = (f"op=SWA, B={B}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
+              f"dtype=fp16, causal=True, BM={BM}, BN={BN}, window={WINDOW}")
     if stage == "compile":
+        print(params)
         print(f"LLVM IR 路径={result}")
         return result
     o = result
@@ -237,7 +232,7 @@ def run(argv=None):
                   f"p90={stats['p90']:.6f}, max={stats['max']:.6f}")
         ours, reference = ours_stats["median"], baseline_stats["median"]
         acc = reference / ours if ours > 0 else None
-        print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}")
+        print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}, {params}")
         if not passed:
             raise RuntimeError("Attention result differs from FlashAttention")
     return result

@@ -26,7 +26,7 @@ def to_register(value):
     """Materialize an immutable register tile at this point in the program."""
     pass
 @Intrinsic
-def static_range(start, stop=None, step=1):
+def static_range(start, stop=None, step=1, *, pipeline_hint=None):
     """Compile-time unrolled loop; all bounds must be Python integers."""
     pass
 @Intrinsic
@@ -59,6 +59,10 @@ def load(source, *, starts, shape, mask=None, other=None): pass
 def store(destination, value, *, starts, mask=None): pass
 @Intrinsic
 def alloc_buffer(buffer_type, *, alignment=16): pass
+@Intrinsic
+def PipelinedFor(start, stop=None, step=1, *, num_stages=None, pipeline_hint=None, attrs=None):
+    """Unroll fixed trips or emit an affine loop. num_stages requests pipelining."""
+    pass
 @Intrinsic
 def affine_for(lower, upper, *, step=1, iter_args=(), attrs=None):
     """Attach explicit compile-time loop attributes with attrs={name: value}."""

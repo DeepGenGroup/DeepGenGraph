@@ -68,10 +68,48 @@ its legacy ABI path. Attention-specific tuning/DMA optimizations can still
 require their own layouts and bindings; the general ABI does not imply that
 every backend optimization supports every kernel.
 
-## User-authored loop attributes
+## Loop expansion and pipeline hints
 
-Set optimization hints on the loop in the DSL; no MLIR API calls or generated-IR
-edits are needed:
+Use `wl.PipelinedFor(stop)` or `wl.PipelinedFor(start, stop, step=1)` for
+both fixed and runtime iteration counts. The frontend chooses the lowering
+before it infers loop state. Bounds can include affine expressions,
+`wl.minimum` for the upper bound and `wl.maximum` for the lower bound.
+
+| Loop | Lowering with `num_stages=2` |
+| --- | --- |
+| `wl.PipelinedFor(4, num_stages=2)` | Four copies of the body with constant indices and one stream group |
+| `wl.PipelinedFor(i, i + 8, step=2, num_stages=2)` | Four copies at `i`, `i+2`, `i+4`, `i+6` |
+| `wl.PipelinedFor(0, k, step=BK, num_stages=2)` for runtime `k` | One `affine.for` with `weft.pipeline_hint = 2` |
+
+A constant nonzero integer step and a provable constant trip count allow
+expansion, including descending ranges. An induction variable with a dynamic
+base remains an SSA index. Use a constant base for tuple indexing.
+`pipeline_hint` is accepted as an alias for `num_stages`. Omit both to
+leave scheduling to the backend. A request for more than two stages or
+additional loop attributes keeps an `affine.for` so the backend can consume
+them. Runtime loops require a positive compile-time step. The explicit
+`wl.static_range` form remains available for Python integer bounds.
+
+```python
+acc = wl.zeros((BM, BN), wl.f32)
+for k0 in wl.PipelinedFor(0, k, step=BK, num_stages=2):
+    a = wl.load(A, starts=(m0, k0), shape=(BM, BK))
+    b = wl.load(B, starts=(k0, n0), shape=(BK, BN))
+    acc = wl.gemm(a, b, acc)
+wl.store(C, wl.cast(acc, wl.f16), starts=(m0, n0))
+```
+
+This snippet assumes full tiles. See `examples/gemm_dyn_shape.py` for masks.
+In a runtime loop, an existing name assigned in the body becomes an `affine.for` iter_arg.
+Initialize it before the loop and keep its type and tuple structure stable.
+Scalars, tiles and nested tuples are supported. The compiler flattens tuples,
+yields updated values and rebinds the names to the loop results. A zero-trip
+loop preserves initial values. The induction variable and new body locals
+stay inside the loop. Use `wl.store` to write a buffer.
+
+For runtime loops, `num_stages=N` sets `weft.pipeline_hint = N`.
+Both loop forms accept `attrs`. Specify the hint only once. The explicit form remains available
+when you want to choose the carried values manually.
 
 ```python
 with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
@@ -181,11 +219,28 @@ on a CPU host without a GPU toolchain or torch installed.
 ## Explicit D partitions and Q preloading
 
 `examples/mha_attention_causal_dynshape_tileD.py` expresses four D partitions
-directly. `for part in wl.static_range(4)` unrolls at AST compilation time;
-its bounds/step must be Python integers (a nonzero negative step is allowed).
-Static tuples support concatenation and indexing, so each partition can keep
-an independent immutable tile without dynamic tile slicing. Runtime loops
-continue to use `wl.affine_for` and explicit `iter_args`/`yield_`.
+directly. All five D loops use `wl.PipelinedFor(SPLIT_D)` with a known trip
+count. Tuple concatenation builds the Q and PV partitions at compile time.
+The outer KV loop has a runtime trip count and carries six SSA values.
+
+```python
+for kv0 in wl.PipelinedFor(0, upper, step=BN):
+    for part in wl.PipelinedFor(SPLIT_D, num_stages=2):
+        ...  # K load and QK accumulation
+    ...      # one softmax over the completed scores
+    for part in wl.PipelinedFor(SPLIT_D, num_stages=2):
+        ...  # V load and PV accumulation
+```
+
+The static hint requests two alternating slots for that expansion. Each
+load carries `weft.static_pipeline = [group, ordinal, trip count, slots]`.
+The current scheduler supports 2 slots and 2–32 slices with one eligible
+async GEMM right operand per slice. It checks source, wait, reader and LDS
+lifetimes for each group. Unsupported streams keep ordinary scheduling.
+Omit the hint to use the existing automatic stream selection. The backend
+option `v-double-buffer` controls stream planning. The outer KV loop in
+this example carries `acc`, `l` and `m` and omits `num_stages`, so it can
+prefetch the next K0 without duplicating every K and V allocation.
 
 Q loads `[BM,D/4]` outside the KV loop and immediately materializes the scaled
 value with `wl.to_register`. This preserves shape/dtype and lowers to an SSA
@@ -476,7 +531,8 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `cpsat-loop` | Empty selects automatically; explicit selector is `function:affine-preorder-id`. |
 | `cpsat-unroll-max-trip-count`, `cpsat-unroll-max-expanded-ops` | Unsigned preparation limits; defaults `0` and `2048`. |
 | `cpsat-dump-ir`, `cpsat-stop-after` | Optional IR dump path and `0/1` stop switch. |
-| `analyze-register-pressure`, `dump-llvm-passes` | `0/1` diagnostic switches; default `0`. |
+| `dump-weft-passes` | Set to `1` to log MLIR after each Weft pass in `block-to-llvm.log`. Defaults to `0`. |
+| `analyze-register-pressure`, `dump-llvm-passes` | `0/1` diagnostic switches. Both default to `0`. |
 | `WEFT_GM_TO_SHM_MODE` | Environment string: `legacy/async/sync/hybrid`. |
 | `WEFT_GM_TO_SHM_ALIGNMENT` | Environment string: `"0"` infers element alignment, or a positive power of two representing a caller alignment guarantee. |
 

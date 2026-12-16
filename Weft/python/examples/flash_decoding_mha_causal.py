@@ -59,16 +59,11 @@ def FlashDecodeSplit(Q: QType, K: KType, V: VType,
     scale = wl.cast(wl.constant(SCALE_LOG2, wl.f32), wl.f16)
     q_mask = wl.mem_mask(starts=(0, 0), limits=(1, D), shape=(BM, D))
     q = wl.load(Q, starts=(b, h, 0, 0), shape=(BM, D), mask=q_mask, other=zero_half)
-    acc_init = wl.zeros((BM, D), wl.f32)
-    sum_init = wl.zeros((BM, 1), wl.f32)
-    max_init = wl.full((BM, 1), wl.constant(-3.4028234663852886e38, wl.f32), wl.f32)
+    acc = wl.zeros((BM, D), wl.f32)
+    total = wl.zeros((BM, 1), wl.f32)
+    peak = wl.full((BM, 1), wl.constant(-3.4028234663852886e38, wl.f32), wl.f32)
 
-    with wl.affine_for(
-        start, wl.minimum(start + SPLIT, kvLen, cacheCapacity), step=BN,
-        iter_args=(acc_init, sum_init, max_init),
-    ) as loop:
-        k0 = loop.iv
-        acc, total, peak = loop.iter_args
+    for k0 in wl.PipelinedFor(start, wl.minimum(start + SPLIT, kvLen, cacheCapacity), step=BN):
         k_mask = wl.mem_mask(starts=(0, k0), limits=(D, kvLen), shape=(D, BN))
         v_mask = wl.mem_mask(starts=(k0, 0), limits=(kvLen, D), shape=(BN, D))
         k = wl.load(K, starts=(b, h, 0, k0), shape=(D, BN), mask=k_mask, other=zero_half)
@@ -78,20 +73,19 @@ def FlashDecodeSplit(Q: QType, K: KType, V: VType,
             starts=(0, k0), sizes=(BM, BN), dtype=wl.f32,
             body=lambda qi, kj: wl.if_value(wl.uge(kj, kvLen), neg_inf, zero),
         )
-        weights, new_sum, new_max, scaled = wl.online_softmax(
+        weights, total, peak, scaled = wl.online_softmax(
             wl.add(scores, bias), total, peak, acc, axis=1, exp_mode="exp2-v1"
         )
         v = wl.load(V, starts=(b, h, k0, 0), shape=(BN, D), mask=v_mask, other=zero_half)
         pv = wl.gemm(wl.cast(weights, wl.f16), v, wl.zeros((BM, D), wl.f32))
-        wl.yield_(wl.add(scaled, pv), new_sum, new_max)
+        acc = wl.add(scaled, pv)
 
     # 每个启动的块至少有一个有效 token。先归一化，再把局部输出存为 FP16。
-    numerator, denominator, maximum = loop.results
     stat_mask = wl.mem_mask(starts=(0, 0), limits=(1, 1), shape=(BM, 1))
-    partial = wl.cast(wl.div(numerator, denominator), wl.f16)
+    partial = wl.cast(wl.div(acc, total), wl.f16)
     wl.store(Partial, partial, starts=(b, h, part, 0), mask=q_mask)
-    wl.store(Sum, denominator, starts=(b, h, 0, part), mask=stat_mask)
-    wl.store(Max, maximum, starts=(b, h, 0, part), mask=stat_mask)
+    wl.store(Sum, total, starts=(b, h, 0, part), mask=stat_mask)
+    wl.store(Max, peak, starts=(b, h, 0, part), mask=stat_mask)
 
 
 @kernel_global(
@@ -105,13 +99,11 @@ def FlashDecodeMerge(Partial: PartialType, Sum: StatType, Max: StatType, O: OTyp
     zero = wl.constant(0.0, wl.f32)
     zero_half = wl.constant(0.0, wl.f16)
     neg_inf = wl.constant(float("-inf"), wl.f32)
-    acc_init = wl.zeros((BM, D), wl.f32)
-    sum_init = wl.zeros((BM, 1), wl.f32)
-    max_init = wl.full((BM, 1), wl.constant(-3.4028234663852886e38, wl.f32), wl.f32)
+    acc = wl.zeros((BM, D), wl.f32)
+    total = wl.zeros((BM, 1), wl.f32)
+    peak = wl.full((BM, 1), wl.constant(-3.4028234663852886e38, wl.f32), wl.f32)
 
-    with wl.affine_for(0, parts, step=BP, iter_args=(acc_init, sum_init, max_init)) as loop:
-        p = loop.iv
-        acc, total, peak = loop.iter_args
+    for p in wl.PipelinedFor(0, parts, step=BP):
         stat_mask = wl.mem_mask(starts=(0, p), limits=(1, parts), shape=(BM, BP))
         part_mask = wl.mem_mask(starts=(p, 0), limits=(parts, D), shape=(BP, D))
         partial = wl.load(Partial, starts=(b, h, p, 0), shape=(BP, D),
@@ -124,12 +116,11 @@ def FlashDecodeMerge(Partial: PartialType, Sum: StatType, Max: StatType, O: OTyp
         alpha = wl.exp2(wl.sub(peak, new_max))
         weights = wl.mul(sums, wl.exp2(wl.sub(maxima, new_max)))
         weighted = wl.gemm(wl.cast(weights, wl.f16), partial, wl.zeros((BM, D), wl.f32))
-        new_acc = wl.add(wl.mul(acc, alpha), weighted)
-        new_sum = wl.add(wl.mul(total, alpha), wl.reduce(weights, axis=1, kind="add"))
-        wl.yield_(new_acc, new_sum, new_max)
+        acc = wl.add(wl.mul(acc, alpha), weighted)
+        total = wl.add(wl.mul(total, alpha), wl.reduce(weights, axis=1, kind="add"))
+        peak = new_max
 
-    numerator, denominator, _ = loop.results
-    result = wl.div(numerator, wl.max(denominator, wl.constant(1.0, wl.f32)))
+    result = wl.div(acc, wl.max(total, wl.constant(1.0, wl.f32)))
     out_mask = wl.mem_mask(starts=(0, 0), limits=(1, D), shape=(BM, D))
     wl.store(O, wl.cast(result, wl.f16), starts=(b, h, 0, 0), mask=out_mask)
 
@@ -181,8 +172,11 @@ def run(argv=None):
         merge = compile_kernel(FlashDecodeMerge, **options)
         return split, merge
 
+    params = (f"op=Flash-Decoding, B={batch}, H={H}, S_q=1, D={D}, dtype=fp16, causal=True, "
+              f"BM={BM}, BN={BN}, split_size={SPLIT}, BP={BP}, cache_capacity={capacity}")
     if args.stage == "compile":
         split, merge = build("llvm")
+        print(f"{params}, initial_kv_len={cache_len}, decode_steps={args.decode_steps}")
         print(f"split LLVM IR={split.llvm_ir}\nmerge LLVM IR={merge.llvm_ir}")
         return split.llvm_ir, merge.llvm_ir
 
@@ -255,7 +249,8 @@ def run(argv=None):
             reference = timing_summary(baseline_ms)["median"]
             print(f"step={step + 1}, batch={batch}, kv_len={cache_len}, cache_capacity={capacity}, "
                   f"splits={wl.cdiv(cache_len, SPLIT)}, maxerror={maxerror:.8g}")
-            print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f} (median)")
+            print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f} (median),  speedup={reference / ours}, "
+                  f"step={step + 1}, S_kv={cache_len}, {params}")
             print("==== Pass =====" if passed else "==== Fail =====")
             if not passed:
                 raise RuntimeError(f"Flash-Decoding differs from FlashAttention at step {step + 1}")

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise weftc's IO specialization and physical LDS retry on dynamic GEMM."""
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -15,7 +16,11 @@ from analyze_attention_codegen import llvm_report
 def build(directory, budget):
     kernel = runpy.run_path(str(ROOT / 'Weft/python/examples/gemm_dyn_shape.py'))['Gemm']
     kernel.options['shm_max_budget'] = budget
-    compiled = compile_kernel(kernel, output_dir=directory, stage='llvm')
+    config = json.loads((ROOT / 'Weft/python/examples/gemm.pipeline.json').read_text())
+    config['options'].update({'dump-weft-passes': 1, 'dump-llvm-passes': 0})
+    pipeline = Path(directory) / 'pipeline.json'
+    pipeline.write_text(json.dumps(config))
+    compiled = compile_kernel(kernel, output_dir=directory, stage='llvm', pipeline=pipeline)
     log = (compiled.directory / 'block-to-llvm.log').read_text()
     assert log.count('Masked loop tails: 1 iterations peeled') == 1
     assert 'pipeline-loops-versioned=1' in log and 'weft.full_tile_pipeline' in log

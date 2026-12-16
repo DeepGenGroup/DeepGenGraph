@@ -57,8 +57,9 @@ class BlockGraphTests(unittest.TestCase):
         self.assertEqual(graph.values[mask.outputs[0]].storage, "register")
 
     def test_unknown_loop_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "affine_for"):
-            extract(SOURCE, loop_line=90)
+        for line in (72, 90):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "affine_for"):
+                extract(SOURCE, loop_line=line)
 
     def test_default_attention_schedule(self):
         options = Options(time_limit=15, workers=8)

@@ -29,13 +29,14 @@ using namespace mlir;
 
 namespace {
 // Consume storage declarations without allocating or assigning slots.
-static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
+static void planSharedCopyStream(func::FuncOp kernel, Block &block, int64_t group) {
   using namespace weft;
   using namespace pipeline;
   for (Operation *owner = block.getParentOp(); owner; owner = owner->getParentOp())
     if (hasAnyScheduleAttr(owner)) return;
   SmallVector<AsyncCopyGmToShmOp> copies;
   for (Operation &op : block) {
+    if (staticGroup(&op) != group) continue;
     if (op.hasAttr(sharedPipelinePlanAttr)) return;
     auto storage = op.getAttrOfType<DenseI64ArrayAttr>(sharedBufferPlanAttr);
     if (!storage) continue;
@@ -73,7 +74,8 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
   }
   for (Operation *op = readiness.front(); op; op = op->getNextNode()) {
     if (hasAnyScheduleAttr(op) || op->getNumRegions() ||
-        (!allowed.contains(op) && !isPure(op))) return;
+        (!allowed.contains(op) && !isPure(op) &&
+         !(group >= 0 && readsPipelineOperands(op)))) return;
     if (op == last) break;
   }
   DominanceInfo dominance(kernel);
@@ -96,6 +98,11 @@ static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
         b.getDenseI64ArrayAttr({int64_t(i), int64_t(copies.size()), int64_t(i) - 1}));
   llvm::errs() << "AutoPipeline shared-copy plan: stages=" << copies.size()
                << ", issue=after-previous-ready, function=" << kernel.getSymName() << '\n';
+}
+
+static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
+  for (int64_t group : pipeline::streamGroups(block, pipeline::sharedBufferPlanAttr))
+    planSharedCopyStream(kernel, block, group);
 }
 
 // Block lazy rebasing introduces register-tile conditionals before this plan.

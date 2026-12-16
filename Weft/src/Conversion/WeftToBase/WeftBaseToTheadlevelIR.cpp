@@ -4882,7 +4882,6 @@ public:
     // Select synchronous copies first: hybrid selection needs adjacent pairs.
     // Then delay readiness while logical tile consumers are still explicit.
     sinkWaitBufferReady(kernel);
-    llvm::outs() << "----- after insertConvertLayoutOps:\n" << kernel << "\n"; llvm::outs().flush();
 
     // 未 tiled 的目标 Weft op 必须被转换；其他 op 动态合法。
     // 因此 pattern 返回 failure 不等于默默保留原计算：若没有其他合法改写，

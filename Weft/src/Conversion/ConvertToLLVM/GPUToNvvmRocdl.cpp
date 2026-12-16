@@ -49,6 +49,7 @@ struct AmendAllocaOpAddrSpace : public OpRewritePattern<memref::AllocaOp> {
 
 struct AmendAllocaOpAddrSpacePass : public PassWrapper<AmendAllocaOpAddrSpacePass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AmendAllocaOpAddrSpacePass)
+  StringRef getArgument() const final { return "weft-amend-alloca-addr-space"; }
 
   AmendAllocaOpAddrSpacePass(Target target) : target(target) {}
   void runOnOperation() override {
@@ -675,6 +676,7 @@ struct NativeExp2Lowering : ConvertOpToLLVMPattern<math::Exp2Op> {
 // 将上述重写加到这个pass中
 struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GPUToROCDLOrNVVMPass)
+  StringRef getArgument() const final { return "weft-gpu-to-rocdl-or-nvvm"; }
 
   explicit GPUToROCDLOrNVVMPass(Target target_, unsigned indexBitwidth_, bool nativeExp2_) :
       target(target_), indexBitwidth(indexBitwidth_), nativeExp2(nativeExp2_) {};
@@ -749,6 +751,7 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
 // LLVMFunc 添加 nvvm.kernel 和 nvvm.maxnid 属性给func
 struct LLVMFuncOpAddGPUAttrPass : public PassWrapper<LLVMFuncOpAddGPUAttrPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LLVMFuncOpAddGPUAttrPass)
+  StringRef getArgument() const final { return "weft-llvm-func-add-gpu-attr"; }
   explicit LLVMFuncOpAddGPUAttrPass(Target target_) : target(target_) {};
   private:
     Target target;

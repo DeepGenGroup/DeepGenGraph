@@ -5,6 +5,7 @@ Checks dynamic full/tail splitting, M/N edges, unaligned pitches and pipeline
 ring wraps. The LLVM model checks arithmetic/addresses, not hardware timing.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -69,8 +70,13 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix='dynamic-gemm-pipeline-') as directory:
         env = dict(os.environ, PYTHONPATH=str(ROOT / 'Weft/python'))
+        # The schedule and alignment assertions above inspect intermediate MLIR.
+        config = json.loads((ROOT / 'Weft/python/examples/gemm.pipeline.json').read_text())
+        config['options'].update({'dump-weft-passes': 1, 'dump-llvm-passes': 0})
+        pipeline = Path(directory) / 'pipeline.json'
+        pipeline.write_text(json.dumps(config))
         subprocess.run(['python3', str(ROOT / 'Weft/python/examples/gemm_dyn_shape.py'),
-                        '--stage', 'compile', '--output-dir', directory],
+                        '--stage', 'compile', '--output-dir', directory, '--pipeline', str(pipeline)],
                        env=env, check=True, capture_output=True, text=True, timeout=240)
         check(next(Path(directory).glob('Gemm-*')))
 

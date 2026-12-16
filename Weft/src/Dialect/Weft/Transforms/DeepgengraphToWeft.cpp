@@ -1680,7 +1680,6 @@ public:
       p2.add<ArithSingleElementTensorConversionPattern>(tc,ctx);
       applyPartialConversion(op, t2, std::move(p2));
       
-      llvm::outs() << " ---- before AffineForEmptyInitsAndYieldPattern :\n" << getOperation() << "\n"; llvm::outs().flush();
       // stage 4 : 删除 affineFor 的 initArgs 和 yield
       ConversionTarget t3(*ctx);
       t3.addDynamicallyLegalOp<affine::AffineForOp>([](affine::AffineForOp op){
@@ -1692,7 +1691,6 @@ public:
       applyPartialConversion(op, t3, std::move(p3));
       // 改为在Pass中分析，直接给op setattr。在pattern使用前
     }
-    llvm::outs() << " ---- after lower memref Op :\n" << getOperation() << "\n"; llvm::outs().flush();
 
     // ========== 2. lower calcuate op
     {

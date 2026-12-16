@@ -60,34 +60,28 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
     causal_offset = kvLen - qLen
 
     acc_init = wl.zeros((BM, BD), wl.f32)
-    l_init = wl.zeros((BM, 1), wl.f32)
+    acc = (acc_init, acc_init, acc_init, acc_init)
+    l = wl.zeros((BM, 1), wl.f32)
     # 右下对齐可能产生全遮蔽行；有限初值避免 -inf - (-inf)。
     max_init = wl.constant(-3.4028234663852886e38, wl.f32)
-    m_init = wl.full((BM, 1), max_init, wl.f32)
+    m = wl.full((BM, 1), max_init, wl.f32)
 
     # Q 在 KV 主循环外加载。每次只暂存 [BM, BD]，随即保存为寄存器
-    # tile；四份 Q 的长期状态不占四份 shared。static_range 在编译时展开。
+    # tile；四份 Q 的长期状态不占四份 shared。D 分片次数固定，DSL 自动展开。
     q_parts = ()
-    for part in wl.static_range(SPLIT_D):
-        d0 = part * BD
-        q_mask = wl.mem_mask(starts=(q0, d0), limits=(qLen, D), shape=(BM, BD))
+    for part in wl.PipelinedFor(SPLIT_D):
+        q_d0 = part * BD
+        q_mask = wl.mem_mask(starts=(q0, q_d0), limits=(qLen, D), shape=(BM, BD))
         partial_q = wl.load(
-            Q, starts=(bz, by, q0, d0), shape=(BM, BD),
+            Q, starts=(bz, by, q0, q_d0), shape=(BM, BD),
             mask=q_mask, other=zero_half,
         )
         q_parts = q_parts + (wl.to_register(wl.mul(partial_q, scale)),)
 
-    # 四个输出列块各自携带 FP32 状态，共用同一份在线 softmax 状态。
-    # 上界 <= 0 的块不读 KV，直接写零。
-    with wl.affine_for(
-        0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN,
-        # 直接使用分片流水，省去外层 pipeline_hint 触发的整轮双缓冲尝试和超预算回退。
-        iter_args=(acc_init, acc_init, acc_init, acc_init, l_init, m_init),
-    ) as loop:
-        kv0 = loop.iv
-        acc0, acc1, acc2, acc3, l, m = loop.iter_args
+    # acc、l、m 自动跨 KV 迭代传递。仅对两个 D 分片循环请求双缓冲。
+    for kv0 in wl.PipelinedFor(0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN):
         scores = wl.zeros((BM, BN), wl.f32)
-        for part in wl.static_range(SPLIT_D):
+        for part in wl.PipelinedFor(SPLIT_D, num_stages=2):
             d0 = part * BD
             k_mask = wl.mem_mask(starts=(d0, kv0), limits=(D, kvLen), shape=(BD, BN))
             # K 的逻辑布局为 BHDS；d0 是 D 轴偏移，kv0 不随 part 改变。
@@ -106,15 +100,15 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
         )
         scores = wl.add(scores, bias)
         p, l_new, m_new, acc0_scaled = wl.online_softmax(
-            scores, l, m, acc0, axis=1, exp_mode="exp2-v1"
+            scores, l, m, acc[0], axis=1, exp_mode="exp2-v1"
         )
         alpha = wl.exp2(wl.sub(m, m_new))
-        acc_scaled = (acc0_scaled, wl.mul(acc1, alpha),
-                      wl.mul(acc2, alpha), wl.mul(acc3, alpha))
+        acc_scaled = (acc0_scaled, wl.mul(acc[1], alpha),
+                      wl.mul(acc[2], alpha), wl.mul(acc[3], alpha))
         p_half = wl.cast(p, wl.f16)
 
         acc_new = ()
-        for part in wl.static_range(SPLIT_D):
+        for part in wl.PipelinedFor(SPLIT_D, num_stages=2):
             d0 = part * BD
             v_mask = wl.mem_mask(starts=(kv0, d0), limits=(kvLen, D), shape=(BN, BD))
             partial_v = wl.load(
@@ -123,16 +117,16 @@ def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
             )
             pv = wl.gemm(p_half, partial_v, wl.zeros((BM, BD), wl.f32))
             acc_new = acc_new + (wl.add(acc_scaled[part], pv),)
-        wl.yield_(acc_new[0], acc_new[1], acc_new[2], acc_new[3], l_new, m_new)
+        acc, l, m = acc_new, l_new, m_new
 
     # 空行/零次循环的 acc 和 l 都为零；非空行至少有一个 exp2(0)=1。
-    denominator = wl.max(loop.results[4], wl.constant(1.0, wl.f32))
+    denominator = wl.max(l, wl.constant(1.0, wl.f32))
     # 先归一化所有分块，让相邻的写回共用一次 Q 行边界判断。
     outputs = ()
-    for part in wl.static_range(SPLIT_D):
-        result = wl.div(loop.results[part], denominator)
+    for part in wl.PipelinedFor(SPLIT_D):
+        result = wl.div(acc[part], denominator)
         outputs = outputs + (wl.cast(result, wl.f16),)
-    for part in wl.static_range(SPLIT_D):
+    for part in wl.PipelinedFor(SPLIT_D):
         d0 = part * BD
         o_mask = wl.mem_mask(starts=(q0, d0), limits=(qLen, D), shape=(BM, BD))
         wl.store(
@@ -198,7 +192,10 @@ def run(argv=None):
     result = invoke(q, k, v, o, qlen, kvlen)
     # llvm_path = Attn_p2[dict(stage="compile")]()
     # o = Attn_p2[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen)
+    params = (f"op=MHA-tileD, B={B}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
+              f"dtype=fp16, causal=True, BM={BM}, BN={BN}, split_d={SPLIT_D}, BD={BD}")
     if stage == "compile":
+        print(params)
         print(f"LLVM IR 路径={result}")
         return result
     o = result
@@ -238,7 +235,7 @@ def run(argv=None):
                   f"p90={stats['p90']:.6f}, max={stats['max']:.6f}")
         ours, reference = ours_stats["median"], baseline_stats["median"]
         acc = reference / ours if ours > 0 else None
-        print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}")
+        print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}, {params}")
         if not passed:
             raise RuntimeError("Attention result differs from FlashAttention")
     return result

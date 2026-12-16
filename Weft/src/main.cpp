@@ -379,9 +379,32 @@ void attachLLVMDebugScopes(ModuleOp module, StringRef inputFilename) {
   });
 }
 
-// --dump-llvm-passes=1: print the module after each LLVM-level optimization, using
-// the same marker format as the MLIR stages so script/annotate_lowering_log.py can
-// diff consecutive stages.
+// Some project passes predate the weft- prefix. Match their pipeline arguments
+// too, without dumping generic MLIR cleanups such as CSE and canonicalize.
+bool isWeftPass(Pass *pass) {
+  static constexpr StringLiteral legacyPasses[] = {
+      "deepgengraph-simplify", "add-kernel-arg-info", "add-tensor-memspace",
+      "add-memspace", "normalize-attention-k-layout", "fuse-fragment-accumulator",
+      "convert-fragment-to-thread", "finalize-thread-tiling", "thread-ir-legalize",
+      "ir-deep-optimize"};
+  StringRef arg = pass->getArgument();
+  return arg.contains("weft") || llvm::is_contained(legacyPasses, arg);
+}
+
+struct WeftIRPrinterConfig final : PassManager::IRPrinterConfig {
+  WeftIRPrinterConfig() : IRPrinterConfig(/*printModuleScope=*/true) {}
+
+  void printAfterIfEnabled(Pass *pass, Operation *, PrintCallbackFn print) override {
+    if (!isWeftPass(pass))
+      return;
+    // stderr is unbuffered. Emit each MLIR dump in one write while keeping
+    // its order relative to diagnostics from the next pass.
+    llvm::buffer_ostream buffer(llvm::errs());
+    print(buffer);
+  }
+};
+
+// LLVM IR dumping is independent of the MLIR pass instrumentation.
 void dumpLLVMPass(llvm::Module &module, bool enabled, llvm::StringRef name) {
   if (!enabled) return;
   llvm::outs() << "\n---- after llvm " << name << " -----\n";
@@ -630,6 +653,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   float lazyBaseThreshold = 8.0f;
   bool simplifyBoundedAffine = true, hoistLDSBases = true, hoistLaneShuffles = true;
   bool elideBackedgeBarrier = true;
+  bool dumpWeftPasses = false;
   bool dumpLLVMPasses = false;
   bool optimizeLLVM = true;
   StringRef llvmCleanup = "both";
@@ -920,12 +944,15 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
        : pair.first == "--hoist-lds-bases" ? hoistLDSBases
        : pair.first == "--hoist-lane-shuffles" ? hoistLaneShuffles
                                                : elideBackedgeBarrier) = pair.second == "1";
-    } else if (option.consume_front("--dump-llvm-passes=")) {
-      if (option != "0" && option != "1") {
-        llvm::errs() << "dump-llvm-passes must be 0 or 1\n";
+    } else if (option.starts_with("--dump-weft-passes=") ||
+               option.starts_with("--dump-llvm-passes=")) {
+      auto [name, value] = option.split('=');
+      if (value != "0" && value != "1") {
+        llvm::errs() << name << " must be 0 or 1\n";
         return 1;
       }
-      dumpLLVMPasses = option == "1";
+      (name == "--dump-weft-passes" ? dumpWeftPasses : dumpLLVMPasses) =
+          value == "1";
     } else if (option.starts_with("--")) {
       llvm::errs() << "unknown option: " << option << "\n";
       return 1;
@@ -1121,7 +1148,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   mlir::registerNVVMDialectTranslation(registry);
   mlir::registerROCDLDialectTranslation(registry);
   mlir::weft::registerWeftLLVMTranslation(registry);
-  auto ctx = std::make_unique<mlir::MLIRContext>(registry);
+  // Fragment tiling uses shared layout state across functions. Module-scope
+  // IR printing also requires serial execution of nested function passes.
+  auto ctx = std::make_unique<MLIRContext>(registry, MLIRContext::Threading::DISABLED);
 
   // 首先，注册需要的 dialect
   ctx->loadDialect<
@@ -1205,39 +1234,22 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     llvm::errs() << "attention tiles require two QK/VO hints\n";
     return 1;
   }
-  // 简单的输出，在 debug 的时候常用
   analyze::PointerTracer::getPointerInfo(*src);
-  src->dump();
-  mlir::PassManager pm(ctx.get());
+  auto pm = PassManager::on<ModuleOp>(ctx.get());
+  if (dumpWeftPasses)
+    pm.enableIRPrinting(std::make_unique<WeftIRPrinterConfig>());
 
-  auto AddPass = [&](std::unique_ptr<Pass> pass){
-    // Use a fresh manager for each new pass instance. clear() retains the
-    // initialization key: reusing a pass allocation address can otherwise
-    // skip initialize(), leaving the new canonicalizer's pattern set null.
-    mlir::PassManager pm(ctx.get());
-    pm.addPass(std::move(pass));
-    if(failed(pm.run(src->getOperation()))) {
-      std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
-    }
-    pm.clear();
-  };
-
-  auto AddFuncPass = [&](std::unique_ptr<Pass> pass){
-    PassManager pm(ctx.get());
-    pm.addNestedPass<func::FuncOp>(std::move(pass));
-    if(failed(pm.run(src->getOperation()))) {
-      std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
-    }
-    pm.clear();
-  };
-
-  auto AddKernelPass = [&](std::unique_ptr<Pass> pass){
-    PassManager pm(ctx.get());
-    pm.addNestedPass<weft::KernelOp>(std::move(pass));
-    if(failed(pm.run(src->getOperation()))) {
-      std::exit(EXIT_FAILURE); // Never continue after a rejected layout in release builds.
-    }
-    pm.clear();
+  // Run a batch only when the driver needs its resulting IR. Build the next
+  // batch while the previous passes are still alive: MLIR caches initialization
+  // by pass address, so clearing first can skip initialization on a retry.
+  OpPassManager passes(ModuleOp::getOperationName());
+  auto runPending = [&]() -> LogicalResult {
+    if (passes.empty())
+      return success();
+    OpPassManager &active = pm;
+    std::swap(active, passes);
+    passes.clear();
+    return pm.run(*src);
   };
 
   bool hasWeftGraph = false;
@@ -1255,35 +1267,22 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   bool newGraphInput = inputIR == "weft.graph_ir" && !hasLegacyGraph;
   if (newGraphInput) {
-    AddPass(mlir::createCSEPass());
-    AddPass(weft::createLowerWeftGraphPass());
+    passes.addPass(mlir::createCSEPass());
+    passes.addPass(weft::createLowerWeftGraphPass());
   } else if (inputIR == "weft.graph_ir") {
-    pm.addNestedPass<deepgengraph::KernelOp>(weft::createDeepgenGraphSimplifyPass());
-    pm.addPass(weft::createAddKernelargPermuteInfoPass());
-    if (failed(pm.run(src->getOperation()))) return 1;
-    pm.clear();
-
-    llvm::outs() << "\n---------- after simplifyPass ---------\n"; llvm::outs().flush();src->dump();
-    pm.addNestedPass<deepgengraph::KernelOp>(weft::createConvertScfForOpPass());
-    if (failed(pm.run(src->getOperation())))
-      return 1;
-    pm.clear();
-    pm.addNestedPass<deepgengraph::KernelOp>(weft::createMemspaceAnalyzePass());
-    if (failed(pm.run(src->getOperation()))) return 1;
-    llvm::outs() << "\n---------- after scfForConversion ---------\n"; llvm::outs().flush();src->dump();
-
-    AddPass(weft::createConvertKernelOpToWeftPass());
-    llvm::outs() << "\n---------- after createConvertKernelOpToWeftPass ---------\n"; llvm::outs().flush();src->dump();
-
-    AddKernelPass(weft::createConvertMemAndCalcOpPass());
-    AddPass(mlir::createReconcileUnrealizedCastsPass());
-    llvm::outs() << "\n---------- after createConvertMemAndCalcOpPass ---------\n"; llvm::outs().flush();src->dump();
-
-    AddKernelPass(weft::createWeftFuseBlockOpsPass());
-    llvm::outs() << "\n---------- after createWeftFuseBlockOpsPass ---------\n"; llvm::outs().flush();src->dump();
-
-    AddPass(weft::createConvertWeftToBasePass());
+    passes.addNestedPass<deepgengraph::KernelOp>(weft::createDeepgenGraphSimplifyPass());
+    passes.addPass(weft::createAddKernelargPermuteInfoPass());
+    passes.addNestedPass<deepgengraph::KernelOp>(weft::createConvertScfForOpPass());
+    passes.addNestedPass<deepgengraph::KernelOp>(weft::createMemspaceAnalyzePass());
+    passes.addPass(weft::createConvertKernelOpToWeftPass());
+    passes.addNestedPass<weft::KernelOp>(weft::createConvertMemAndCalcOpPass());
+    passes.addPass(mlir::createReconcileUnrealizedCastsPass());
+    passes.addNestedPass<weft::KernelOp>(weft::createWeftFuseBlockOpsPass());
+    passes.addPass(weft::createConvertWeftToBasePass());
   }
+
+  if (failed(runPending()))
+    return 1;
 
   // Graph argument layouts are materialized during graph-to-block lowering.
   if (dmaExport == "asm128" && dynamicDMABytesPerSeq.empty() && inputIR == "weft.graph_ir") {
@@ -1313,9 +1312,6 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     if (qkSimplifyLoop)
       function->setAttr("weft.qk_simplify_loop", qkSimplifyLoop);
   });
-  if (inputIR == "weft.graph_ir") {
-    llvm::outs() << "\n---------- after graph-to-block lowering ---------\n"; llvm::outs().flush();src->dump();
-  }
   if (emitBlockIR) {
     std::error_code error;
     llvm::raw_fd_ostream out(outputPath, error);
@@ -1341,12 +1337,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
                 (mathMode != "strict" ? "true" : "false"),
             [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
       return failure();
-    AddFuncPass(std::move(pass));
+    passes.addNestedPass<func::FuncOp>(std::move(pass));
     return success();
   };
   if (failed(fuseBlockAccumulators())) return 1;
-  llvm::outs() << "\n---------- after pre-tiling weft-op-fuse ---------\n";
-  llvm::outs().flush(); src->dump();
 
   // Tile before layout/DMA planning so allocation sizes and all their producer
   // accesses describe the selected physical staging granularity. CLI axes
@@ -1384,30 +1378,23 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
           " allow-reassociation=" + (mathMode != "strict" ? "true" : "false"),
           [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
     return 1;
-  AddFuncPass(std::move(attentionTiling));
-  if (isPipelineSched && failed(annotateAttentionSeqLenPipeline(*src)))
+  passes.addNestedPass<func::FuncOp>(std::move(attentionTiling));
+  if (isPipelineSched &&
+      (failed(runPending()) || failed(annotateAttentionSeqLenPipeline(*src))))
     return 1;
-  llvm::outs() << "\n---------- after weft-tile-attention ---------\n";
-  llvm::outs().flush(); src->dump();
 
   // Retain a second attempt for opportunities exposed by block tiling.
   if (failed(fuseBlockAccumulators())) return 1;
-  llvm::outs() << "\n---------- after weft-op-fuse ---------\n";
-  llvm::outs().flush(); src->dump();
 
   if (blockCompute && lazySoftmaxBase && !cpsat.enabled() && mathMode != "strict") {
-    AddFuncPass(weft::createBlockLazySoftmaxBasePass(lazyBaseThreshold));
-    llvm::outs() << "\n---------- after weft-block-lazy-softmax-base ---------\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createBlockLazySoftmaxBasePass(lazyBaseThreshold));
   }
 
   // Lazy rebasing must see the original QK + mask epilogue first. Keep the
   // existing uniform/fusion switches; later stages cover unmatched patterns.
   if (blockCompute && maskAddBypass == "approx" && uniformMasks &&
       (fuseMaskAdd || causalMask == "finite")) {
-    AddFuncPass(weft::createBlockMaskAddBypassPass());
-    llvm::outs() << "\n---------- after weft-block-mask-add-bypass ---------\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createBlockMaskAddBypassPass());
   }
 
   // Resolve complete IO tiles and isolate checked tails while launch/loop
@@ -1415,7 +1402,11 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // Peel after lazy rebasing: the tail must carry the same O/l/m state and
   // retain the rebasing decisions of the original recurrence.
   if (!cpsat.enabled() && !isPipelineSched)
-    AddFuncPass(weft::createPeelMaskedLoopTailsPass());
+    passes.addNestedPass<func::FuncOp>(weft::createPeelMaskedLoopTailsPass());
+
+  // The budget rollback snapshot must include the peeled loops.
+  if (failed(runPending()))
+    return 1;
 
   // Preserve logical block-id bounds through invariant input retention and
   // bounded affine simplification. Partial dispatch groups introduce min/div/
@@ -1427,9 +1418,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     auto reorder = weft::createReorderWorkgroupsPass();
     if (failed(reorder->initializeOptions(workgroupOptions, [&](const llvm::Twine &m) {
           llvm::errs() << m << '\n'; return failure(); }))) return failure();
-    AddFuncPass(std::move(reorder));
-    llvm::outs() << "\n---------- after reorder-workgroups ---------\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(std::move(reorder));
     return success();
   };
 
@@ -1437,190 +1426,152 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // On retry the hints are stripped from that snapshot, so the entire path
   // from IO guards through physical LDS reuse matches an unhinted compilation.
   auto lowerSharedCandidate = [&](bool allowOptionalSchedules) -> LogicalResult {
-  auto specializeIO = weft::createSpecializeBlockIOPass();
-  if (failed(specializeIO->initializeOptions(
-          std::string("bypass-zero-score-add=") +
-              (blockCompute && maskAddBypass == "approx" ? "true" : "false"),
-          [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
-    return failure();
-  AddFuncPass(std::move(specializeIO));
-  llvm::outs() << "\n---------- after weft-specialize-block-io ---------\n";
-  llvm::outs().flush(); src->dump();
+    auto specializeIO = weft::createSpecializeBlockIOPass();
+    if (failed(specializeIO->initializeOptions(
+            std::string("bypass-zero-score-add=") +
+                (blockCompute && maskAddBypass == "approx" ? "true" : "false"),
+            [](const llvm::Twine &m) { llvm::errs() << m << '\n'; return failure(); })))
+      return failure();
+    passes.addNestedPass<func::FuncOp>(std::move(specializeIO));
 
-  if (!deferWorkgroupReorder && failed(reorderWorkgroups())) return failure();
-  // Block input types already define the launch ABI, including K's logical
-  // transpose; frontend layout/permutation metadata is not needed there.
-  // Only older graph fixtures leave launch storage unspecified.
-  auto attentionWithLayout = src->lookupSymbol<func::FuncOp>("Attn_p2");
-  if (inputIR == "weft.graph_ir" && !newGraphInput &&
-      (!attentionWithLayout || !attentionWithLayout->hasAttr("weft.arg_layouts"))) {
-    AddPass(weft::createNormalizeAttentionKLayoutPass());
-    llvm::outs() << "\n---------- after createNormalizeAttentionKLayoutPass ---------\n";
-    llvm::outs().flush(); src->dump();
-  }
-  if (copyMode != "legacy") {
-    auto promote = weft::createPromoteGlobalToSharedAsyncPass();
-    if (const char *alignment = std::getenv("WEFT_GM_TO_SHM_ALIGNMENT")) {
-      if (failed(promote->initializeOptions(
-              std::string("assume-alignment=") + alignment,
-              [](const llvm::Twine &message) { llvm::errs() << message << "\n"; return failure(); })))
+    if (!deferWorkgroupReorder && failed(reorderWorkgroups())) return failure();
+    // Block input types already define the launch ABI, including K's logical
+    // transpose; frontend layout/permutation metadata is not needed there.
+    // Only older graph fixtures leave launch storage unspecified.
+    if (inputIR == "weft.graph_ir" && !newGraphInput) {
+      if (failed(runPending())) return failure();
+      auto kernel = src->lookupSymbol<func::FuncOp>("Attn_p2");
+      if (!kernel || !kernel->hasAttr("weft.arg_layouts"))
+        passes.addPass(weft::createNormalizeAttentionKLayoutPass());
+    }
+    if (copyMode != "legacy") {
+      auto promote = weft::createPromoteGlobalToSharedAsyncPass();
+      if (const char *alignment = std::getenv("WEFT_GM_TO_SHM_ALIGNMENT")) {
+        if (failed(promote->initializeOptions(
+                std::string("assume-alignment=") + alignment,
+                [](const llvm::Twine &message) { llvm::errs() << message << "\n"; return failure(); })))
+          return failure();
+      }
+      passes.addNestedPass<func::FuncOp>(std::move(promote));
+    }
+
+    // A hint is the opt-in switch, independently of the older manual schedule.
+    if (!cpsat.enabled()) {
+      if (vDoubleBuffer || crossBNK0) {
+        passes.addNestedPass<func::FuncOp>(mlir::pipeline::createPreparePipelinePass());
+      }
+      // Full-tile IO guards for invariant operands belong in the preheader.
+      // Expose their register-valued computations before planning K/V streams.
+      if (retainFragmentWords && !isPipelineSched)
+        passes.addNestedPass<func::FuncOp>(
+            weft::createHoistInvariantBlockInputsPass(retainFragmentWords));
+    }
+    if (allowOptionalSchedules && !cpsat.enabled() && blockScheduling) {
+      auto storage = mlir::pipeline::createMultiVersionBufferPass();
+      if (failed(storage->initializeOptions(
+              std::string("slots=") + std::to_string(autoPipelineSlots) +
+                  " double-buffer=" + (vDoubleBuffer ? "true" : "false") +
+                  " cross-iteration=" + (crossBNK0 ? "true" : "false"),
+              [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
         return failure();
+      passes.addNestedPass<func::FuncOp>(std::move(storage));
+      auto autoPipeline = mlir::pipeline::createAutoPipelinePass();
+      if (failed(autoPipeline->initializeOptions(
+              std::string("double-buffer=") + (vDoubleBuffer ? "true" : "false") +
+                  " cross-iteration=" + (crossBNK0 ? "true" : "false") +
+                  " prefetch-distance=" + std::to_string(autoPipelineDistance),
+              [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
+        return failure();
+      passes.addNestedPass<func::FuncOp>(std::move(autoPipeline));
     }
-    AddFuncPass(std::move(promote));
-    llvm::outs() << "\n---------- after promote-gm-to-shm-async ---------\n";
-    llvm::outs().flush(); src->dump();
-  }
 
-  // A hint is the opt-in switch, independently of the older manual schedule.
-  if (!cpsat.enabled()) {
-    PassManager pipelinePM(ctx.get());
-    if (vDoubleBuffer || crossBNK0) {
-      pipelinePM.addNestedPass<func::FuncOp>(mlir::pipeline::createPreparePipelinePass());
-      if (failed(pipelinePM.run(*src))) return failure();
-      pipelinePM.clear();
-      llvm::outs() << "\n---------- after weft-prepare-pipeline ---------\n";
-      llvm::outs().flush(); src->dump();
+    if (!ablateBlockMemory)
+      passes.addNestedPass<func::FuncOp>(weft::createPromoteGemmMatrixLoadsPass(wmmaLayout.str()));
+    passes.addPass(mlir::createCSEPass());
+
+    // 软流水 / software pipelining：把带 `pipeline.stage`/`pipeline.order` 的
+    // affine.for 重写成 prologue / steady / epilogue 三级流水（FA3 风格）。
+    // 没有标注的循环原样保留：pass 直接返回，不动 IR。
+    if (isPipelineSched) {
+      passes.addNestedPass<func::FuncOp>(mlir::pipeline::createPipelineSchedulePass());
     }
-    // Full-tile IO guards for invariant operands belong in the preheader.
-    // Expose their register-valued computations before planning K/V streams.
-    if (retainFragmentWords && !isPipelineSched)
-      pipelinePM.addNestedPass<func::FuncOp>(
-          weft::createHoistInvariantBlockInputsPass(retainFragmentWords));
-    if (failed(pipelinePM.run(*src))) return failure();
-  }
-  if (allowOptionalSchedules && !cpsat.enabled() && blockScheduling) {
-    PassManager pipelinePM(ctx.get());
-    auto storage = mlir::pipeline::createMultiVersionBufferPass();
-    if (failed(storage->initializeOptions(
-            std::string("slots=") + std::to_string(autoPipelineSlots) +
-                " double-buffer=" + (vDoubleBuffer ? "true" : "false") +
-                " cross-iteration=" + (crossBNK0 ? "true" : "false"),
+
+    if (copyMode == "sync")
+      passes.addNestedPass<func::FuncOp>(weft::createLowerWeftAsyncToSyncPass());
+    auto tiling = mlir::weft::createConvertWeftBaseToFragmentIRPass();
+    std::string tilingOptions = std::string("pack-shared-operands=") +
+        (packSharedEnabled ? "true" : "false") + " wmma-layout=" + wmmaLayout.str();
+    if (ablateBlockMemory) tilingOptions += " matrix-loads=false";
+    tilingOptions += std::string(" uniform-masks=") + (uniformMasks ? "true" : "false");
+    tilingOptions += std::string(" fuse-mask-add=") + (fuseMaskAdd ? "true" : "false");
+    tilingOptions += " causal-mask=" + causalMask.str();
+    tilingOptions += std::string(" async-direct-only=") + (copyMode == "hybrid" ? "true" : "false");
+    tilingOptions += " dma-pack-mode=" + dmaPackMode.str() + swizzleOptions;
+    tilingOptions += dmaExport == "asm128" ? " dma-export-widths=4,8,16" : " dma-export-widths=4,16";
+    std::string candidateCopyConstraints = sharedCopyConstraints;
+    if (legacyDMAMode != "128") {
+      if (!candidateCopyConstraints.empty()) candidateCopyConstraints += ",";
+      candidateCopyConstraints += std::to_string(legacyDMAArgument) + ":8";
+      if (legacyDMAMode == "64-swizzle") candidateCopyConstraints += ":9:3";
+    }
+    if (!candidateCopyConstraints.empty())
+      tilingOptions += " shared-copy-constraints=" + candidateCopyConstraints;
+    if (failed(tiling->initializeOptions(
+            tilingOptions,
+            [&](const llvm::Twine &message) {
+              llvm::errs() << message << '\n';
+              return failure();
+            })))
+      return failure();
+    passes.addNestedPass<func::FuncOp>(std::move(tiling));
+
+    // Optimize typed fragment SSA before materializing register vectors/accesses.
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    // Explicit GEMM accumulators already seed MMA. Retain this optimization
+    // for remaining GEMM + Add (strict sums or block-level fusion fallbacks).
+    if (!isAblated("fragment-compute"))
+      passes.addNestedPass<func::FuncOp>(weft::createFuseFragmentAccumulatorPass());
+    weft::FragmentSchedulingOptions fragmentScheduling;
+    fragmentScheduling.heuristicScheduling = !cpsat.enabled() && fragmentSchedulingEnabled;
+    fragmentScheduling.simplifyLoopControl = simplifyLoopControl && fragmentSchedulingEnabled;
+    fragmentScheduling.retainFragmentWords = retainFragmentWords;
+    fragmentScheduling.ldsPrefetchDistance = kLDSPrefetch;
+    fragmentScheduling.ldsReductionPrefetchDistance = kTailPrefetch;
+    fragmentScheduling.deferLaneSum = fragmentSchedulingEnabled && deferLaneSum == "approx";
+    fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
+    weft::buildFragmentSchedulingPipeline(passes, fragmentScheduling);
+
+    // Schedule against fragment SHM reads/writes and task completion before
+    // lowering. Final packing/scheduling below recomputes physical lifetimes.
+    if (cpsat.enabled()) {
+      if (failed(runPending())) return failure();
+      cpsat.fragmentIR = true;
+      cpsat.unrollAll = true;
+      src->walk([](func::FuncOp f) {
+        f->setAttr("cpsat.preserve_schedule", UnitAttr::get(f.getContext()));
+      });
+      llvm::errs() << "CP-SAT owns Fragment scheduling: legacy reorder/prefetch/"
+                      "double-buffer/cross-iteration and LLVM scheduling disabled\n";
+      if (failed(pipeline::processScheduleJSON(*src, cpsat))) return failure();
+      if (cpsatStopAfter) return success();
+    }
+    passes.addNestedPass<func::FuncOp>(weft::createAnalyzeShmLivenessPass());
+    if (analyzeRegisterPressure)
+      passes.addNestedPass<func::FuncOp>(weft::createAnalyzeRegisterPressurePass("fragment"));
+    passes.addNestedPass<func::FuncOp>(mlir::weft::createConvertFragmentToThreadIRPass());
+    passes.addNestedPass<func::FuncOp>(mlir::weft::createFinalizeThreadTilingPass());
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    passes.addPass(mlir::createCSEPass());
+
+    auto sharedExecution = weft::createLowerWeftFragmentsPass();
+    if (failed(sharedExecution->initializeOptions(
+            std::string("double-buffer=") + (allowOptionalSchedules && vDoubleBuffer && !cpsat.enabled() ? "true" : "false") +
+                " cross-iteration=" + (allowOptionalSchedules && crossBNK0 && !cpsat.enabled() ? "true" : "false") +
+                " reschedule-async-copies=" + (fragmentSchedulingEnabled ? "true" : "false"),
             [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
       return failure();
-    pipelinePM.addNestedPass<func::FuncOp>(std::move(storage));
-    if (failed(pipelinePM.run(*src))) return failure();
-    pipelinePM.clear();
-    llvm::outs() << "\n---------- after weft-multiversion-buffer ---------\n";
-    llvm::outs().flush(); src->dump();
-    auto autoPipeline = mlir::pipeline::createAutoPipelinePass();
-    if (failed(autoPipeline->initializeOptions(
-            std::string("double-buffer=") + (vDoubleBuffer ? "true" : "false") +
-                " cross-iteration=" + (crossBNK0 ? "true" : "false") +
-                " prefetch-distance=" + std::to_string(autoPipelineDistance),
-            [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
-      return failure();
-    pipelinePM.addNestedPass<func::FuncOp>(std::move(autoPipeline));
-    if (failed(pipelinePM.run(*src)))
-      return failure();
-  }
-  llvm::outs() << "\n---------- after weft-auto-pipeline ---------\n";
-  llvm::outs().flush(); src->dump();
-
-  if (!ablateBlockMemory)
-    AddFuncPass(weft::createPromoteGemmMatrixLoadsPass(wmmaLayout.str()));
-  AddPass(mlir::createCSEPass());
-  llvm::outs() << "\n---------- after promote-gemm-matrix-loads ---------\n";
-  llvm::outs().flush(); src->dump();
-
-  // 软流水 / software pipelining：把带 `pipeline.stage`/`pipeline.order` 的
-  // affine.for 重写成 prologue / steady / epilogue 三级流水（FA3 风格）。
-  // 没有标注的循环原样保留：pass 直接返回，不动 IR。
-  if(isPipelineSched){
-    AddFuncPass(mlir::pipeline::createPipelineSchedulePass());
-    llvm::outs() << "\n---------- after weft-pipeline-schedule ---------\n"; llvm::outs().flush();src->dump();
-  }
-  
-
-  if (copyMode == "sync")
-    AddFuncPass(weft::createLowerWeftAsyncToSyncPass());
-  auto tiling = mlir::weft::createConvertWeftBaseToFragmentIRPass();
-  std::string tilingOptions = std::string("pack-shared-operands=") +
-      (packSharedEnabled ? "true" : "false") + " wmma-layout=" + wmmaLayout.str();
-  if (ablateBlockMemory) tilingOptions += " matrix-loads=false";
-  tilingOptions += std::string(" uniform-masks=") + (uniformMasks ? "true" : "false");
-  tilingOptions += std::string(" fuse-mask-add=") + (fuseMaskAdd ? "true" : "false");
-  tilingOptions += " causal-mask=" + causalMask.str();
-  tilingOptions += std::string(" async-direct-only=") + (copyMode == "hybrid" ? "true" : "false");
-  tilingOptions += " dma-pack-mode=" + dmaPackMode.str() + swizzleOptions;
-  tilingOptions += dmaExport == "asm128" ? " dma-export-widths=4,8,16" : " dma-export-widths=4,16";
-  std::string candidateCopyConstraints = sharedCopyConstraints;
-  if (legacyDMAMode != "128") {
-    if (!candidateCopyConstraints.empty()) candidateCopyConstraints += ",";
-    candidateCopyConstraints += std::to_string(legacyDMAArgument) + ":8";
-    if (legacyDMAMode == "64-swizzle") candidateCopyConstraints += ":9:3";
-  }
-  if (!candidateCopyConstraints.empty())
-    tilingOptions += " shared-copy-constraints=" + candidateCopyConstraints;
-  if (failed(tiling->initializeOptions(
-          tilingOptions,
-          [&](const llvm::Twine &message) {
-            llvm::errs() << message << '\n';
-            return failure();
-          })))
-    return failure();
-  AddFuncPass(std::move(tiling));
-  llvm::outs() << "\n---------- after convert-weftbase-to-fragment ---------\n"; llvm::outs().flush();src->dump();
-
-  // Optimize typed fragment SSA before materializing register vectors/accesses.
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  // Explicit GEMM accumulators already seed MMA. Retain this optimization
-  // for remaining GEMM + Add (strict sums or block-level fusion fallbacks).
-  if (!isAblated("fragment-compute"))
-    AddFuncPass(weft::createFuseFragmentAccumulatorPass());
-  llvm::outs() << "\n---- after fragment-level fuse-fragment-accumulator -----\n";
-  llvm::outs().flush(); src->dump();
-  weft::FragmentSchedulingOptions fragmentScheduling;
-  fragmentScheduling.heuristicScheduling = !cpsat.enabled() && fragmentSchedulingEnabled;
-  fragmentScheduling.simplifyLoopControl = simplifyLoopControl && fragmentSchedulingEnabled;
-  fragmentScheduling.retainFragmentWords = retainFragmentWords;
-  fragmentScheduling.ldsPrefetchDistance = kLDSPrefetch;
-  fragmentScheduling.ldsReductionPrefetchDistance = kTailPrefetch;
-  fragmentScheduling.deferLaneSum = fragmentSchedulingEnabled && deferLaneSum == "approx";
-  fragmentScheduling.waveSize = deferLaneSumOptions.waveSize;
-  PassManager fragmentPM(ctx.get());
-  weft::buildFragmentSchedulingPipeline(fragmentPM, fragmentScheduling);
-  if (failed(fragmentPM.run(src->getOperation()))) return failure();
-  llvm::outs() << "\n---- after weft-fragment-scheduling -----\n";
-  llvm::outs().flush(); src->dump();
-
-  // Schedule against fragment SHM reads/writes and task completion before
-  // lowering. Final packing/scheduling below recomputes physical lifetimes.
-  if (cpsat.enabled()) {
-    cpsat.fragmentIR = true;
-    cpsat.unrollAll = true;
-    src->walk([](func::FuncOp f) {
-      f->setAttr("cpsat.preserve_schedule", UnitAttr::get(f.getContext()));
-    });
-    llvm::errs() << "CP-SAT owns Fragment scheduling: legacy reorder/prefetch/"
-                    "double-buffer/cross-iteration and LLVM scheduling disabled\n";
-    if (failed(pipeline::processScheduleJSON(*src, cpsat))) return failure();
-    llvm::outs() << "\n---------- after cpsat-fragment-schedule ---------\n";
-    llvm::outs().flush(); src->dump();
-    if (cpsatStopAfter) return success();
-  }
-  AddFuncPass(weft::createAnalyzeShmLivenessPass());
-  llvm::outs() << "\n---- after fragment-level optimization -----\n";
-  llvm::outs().flush(); src->dump();
-  if (analyzeRegisterPressure)
-    AddFuncPass(weft::createAnalyzeRegisterPressurePass("fragment"));
-  AddFuncPass(mlir::weft::createConvertFragmentToThreadIRPass());
-  llvm::outs() << "\n---------- after convert-fragment-to-thread ---------\n";
-  llvm::outs().flush(); src->dump();
-  AddFuncPass(mlir::weft::createFinalizeThreadTilingPass());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  AddPass(mlir::createCSEPass());
-  llvm::outs() << "\n---------- after createFinalizeThreadTilingPass ---------\n";
-  llvm::outs().flush(); src->dump();
-
-  auto sharedExecution = weft::createLowerWeftFragmentsPass();
-  if (failed(sharedExecution->initializeOptions(
-          std::string("double-buffer=") + (allowOptionalSchedules && vDoubleBuffer && !cpsat.enabled() ? "true" : "false") +
-              " cross-iteration=" + (allowOptionalSchedules && crossBNK0 && !cpsat.enabled() ? "true" : "false") +
-              " reschedule-async-copies=" + (fragmentSchedulingEnabled ? "true" : "false"),
-          [](const llvm::Twine &message) { llvm::errs() << message << '\n'; return failure(); })))
-    return failure();
-  AddFuncPass(std::move(sharedExecution));
-    return success();
+    passes.addNestedPass<func::FuncOp>(std::move(sharedExecution));
+    return runPending();
   };
   if (cpsat.enabled()) {
     if (failed(lowerSharedCandidate(true))) return 1;
@@ -1630,79 +1581,71 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   // Preserve fragment scheduling opportunities, then hoist invariant storage
   // and address calculations after physical storage planning and unrolling.
-  AddFuncPass(mlir::bufferization::createBufferLoopHoistingPass());
-  AddFuncPass(mlir::affine::createAffineLoopInvariantCodeMotionPass());
-  AddFuncPass(mlir::affine::createAffineLoopNormalizePass(true));
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  AddPass(mlir::createCSEPass());
-  llvm::outs() << "\n---- after lower-weft-fragments -----\n";
-  llvm::outs().flush(); src->dump();
+  passes.addNestedPass<func::FuncOp>(mlir::bufferization::createBufferLoopHoistingPass());
+  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopInvariantCodeMotionPass());
+  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopNormalizePass(true));
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+  passes.addPass(mlir::createCSEPass());
 
-  #if 1
-  AddPass(weft::createThreadLevelIRLegalizePass());
-  AddPass(mlir::createLoopInvariantCodeMotionPass());
-  AddPass(mlir::createCSEPass());
-  llvm::outs() << "\n---- after threadIR legalize -----\n"; llvm::outs().flush(); src->dump();
+  passes.addPass(weft::createThreadLevelIRLegalizePass());
+  passes.addPass(mlir::createLoopInvariantCodeMotionPass());
+  passes.addPass(mlir::createCSEPass());
   // legalize 后， affineLoop ir形式优化
-  AddFuncPass(mlir::affine::createAffineLoopNormalizePass(true));
-  AddPass(mlir::createCSEPass());
+  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopNormalizePass(true));
+  passes.addPass(mlir::createCSEPass());
   // in loop alloc 操作提升
-  AddFuncPass(mlir::bufferization::createBufferLoopHoistingPass());
-  AddFuncPass(mlir::bufferization::createBufferHoistingPass());
-  AddPass(mlir::bufferization::createBufferDeallocationSimplificationPass());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  // mlir::affine::AffineVectorizeOptions opt;  opt.vectorSizes = {4};
-  // AddFuncPass(mlir::affine::createAffineVectorize(opt));
+  passes.addNestedPass<func::FuncOp>(mlir::bufferization::createBufferLoopHoistingPass());
+  passes.addNestedPass<func::FuncOp>(mlir::bufferization::createBufferHoistingPass());
+  passes.addPass(mlir::bufferization::createBufferDeallocationSimplificationPass());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   
-  if (!cpsat.enabled()) AddFuncPass( mlir::affine::createLoopFusionPass());
-  AddPass(mlir::createCSEPass());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
+  if (!cpsat.enabled()) passes.addNestedPass<func::FuncOp>(mlir::affine::createLoopFusionPass());
+  passes.addPass(mlir::createCSEPass());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   
-  AddPass(mlir::createCSEPass());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  AddFuncPass(mlir::affine::createAffineScalarReplacementPass());
+  passes.addPass(mlir::createCSEPass());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineScalarReplacementPass());
   auto optimize = weft::createIRDeepOptimizePass();
   if (failed(optimize->initializeOptions(
           threadScheduling && reorderEnabled && !cpsat.enabled() ? "reorder-after-unroll=true"
                                                                : "reorder-after-unroll=false",
           [](const llvm::Twine &message) { llvm::errs() << message << "\n"; return failure(); })))
     return 1;
-  AddFuncPass(std::move(optimize));
-  
-  llvm::outs() << "\n---- after createIRDeepOptimizePass -----\n"; llvm::outs().flush(); src->dump();
+  passes.addNestedPass<func::FuncOp>(std::move(optimize));
 
-  AddFuncPass(mlir::affine::createAffineLoopNormalizePass(true));
-  AddFuncPass(mlir::createMem2Reg());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-  llvm::outs() << "\n---- after affine-scalrep -----\n"; llvm::outs().flush(); src->dump();
+  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopNormalizePass(true));
+  passes.addNestedPass<func::FuncOp>(mlir::createMem2Reg());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
 
   // Loops are final and normalized here. Run before lowering so that the now
   // loop-invariant applies are hoisted by secondLowering's LICM.
   if (simplifyBoundedAffine) {
-    AddFuncPass(weft::createSimplifyBoundedAffinePass());
-    AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-    AddPass(mlir::createCSEPass());
-    llvm::outs() << "\n---- after weft-simplify-bounded-affine -----\n"; llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createSimplifyBoundedAffinePass());
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    passes.addPass(mlir::createCSEPass());
   }
 
   if (deferWorkgroupReorder && failed(reorderWorkgroups())) return 1;
   // Physical storage, slots and unrolling are final. Keep proven address anchors
   // and alignment in ThreadIR until their mechanical LLVM conversion.
   bool ranLDSAddressProof = false;
-  auto canonicalizeLDSAddresses = [&] {
+  auto canonicalizeLDSAddresses = [&]() -> LogicalResult {
     // A bounded anchor search or intervening cleanup can leave work for a
     // later sweep. Inspect the current IR at each consumer before skipping it.
-    if (ranLDSAddressProof && !weft::hasThreadLDSAddressCandidates(src->getOperation()))
-      return;
-    AddFuncPass(weft::createCanonicalizeThreadLDSAddressesPass());
+    if (ranLDSAddressProof) {
+      if (failed(runPending())) return failure();
+      if (!weft::hasThreadLDSAddressCandidates(src->getOperation()))
+        return success();
+    }
+    passes.addNestedPass<func::FuncOp>(weft::createCanonicalizeThreadLDSAddressesPass());
     ranLDSAddressProof = true;
+    return success();
   };
   if (canonicalizeLDS) {
-    canonicalizeLDSAddresses();
-    AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-    AddPass(mlir::createCSEPass());
-    llvm::outs() << "\n---- after weft-canonicalize-lds-addresses -----\n";
-    llvm::outs().flush(); src->dump();
+    if (failed(canonicalizeLDSAddresses())) return 1;
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    passes.addPass(mlir::createCSEPass());
   }
 
   // Register vectors and repeated denominators are exposed after unrolling.
@@ -1710,111 +1653,89 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   if (threadCompute && (mathMode == "approx" || mathMode == "mmac-recip")) {
     // Both optional canonicalization stages above already finish with CSE.
     if (!simplifyBoundedAffine && !canonicalizeLDS)
-      AddPass(mlir::createCSEPass());
-    AddFuncPass(weft::createApproximateThreadMathPass());
-    AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-    AddPass(mlir::createCSEPass());
-    llvm::outs() << "\n---- after weft-approximate-thread-math -----\n";
-    llvm::outs().flush(); src->dump();
+      passes.addPass(mlir::createCSEPass());
+    passes.addNestedPass<func::FuncOp>(weft::createApproximateThreadMathPass());
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    passes.addPass(mlir::createCSEPass());
   }
 
   // Static vector lanes and register SSA are exposed; keep mask branches
   // structured and finish bypass before any LLVM dialect conversion.
   if (maskAddBypass == "approx") {
-    AddFuncPass(weft::createThreadMaskAddBypassPass());
-    AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-    AddPass(mlir::createCSEPass());
-    llvm::outs() << "\n---- after weft-bypass-mask-adds -----\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createThreadMaskAddBypassPass());
+    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+    passes.addPass(mlir::createCSEPass());
   }
 
   // f32 lane-sum deferral already changed the fragment graph before scheduling.
   // Keep the thread legal (i32) adapter for compatibility with integer inputs.
   if (threadCompute && !cpsat.enabled() && (localReduce != "off" || deferLaneSum == "legal")) {
-    AddFuncPass(weft::createThreadReductionsPass(
+    passes.addNestedPass<func::FuncOp>(weft::createThreadReductionsPass(
         localReduce != "off" ? std::optional{localReductionOptions} : std::nullopt,
         deferLaneSum == "legal" ? std::optional{deferLaneSumOptions} : std::nullopt));
     if (deferLaneSum == "legal") {
-      AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
-      AddPass(mlir::createCSEPass());
-      llvm::outs() << "\n---- after weft-thread-defer-lane-sum -----\n";
-    } else {
-      llvm::outs() << "\n---- after weft-thread-local-reduction -----\n";
+      passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+      passes.addPass(mlir::createCSEPass());
     }
-    llvm::outs().flush(); src->dump();
   }
 
   // Ordinary global packets and exp2 are explicit after unrolling/reductions.
   // Finish their local read-ahead before fixing LDS/MMA/softmax schedules.
   if (threadScheduling && !cpsat.enabled() && prefetchPackets) {
-    AddFuncPass(weft::createThreadPrefetchGlobalPacketsPass());
-    llvm::outs() << "\n---- after thread prefetchGlobalPackets -----\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createThreadPrefetchGlobalPacketsPass());
   }
 
   // FragmentIR owns LDS read-ahead. Finish the physical pairs and protect its
   // MMA anchors before later ThreadIR compute schedules can rearrange them.
   if (!cpsat.enabled() && (kLDSPrefetch || kTailPrefetch)) {
-    canonicalizeLDSAddresses();
-    AddPass(weft::createThreadPrefetchPairedLDSPass(
+    if (failed(canonicalizeLDSAddresses())) return 1;
+    passes.addPass(weft::createThreadPrefetchPairedLDSPass(
         weft::PairedLDSPrefetchOptions{0, "fragment"}));
-    llvm::outs() << "\n---- after thread finalizeFragmentLDSPrefetch -----\n";
-    llvm::outs().flush(); src->dump();
   }
   if (threadScheduling && !cpsat.enabled() && pvInterleave) {
-    AddPass(weft::createThreadInterleavePVPass(pvInterleave, mmaSchedule.pvGuardGroup));
-    llvm::outs() << "\n---- after weft-thread-interleave-pv -----\n";
-    llvm::outs().flush(); src->dump();
+    passes.addPass(weft::createThreadInterleavePVPass(pvInterleave, mmaSchedule.pvGuardGroup));
   }
 
   if (threadScheduling && mmaSchedule.qkWidth) {
     // Required even when the optional standalone canonicalizer was disabled.
-    canonicalizeLDSAddresses();
+    if (failed(canonicalizeLDSAddresses())) return 1;
   }
   // Run after optional LDS dedup/pairing and before softmax schedules introduce
   // guards. QK respects existing pair/guard boundaries and never crosses DMA.
   if (threadScheduling && !cpsat.enabled() && mmaSchedule.qkWidth) {
-    AddPass(weft::createThreadInterleaveMMAChainsPass({mmaSchedule.qkWidth,
+    passes.addPass(weft::createThreadInterleaveMMAChainsPass({mmaSchedule.qkWidth,
         mmaSchedule.qkGuardGroup, "lds", "bounded", mmaSchedule.qkPrefetchWords}));
-    llvm::outs() << "\n---- after weft-thread-interleave-qk -----\n";
-    llvm::outs().flush(); src->dump();
   }
   if (threadScheduling && !cpsat.enabled() && (softmaxFragments != weft::SoftmaxFragmentMode::Off)) {
-    AddPass(weft::createThreadScheduleSoftmaxFragmentsPass(softmaxFragments));
-    llvm::outs() << "\n---- after thread scheduleSoftmaxFragments -----\n";
-    llvm::outs().flush(); src->dump();
+    passes.addPass(weft::createThreadScheduleSoftmaxFragmentsPass(softmaxFragments));
   }
 
   if (threadCompute && !cpsat.enabled() && elideBackedgeBarrier) {
-    AddFuncPass(weft::createThreadElideBackedgeBarrierPass());
-    llvm::outs() << "\n---- after weft-thread-elide-backedge-barrier -----\n";
-    llvm::outs().flush(); src->dump();
+    passes.addNestedPass<func::FuncOp>(weft::createThreadElideBackedgeBarrierPass());
   }
 
   // Storage planning and scheduling are complete. Expose wave setup before
   // firstLowering destroys affine loops; preserve all other high-level ops.
-  AddPass(weft::createLowerWeftAsyncCopyPass(copyMode != "sync"));
-  AddPass(weft::createLowerGPUShuffleToROCDLPass());
-  AddPass(mlir::weft::createVectorSafeCanonicalizerPass());
+  passes.addPass(weft::createLowerWeftAsyncCopyPass(copyMode != "sync"));
+  passes.addPass(weft::createLowerGPUShuffleToROCDLPass());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   bool waveCSEChanged;
-  if (failed(weft::runCSE(*src, waveCSEChanged)))
+  if (failed(runPending()) || failed(weft::runCSE(*src, waveCSEChanged)))
     return 1;
-  llvm::outs() << "\n---- after early wave lowering -----\n"; llvm::outs().flush(); src->dump();
   if (hoistLDSBases || hoistLaneShuffles) {
-    AddPass(weft::createHoistWaveInvariantsPass(hoistLDSBases, hoistLaneShuffles));
-    if (failed(weft::runCSE(*src, waveCSEChanged)))
+    passes.addPass(weft::createHoistWaveInvariantsPass(hoistLDSBases, hoistLaneShuffles));
+    if (failed(runPending()) || failed(weft::runCSE(*src, waveCSEChanged)))
       return 1;
-    llvm::outs() << "\n---- after weft-hoist-wave-invariants -----\n"; llvm::outs().flush(); src->dump();
   }
   // Lazy rebasing already changed the fragment graph before scheduling.
   // Select the RTZ narrowing edge after every ThreadIR schedule and rebase.
   // Target lowering materializes convert_pack and its lifetime boundaries.
   if (softmaxCvtPack) {
-    AddPass(weft::createThreadSoftmaxCvtPackPass(
+    passes.addPass(weft::createThreadSoftmaxCvtPackPass(
         true, mathMode == "approx" || mathMode == "mmac-exp2"));
-    llvm::outs() << "\n---- after thread softmaxCvtPack -----\n";
-    llvm::outs().flush(); src->dump();
   }
+  if (failed(runPending())) return 1;
+
   // Bare-pointer lowering preserves the function symbol and argument order.
   // Keep an entry per actual allocation, including kernels besides Attn_p2.
   weft::StaticDMAInputSizes asmSourceBytes;
@@ -1827,14 +1748,17 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   mlir::ModuleOp mod = *src;
   if (analyzeRegisterPressure)
-    AddFuncPass(weft::createAnalyzeRegisterPressurePass("thread"));
+    passes.addNestedPass<func::FuncOp>(weft::createAnalyzeRegisterPressurePass("thread"));
   // Erasing a dead user can make its producer dead for the next CSE sweep.
   const bool runInitialCSE = waveCSEChanged || softmaxCvtPack;
-  if (!weft::firstLowering(mod, src->getContext(), runInitialCSE) ||
-      !weft::secondLowering(mod, src->getContext(), weft::Target::ROCm,
-                            coalesceWaits && !cpsat.enabled(), mathMode == "approx" || mathMode == "mmac-exp2"))
+  weft::buildFirstLoweringPipeline(passes, runInitialCSE);
+  // The second lowering materializes the ABI from the first stage's IR.
+  if (failed(runPending()) ||
+      failed(weft::buildSecondLoweringPipeline(
+          passes, mod, weft::Target::ROCm, coalesceWaits && !cpsat.enabled(),
+          mathMode == "approx" || mathMode == "mmac-exp2")) ||
+      failed(runPending()))
     return 1;
-  llvm::outs() << "\n---- secondLowering done -----\n"; llvm::outs().flush();
   fillUnknownLocationsFromParents(mod.getOperation(), mod.getLoc());
   attachLLVMDebugScopes(mod, arguments[1]);
   
@@ -1899,7 +1823,6 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     return 1;
   llvm::outs() << "[d] llvmIR has been output to: " << outputPath << "\n";
   llvm::outs().flush();
-  #endif
   return 0;
 }
 
@@ -1907,6 +1830,8 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
 int main(int argc, char** argv) {
   bool help = argc == 2 && StringRef(argv[1]) == "--help";
   if (argc < 2 || help) {
+    llvm::errs() << "IR dumps (default off): --dump-weft-passes=0|1 "
+                    "(MLIR after Weft passes, stderr), --dump-llvm-passes=0|1\n";
     llvm::errs() << "Output stage: --emit=block-ir|llvm (default: llvm)\n";
     llvm::errs() << "Input IR: --input_ir=weft.graph_ir|weft.block_ir "
                     "(default: weft.graph_ir; alias: --input-ir)\n";

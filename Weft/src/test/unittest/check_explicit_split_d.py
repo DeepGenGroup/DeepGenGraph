@@ -128,4 +128,14 @@ def check(text):
 
 
 if __name__ == '__main__':
-    check(Path(sys.argv[1]).read_text())
+    path = Path(sys.argv[1])
+    block = path.with_name('kernel.block.mlir')
+    log = path.with_name('block-to-llvm.log')
+    if block.exists() and log.exists() and 'weft.static_pipeline' in block.read_text():
+        schedule = log.read_text()
+        for group in (0, 1):
+            assert f'Static group {group} double buffer: 4 slices, slot-bytes=8192' in schedule
+        assert 'Cross BN K0 plan: buffer=' in schedule
+        assert 'Shared budget rollback' not in schedule
+        print('PASS both static pipelines and cross-iteration K0 prefetch')
+    check(path.read_text())

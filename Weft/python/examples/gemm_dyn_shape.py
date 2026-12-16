@@ -42,23 +42,16 @@ def Gemm(A: AType, B: BType, C: CType, m: wl.index, n: wl.index, k: wl.index):
     m0 = _BlockIdx().x * BM
     n0 = _BlockIdx().y * BN
     zero_half = wl.constant(0.0, wl.f16)
-    acc_init = wl.zeros((BM, BN), wl.f32)
+    acc = wl.zeros((BM, BN), wl.f32)
     # Passes peel K's tail and guard the full-tile, aligned A/B pipeline.
-    # full_k = k // BK * BK
-    # tail_k = k - full_k
-    with wl.affine_for(0, k, step=BK, iter_args=(acc_init,),
-                       attrs={"weft.pipeline_hint": 2}) as loop:
-        k0 = loop.iv
-        acc, = loop.iter_args
+    for k0 in wl.PipelinedFor(0, k, step=BK, num_stages=2):
         a_mask = wl.mem_mask(starts=(m0, k0), limits=(m, k), shape=(BM, BK))
         b_mask = wl.mem_mask(starts=(k0, n0), limits=(k, n), shape=(BK, BN))
         a = wl.load(A, starts=(m0, k0), shape=(BM, BK), mask=a_mask, other=zero_half)
         b = wl.load(B, starts=(k0, n0), shape=(BK, BN), mask=b_mask, other=zero_half)
-        product = wl.gemm(a, b, acc, transA=False, transB=False)
-        wl.yield_(product)
-    result, = loop.results
+        acc = wl.gemm(a, b, acc, transA=False, transB=False)
     c_mask = wl.mem_mask(starts=(m0, n0), limits=(m, n), shape=(BM, BN))
-    wl.store(C, wl.cast(result, wl.f16), starts=(m0, n0), mask=c_mask)
+    wl.store(C, wl.cast(acc, wl.f16), starts=(m0, n0), mask=c_mask)
 
 
 def run(argv=None):
@@ -112,9 +105,11 @@ def run(argv=None):
         timeout=args.timeout, opt_level=args.opt_level,
         llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc, gpu_arch=args.gpu_arch,
     )]
+    params = f"op=GEMM, M={m}, N={n}, K={k}, dtype=fp16, BM={BM}, BN={BN}, BK={BK}"
     if stage == "compile":
         # compile 只依赖 DSL 声明，不需要 torch 或 GPU。
         result = invoke()
+        print(params)
         print(f"LLVM IR 路径={result}")
         return result
 
@@ -146,7 +141,7 @@ def run(argv=None):
         mismatch = ~finite | ~torch.isclose(actual, expected, atol=args.atol, rtol=args.rtol)
         mismatch_count = mismatch.sum().item()
         passed = first_passed and mismatch_count == 0
-        print(f"GPU: {torch.cuda.get_device_name(args.device)}; M={m}, N={n}, K={k}")
+        print(f"GPU: {torch.cuda.get_device_name(args.device)}")
         print(f"Correctness: {'PASS' if passed else 'FAIL'}; "
               f"max_abs_error={difference.max().item()}; mismatches={mismatch_count}")
         kernel_stats, baseline_stats = timing_summary(kernel_ms), timing_summary(baseline_ms)
@@ -158,7 +153,7 @@ def run(argv=None):
         kernel_tflops = flops / (ours * 1e9) if ours > 0 else None
         torch_tflops = flops / (reference_ms * 1e9) if reference_ms > 0 else None
         speedup = reference_ms / ours if ours > 0 else None
-        print(f"GEMM TFLOPS: {kernel_tflops}; torch.mm TFLOPS: {torch_tflops}; speedup: {speedup}")
+        print(f"GEMM TFLOPS: {kernel_tflops}; torch.mm TFLOPS: {torch_tflops}; speedup: {speedup}, {params}")
         if not passed:
             raise RuntimeError("GEMM result differs from torch.mm")
     return c

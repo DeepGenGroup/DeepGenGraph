@@ -10,6 +10,7 @@
 //   反向操作：把异步拷贝退回同步 copy + block 同步，作为对照配置。
 // ===========================================================================
 #include "Conversion/WeftToBase/Passes.h"
+#include "Pipeline/SharedPipelinePlan.h"
 #include "CheckedGlobalIO.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Pass/Pass.h"
@@ -131,6 +132,8 @@ struct PromoteGlobalToSharedAsyncPass
       // that proof with the transfer even when no loop is software-pipelined.
       if (Attribute strideAlignment = copy->getAttr("weft.dynamic_stride_alignment"))
         issue->setAttr("weft.dynamic_stride_alignment", strideAlignment);
+      if (Attribute group = copy->getAttr(pipeline::staticPipelineAttr))
+        issue->setAttr(pipeline::staticPipelineAttr, group);
       auto wait = b.create<weft::WaitBufferReadyOp>(loc, issue.getToken());
       if (schedule.count(copy)) {
         schedule[issue] = schedule.lookup(copy);

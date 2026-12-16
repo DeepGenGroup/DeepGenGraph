@@ -62,6 +62,10 @@ std::unique_ptr<mlir::Pass> createHoistWaveInvariantsPass(bool ldsBases = true, 
 // -------- Lower Pipeline ----------
 // Report whether the sweep changed IR so an unchanged module can skip a repeat.
 LogicalResult runCSE(ModuleOp mod, bool &changed);
+void buildFirstLoweringPipeline(OpPassManager &pm, bool runInitialCSE);
+LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
+                                         Target target, bool coalesceWaits,
+                                         bool nativeExp2);
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context);
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInitialCSE);
 bool secondLowering(mlir::ModuleOp& mod, mlir::MLIRContext* context, Target target,

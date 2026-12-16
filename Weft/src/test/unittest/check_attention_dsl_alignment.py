@@ -16,26 +16,32 @@ import torch
 import torch.nn.functional as F
 
 from check_gqa_dynamic_attention import GQAModel
+from check_dynamic_attention import physical_position
 from analyze_attention_codegen import llvm_report
 
 
 class ExampleModel(GQAModel):
-    def __init__(self, *args, variant, **kwargs):
-        self.variant = variant
+    def __init__(self, *args, options, **kwargs):
+        self.options = options
         super().__init__(*args, **kwargs)
 
-    def call(self, body):
-        # MHA/GQA default to reversed groups of four. SWA's pipeline
-        # leaves the DSL's query=x, head=y workgroup coordinates unchanged.
-        if self.variant == 'swa':
-            for axis, value in zip('xyz', (self.block, self.head, 0)):
-                if f'@llvm.amdgcn.workgroup.id.{axis}(' in body:
-                    return np.full(self.t, value, dtype=np.int64)
-        return super().call(body)
+    def workgroup_position(self):
+        return physical_position(self.runtime_lengths[0], self.head, self.block,
+                                 group_size=self.options["workgroup-group-size"],
+                                 reverse=self.options["workgroup-reverse"])
 
 
 def check(path, variant):
     text = path.read_text()
+    # Invert the actual dispatch mapping so bounds checks use the logical head.
+    build = path.with_name("build.json")
+    if build.is_file():
+        options = json.loads(build.read_text())["pipeline"]["options"]
+    else:
+        preset = {"mha": "attention.causal", "noncausal": "attention.noncausal",
+                  "gqa": "gqa", "swa": "attention.swa"}[variant]
+        config = Path(__file__).resolve().parents[3] / "python/examples" / f"{preset}.pipeline.json"
+        options = json.loads(config.read_text())["options"]
     if variant == 'swa':
         loops = llvm_report(text)['repeated_mma_regions']
         assert len(loops) == 1 and loops[0]['mma'] == 256, 'expected one full-KV loop'
@@ -72,12 +78,14 @@ def check(path, variant):
                 q.fill(0)
                 k.fill(0)
                 v.fill(1)
-            model = ExampleModel(text, q, k, v, head, block, variant=variant)
+            model = ExampleModel(text, q, k, v, head, block, options=options)
             output = model.run().reshape(q.shape)
             start, stop = block * 128, min((block + 1) * 128, qlen)
             rows = torch.arange(start, stop)[:, None] + kvlen - qlen
             keys = torch.arange(kvlen)[None, :]
             mask = keys <= rows
+            if variant == 'noncausal':
+                mask = torch.ones_like(mask)
             if variant == 'swa':
                 mask &= rows - keys < 512
             expected = F.scaled_dot_product_attention(
@@ -114,7 +122,7 @@ def check(path, variant):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--variant', choices=('mha', 'gqa', 'swa'), required=True)
+    parser.add_argument('--variant', choices=('mha', 'noncausal', 'gqa', 'swa'), required=True)
     parser.add_argument('--llvm', type=Path, required=True)
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()

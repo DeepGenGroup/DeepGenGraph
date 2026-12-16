@@ -40,7 +40,8 @@ static Value sharedSource(Value value) {
   return {};
 }
 
-static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream) {
+static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream,
+                                 int64_t group) {
   using namespace weft;
   using pipeline::sharedBufferPlanAttr;
   if (!isInBlockUniformControlFlow(block.getTerminator())) return;
@@ -66,8 +67,8 @@ static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream
   };
   for (Operation &op : block) {
     auto copy = dyn_cast<AsyncCopyGmToShmOp>(op);
-    if (!copy) continue;
-    if (sharedSource(copy.getSrc()) != stream) continue;
+    if (!copy || pipeline::staticGroup(copy) != group) continue;
+    if (group == pipeline::automaticGroup && sharedSource(copy.getSrc()) != stream) continue;
     // A committed or existing provisional schedule must never be rediscovered.
     if (copy->hasAttr(sharedBufferPlanAttr) || hasAnyScheduleAttr(copy)) return;
     auto alloc = copy.getDst().getDefiningOp<AllocBufferOp>();
@@ -106,6 +107,13 @@ static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream
     stages.push_back(std::move(stage));
   }
   if (stages.size() < 2 || stages.size() > 32) return;
+  if (group >= 0) {
+    for (auto [i, stage] : llvm::enumerate(stages)) {
+      auto spec = stage.issue->getAttrOfType<DenseI64ArrayAttr>(pipeline::staticPipelineAttr);
+      if (spec[1] != int64_t(i) || spec[2] != int64_t(stages.size()) || spec[3] != 2)
+        return;
+    }
+  }
   DenseSet<Operation *> allowed;
   for (auto &stage : stages) {
     allowed.insert(stage.issue);
@@ -118,7 +126,8 @@ static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream
     if (last->isBeforeInBlock(reader)) last = reader;
   for (Operation *op = stages.front().ready; ; op = op->getNextNode()) {
     if (hasAnyScheduleAttr(op) || op->getNumRegions() ||
-        (!allowed.contains(op) && !isPure(op))) return;
+        (!allowed.contains(op) && !isPure(op) &&
+         !(group >= 0 && pipeline::readsPipelineOperands(op)))) return;
     if (op == last) break;
   }
   OpBuilder b(kernel.getContext());
@@ -131,26 +140,26 @@ static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream
 }
 
 static void planSharedCopyStreams(func::FuncOp kernel, Block &block) {
-  // Expanded QK and PV now share a block. Analyze source streams separately;
-  // effects between stages still prevent an unsafe partial/interleaved stream.
-  // The current physical two-slot contract owns one stream per block. Prefer
-  // the tail stream and leave other streams to ordinary dependency scheduling.
+  // A hinted expansion owns its own ordinals. Keep the legacy preference
+  // for one tail stream among unannotated transfers.
   SmallVector<Value> sources;
   for (Operation &op : block) {
     if (op.hasAttr(pipeline::sharedBufferPlanAttr)) return;
     if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
+      if (copy->hasAttr(pipeline::staticPipelineAttr)) continue;
       Value source = sharedSource(copy.getSrc());
       if (source && !llvm::is_contained(sources, source)) sources.push_back(source);
     }
   }
   for (Value source : llvm::reverse(sources)) {
-    planSharedCopyStream(kernel, block, source);
+    planSharedCopyStream(kernel, block, source, pipeline::automaticGroup);
     if (llvm::any_of(block, [](Operation &op) {
           return op.hasAttr(pipeline::sharedBufferPlanAttr);
         })) break;
   }
+  for (int64_t group : pipeline::streamGroups(block, pipeline::staticPipelineAttr))
+    planSharedCopyStream(kernel, block, {}, group);
 }
-
 
 // The opening induction-dependent matrix copy reuses one buffer across
 // iterations. Scheduling must prove that its last reader precedes reissue.

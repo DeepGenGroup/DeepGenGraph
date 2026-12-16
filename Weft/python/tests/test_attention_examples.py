@@ -83,7 +83,36 @@ class AttentionExampleTests(unittest.TestCase):
                     self.assertIn('maxerror=0.25', output.getvalue())
                     self.assertIn('ours (ms): min=1.000000, median=2.000000, p90=2.800000, max=3.000000', output.getvalue())
                     self.assertIn('baseline (ms): min=2.000000, median=4.000000, p90=5.600000, max=6.000000', output.getvalue())
-                    self.assertIn('acc=2.0', output.getvalue())
+                    summary = next(line for line in output.getvalue().splitlines() if line.startswith('ours_ms='))
+                    self.assertIn('acc=2.0', summary)
+                    self.assertIn(f'B={batch}, H=32, S_q=129, S_kv={kvlen}, D=128', summary)
+                    self.assertIn(f'causal={causal}', summary)
+                    if kv_heads != 32:
+                        self.assertIn(f'H_kv={kv_heads}', summary)
+                    if left >= 0:
+                        self.assertIn(f'window={left + 1}', summary)
+                    if 'tileD' in filename:
+                        self.assertIn('split_d=4, BD=32', summary)
+
+    def test_compile_reports_requested_shapes_without_a_gpu(self):
+        cases = (
+            ('gemm_dyn_shape.py', ['--m', '31', '--n', '67', '--k', '19'],
+             ('M=31, N=67, K=19', 'BM=128, BN=128, BK=32')),
+            ('flash_decoding_mha_causal.py', ['--batch', '3', '--kv-len', '511', '--decode-steps', '2'],
+             ('B=3, H=32, S_q=1, D=128', 'cache_capacity=513', 'initial_kv_len=511', 'decode_steps=2')),
+        )
+        for filename, args, fields in cases:
+            with self.subTest(filename=filename), redirect_stdout(io.StringIO()) as output:
+                run = runpy.run_path(str(EXAMPLES / filename))['run']
+                compiled = SimpleNamespace(llvm_ir=Path('kernel.ll'))
+                gemm = MagicMock()
+                gemm.__getitem__.return_value.return_value = compiled.llvm_ir
+                with patch.dict(run.__globals__, Gemm=gemm, compile_kernel=Mock(return_value=compiled)), \
+                     patch.dict(sys.modules, torch=None, flash_attn_2_cuda=None):
+                    run(['--stage', 'compile', *args])
+                for field in fields:
+                    self.assertIn(field, output.getvalue())
+                self.assertIn('kernel.ll', output.getvalue())
 
 
 class AttentionMaskTests(unittest.TestCase):

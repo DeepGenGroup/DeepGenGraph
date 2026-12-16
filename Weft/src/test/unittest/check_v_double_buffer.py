@@ -126,6 +126,35 @@ def main():
         for threads, stages, rounds in [(64,2,1),(128,3,1),(256,4,2),(512,5,1),(1024,2,1)]:
             check(fixture(threads, stages, rounds), stages=stages, size=threads*16*rounds)
         base = fixture()
+        # A tagged K stream followed by a matrix stream. The first matrix
+        # DMA already overlaps the last K read, as in split-D QK/PV.
+        dual = fixture(stages=4)
+        for i in range(4):
+            dual = dual.replace(f'weft.shared_buffer_plan = array<i64: {i}, 4, 2, {i % 2}>, '
+                                f'weft.shared_pipeline_plan = array<i64: {i}, 4, {i - 1}>',
+                                f'weft.static_pipeline = array<i64: {i // 2}, {i % 2}, 2, 2>, '
+                                f'weft.shared_buffer_plan = array<i64: {i % 2}, 2, 2, {i % 2}>, '
+                                f'weft.shared_pipeline_plan = array<i64: {i % 2}, 2, {i % 2 - 1}>')
+        dual = re.sub(r'%read0 = weft.read_matrix_from_shm .*',
+                      '%read0 = memref.load %slot0[%idx] : memref<512xf16, 3>', dual)
+        dual = re.sub(r'%read1 = weft.read_matrix_from_shm .*\n', '', dual)
+        dual = dual.replace('weft.wait_buffer_ready %task2',
+                            '%read1 = memref.load %slot1[%idx] : memref<512xf16, 3>\n'
+                            'weft.wait_buffer_ready %task2')
+        # With 3.4 and unswizzled 64-bit K, packing combines four f16 reads.
+        packed = re.sub(r'memref.load (%slot[01]\[%idx\] : memref<512xf16, 3>)',
+                        r'vector.load \1, vector<4xf16>', dual)
+        for stream, reader in ((dual, 'memref.load'), (packed, 'vector.load')):
+            result, log = run(stream)
+            for group in (0, 1):
+                assert f'Static group {group} double buffer: 2 slices' in log, log
+            assert 'LDS=2048' in log and run(result)[0] == result
+            loop_body = result.split('affine.for', 1)[1]
+            after_ready = loop_body.split('weft.wait_buffer_ready', 1)[1]
+            assert after_ready.index('weft.async_copy_gm_to_shm') < after_ready.index(reader)
+            _, log = run(stream.replace('%slot1 =', 'gpu.barrier\n%slot1 ='))
+            assert 'Static group 0 double buffer' not in log and 'Static group 1 double buffer' in log, log
+            count += 2
         # Workgroup remapping may divide by a dynamic, uniform group width.
         # Its already-evaluated descriptor is uniform even though division is
         # not speculatable. Keep loop-local address-motion checks independent.

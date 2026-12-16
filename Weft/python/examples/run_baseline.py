@@ -97,7 +97,8 @@ def run_case(mode, sequence, kernel, flash_fwd, *, measure, with_sdpa):
         return flash_fwd(q, k, v, None, None, 0.0, DIM ** -0.5, True, left, right,
                          0.0, False, None, True, None, 0.0)[0]
 
-    row = {"variant": mode, "sequence": sequence, "query_heads": QUERY_HEADS, "kv_heads": heads,
+    row = {"variant": mode, "batch": BATCH, "sequence": sequence, "head_dim": DIM,
+           "query_heads": QUERY_HEADS, "kv_heads": heads,
            "window": window, "kernel": kernel}
     row["flash_max_abs_error"] = validate(f"{mode}/S={sequence} FlashAttention", flash_forward(), reference)
     if kernel is None:
@@ -137,8 +138,14 @@ def run_case(mode, sequence, kernel, flash_fwd, *, measure, with_sdpa):
     return row
 
 
+def shape_summary(row):
+    shape = (f"B={row['batch']}, H={row['query_heads']}, H_kv={row['kv_heads']}, "
+             f"S={row['sequence']}, D={row['head_dim']}, dtype=fp16, causal=True")
+    return shape if row["window"] is None else f"{shape}, window={row['window']}"
+
+
 def write_csv(path, results):
-    fields = ["variant", "sequence", "query_heads", "kv_heads", "window",
+    fields = ["variant", "batch", "sequence", "query_heads", "kv_heads", "head_dim", "window",
               "weft_median_ms", "flash_median_ms", "speedup", "weft_p10_ms", "weft_p90_ms",
               "flash_p10_ms", "flash_p90_ms", "weft_max_abs_error", "flash_max_abs_error",
               "sdpa_median_ms", "sdpa_backend", "sdpa_status"]
@@ -202,7 +209,8 @@ def main():
         verified_modes.append(mode)
         atomic_json(args.output, report)
         weft_error = f", Weft={row['weft_max_abs_error']:.6g}" if kernel is not None else ""
-        print(f"PASS {case}: max abs FlashAttention={row['flash_max_abs_error']:.6g}{weft_error}", flush=True)
+        print(f"PASS {case}: max abs FlashAttention={row['flash_max_abs_error']:.6g}{weft_error}, "
+              f"{shape_summary(row)}", flush=True)
     if args.flash_smoke or args.smoke_only:
         report["state"] = ("smoke-failed" if report["failures"] else
                            "flash-smoke-passed" if args.flash_smoke else "smoke-passed")
@@ -226,7 +234,8 @@ def main():
             report["results"].append(row)
             atomic_json(args.output, report)
             print(f"PASS {case}: Weft={row['weft']['median_ms']:.6f} ms, "
-                  f"FlashAttention={row['flash']['median_ms']:.6f} ms, {row['speedup']:.3f}x", flush=True)
+                  f"FlashAttention={row['flash']['median_ms']:.6f} ms, {row['speedup']:.3f}x, "
+                  f"{shape_summary(row)}", flush=True)
     write_csv(args.output.with_suffix(".csv"), report["results"])
     report["state"] = "partial" if report["failures"] else "completed"
     atomic_json(args.output, report)

@@ -1,6 +1,7 @@
 #include "Conversion/WeftGraphLowering/Passes.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "Dialect/WeftGraph/IR/WeftGraphOps.h"
+#include "Pipeline/SharedPipelinePlan.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -87,7 +88,7 @@ class GraphLowering {
     if (kind == "max") op->setAttr("weft.nan_propagate", b.getUnitAttr());
     return dst;
   }
-  void copy(Location loc, Value src, Value dst, ValueRange offsets = {},
+  Operation *copy(Location loc, Value src, Value dst, ValueRange offsets = {},
             Value mask = {}, Value other = {}) {
     SmallVector<Value> operands{src, dst};
     llvm::append_range(operands, offsets);
@@ -96,7 +97,7 @@ class GraphLowering {
     auto map = offsets.empty()
         ? AffineMap::getConstantMap(cast<ShapedType>(dst.getType()).getRank(), b.getContext())
         : b.getMultiDimIdentityMap(offsets.size());
-    make(loc, "weft.copy", {}, operands, {
+    return make(loc, "weft.copy", {}, operands, {
         b.getNamedAttr("offset_map", AffineMapAttr::get(map)),
         b.getNamedAttr("operandSegmentSizes", b.getDenseI32ArrayAttr(
             {1, 1, int32_t(offsets.size()), int32_t(bool(mask)), int32_t(bool(other))}))});
@@ -195,8 +196,10 @@ class GraphLowering {
       for (Value v : load.getStarts()) starts.push_back(mapped(v));
       Value view = b.create<weft::BufferViewOp>(loc, args[0], starts,
           b.getMultiDimIdentityMap(starts.size()), type.getShape());
-      copy(loc, view, dst, {}, load.getMask() ? mapped(load.getMask()) : Value{},
-           load.getOther() ? mapped(load.getOther()) : Value{});
+      auto *transfer = copy(loc, view, dst, {}, load.getMask() ? mapped(load.getMask()) : Value{},
+                            load.getOther() ? mapped(load.getOther()) : Value{});
+      if (auto attr = op.getAttr(pipeline::staticPipelineAttr))
+        transfer->setAttr(pipeline::staticPipelineAttr, attr);
       // Snapshot the mutable staging allocation before subsequent buffer writes.
       results.push_back(dst);
     } else if (auto store = dyn_cast<fg::StoreOp>(op)) {

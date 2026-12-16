@@ -30,6 +30,12 @@ class ExplicitSplitDTests(unittest.TestCase):
         self.assertEqual(body.count("weftgraph.online_softmax"), 1)
         # Let AutoPipeline schedule the KV stream without versioning the loop.
         self.assertNotIn("weft.pipeline_hint", body)
+        self.assertNotIn("weft.static_pipeline", before)
+        self.assertEqual(body.count("weft.static_pipeline"), 8)
+        for group, name in enumerate(("K", "V")):
+            loads = [line for line in body.splitlines() if f"weftgraph.load %{name}[" in line]
+            for i, load in enumerate(loads):
+                self.assertIn(f"weft.static_pipeline = array<i64: {group}, {i}, 4, 2>", load)
         # Keep all four stores together so they can share the full-row guard.
         epilogue = body.split("affine.yield", 1)[1]
         self.assertEqual(epilogue.count("weftgraph.store"), 4)
@@ -44,8 +50,18 @@ class ExplicitSplitDTests(unittest.TestCase):
                 [str(TOOL), "--lower-weft-graph", "--verify-each"],
                 input=module.text, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("weft.static_pipeline"), 8)
             before = result.stdout.split("affine.for", 1)[0]
             self.assertEqual(before.count("-> vector<128x32xf16>"), 4)
+
+    def test_static_range_hint_diagnostics(self):
+        for hint in ("True", "qLen", "0", "3", "2.0"):
+            with self.subTest(hint=hint):
+                kernel = self.kernel()
+                first = next(n for n in kernel._ast.body if isinstance(n, ast.For))
+                first.iter = ast.parse(f"wl.static_range(4, pipeline_hint={hint})", mode="eval").body
+                with self.assertRaisesRegex(wl.CompileError, "pipeline_hint"):
+                    wl.compile(kernel, verify=False)
 
     def test_static_range_rejects_runtime_or_invalid_bounds(self):
         for argument in ("qLen", "True", "0, 4, 0", "1.5"):

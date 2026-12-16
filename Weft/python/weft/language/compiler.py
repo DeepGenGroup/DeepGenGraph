@@ -102,12 +102,19 @@ class Lambda:
 
 
 @dataclass
+class StaticRange:
+    values: range
+    hint: int | None
+
+
+@dataclass
 class Loop:
-    iv: Value
+    iv: Value | None
     iter_args: tuple
     results: tuple
     active: bool = True
     yielded: bool = False
+    automatic: bool = False
 
 
 def compile(kernel, *, stage="graph_ir", verify=True, tool=None, locations=True):
@@ -130,6 +137,8 @@ class Compiler:
         self.parameters = {}
         self.arguments = {}
         self.loops = []
+        self.static_pipeline = None
+        self.next_group = 0
         self.in_mask = 0
         self.returned = False
 
@@ -307,6 +316,8 @@ class Compiler:
             value = self.expr(node.value)
             for target in node.targets:
                 self.assign(target, value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            self.assign(node.target, self.binary_node(ast.BinOp(node.target, node.op, node.value)))
         elif isinstance(node, ast.AnnAssign):
             expected = self.annotation(node.annotation)
             if not isinstance(expected, (ty.TileType, ty.BufferType, ty.DType)):
@@ -327,13 +338,16 @@ class Compiler:
             self.loop(node)
         elif isinstance(node, ast.For):
             if node.orelse or not isinstance(node.target, ast.Name):
-                self.error("static_range requires a name target and no for-else", node)
-            values = self.expr(node.iter)
-            if not isinstance(values, range):
-                self.error("for requires fr.static_range with compile-time bounds", node)
-            for value in values:
-                self.assign(node.target, value)
-                self.statements(node.body)
+                self.error("DSL loops require a name target and no for-else", node)
+            if isinstance(node.iter, ast.Call):
+                callee = self.expr(node.iter.func)
+                if isinstance(callee, Intrinsic) and callee.name == "PipelinedFor":
+                    self.loop(node, callee)
+                    return
+            loop = self.expr(node.iter)
+            if not isinstance(loop, StaticRange):
+                self.error("for requires fr.static_range or fr.PipelinedFor", node)
+            self.unroll(node, loop)
         elif isinstance(node, ast.Return):
             if self.loops or self.in_mask or node.value is not None and not (
                     isinstance(node.value, ast.Constant) and node.value.value is None):
@@ -467,6 +481,8 @@ class Compiler:
             if callee.name == "if_value":
                 return self.if_expression(bound.arguments["condition"], bound.arguments["then"],
                                           bound.arguments["else_"])
+            if callee.name == "PipelinedFor":
+                self.error("PipelinedFor must be used in a for statement", node)
             if callee.name == "affine_for":
                 self.error("fr.affine_for must be used in a with statement", node)
             arguments = {k: (tuple(self.expr(x) for x in v) if isinstance(v, tuple)
@@ -653,7 +669,10 @@ class Compiler:
                 start, stop = 0, start
             if any(type(v) is not int for v in (start, stop, step)) or step == 0:
                 self.error("static_range requires compile-time integer bounds and a nonzero step")
-            return range(start, stop, step)
+            hint = a["pipeline_hint"]
+            if hint is not None and (type(hint) is not int or hint != 2):
+                self.error("static_range pipeline_hint currently supports only the integer 2")
+            return StaticRange(range(start, stop, step), hint)
         if name == "to_register":
             value = self.tile_value(a["value"])
             return self.builder.operation(f"weftgraph.to_register {value} : {value.type}", (value.type,))
@@ -729,15 +748,20 @@ class Compiler:
             if not self.loops:
                 self.error("fr.yield_ is only valid inside fr.affine_for")
             frame = self.loops[-1]
+            if frame.automatic:
+                self.error("PipelinedFor yields state automatically; remove yield_")
             values = tuple(self.as_value(v) for v in a["values"])
-            if tuple(v.type for v in values) != tuple(v.type for v in frame.iter_args):
-                self.error("yield count and types must match loop iter_args")
-            operands = ", ".join(map(str, values))
-            types = ", ".join(str(v.type) for v in values)
-            self.builder.line("affine.yield" + (f" {operands} : {types}" if values else ""), location=True)
-            frame.yielded = True
+            self.emit_yield(frame, values)
             return None
         self.error(f"unsupported intrinsic fr.{name}")
+
+    def emit_yield(self, frame, values):
+        if tuple(v.type for v in values) != tuple(v.type for v in frame.iter_args):
+            self.error("yield count and types must match loop iter_args")
+        operands = ", ".join(map(str, values))
+        types = ", ".join(str(v.type) for v in values)
+        self.builder.line("affine.yield" + (f" {operands} : {types}" if values else ""), location=True)
+        frame.yielded = True
 
     def gemm(self, a, shorthand=False):
         lhs, rhs = self.tile_value(a["lhs"]), self.tile_value(a["rhs"])
@@ -795,7 +819,11 @@ class Compiler:
             if mask is not None:
                 fill = self.as_value(a["other"], typ.dtype)
                 other = f" other {fill} : {fill.type}"
-            return self.builder.operation(f"weftgraph.load {access}{mask_text}{other} : {buffer.type} -> {typ}", (typ,))
+            attrs = ""
+            if self.static_pipeline is not None:
+                fields = ", ".join(map(str, self.static_pipeline))
+                attrs = f" {{weft.static_pipeline = array<i64: {fields}>}}"
+            return self.builder.operation(f"weftgraph.load {access}{mask_text}{other}{attrs} : {buffer.type} -> {typ}", (typ,))
         self.builder.operation(f"weftgraph.store {value}, {access}{mask_text} : {typ}, {buffer.type}")
         return None
 
@@ -874,7 +902,7 @@ class Compiler:
         prefix = ("min " if upper else "max ") if len(expressions) > 1 else ""
         return f"{prefix}affine_map<({dims}) -> ({results})>({', '.join(variables)})"
 
-    def loop_attributes(self, value, node):
+    def loop_attributes(self, value, node, stages=None):
         if isinstance(value, ast.Dict):
             attributes = {}
             for key, item in zip(value.keys, value.values):
@@ -889,9 +917,16 @@ class Compiler:
         else:
             attributes = self.expr(value) if isinstance(value, ast.AST) else value
         if attributes is None:
-            return ""
+            attributes = {}
         if type(attributes) is not dict:
             self.error("loop attrs must be a compile-time dictionary", node)
+        if stages is not None:
+            if "weft.pipeline_hint" in attributes:
+                self.error("num_stages and weft.pipeline_hint cannot both be specified", node)
+            attributes = {**attributes, "weft.pipeline_hint": stages}
+        return attributes
+
+    def render_loop_attributes(self, attributes, node):
         result = []
         for name, item in attributes.items():
             if type(name) is not str or not re.fullmatch(
@@ -920,23 +955,149 @@ class Compiler:
             result.append(f"{name} = {rendered}")
         return " {" + ", ".join(result) + "}" if result else ""
 
-    def loop(self, node):
-        if len(node.items) != 1 or not isinstance(node.items[0].context_expr, ast.Call):
-            self.error("with supports one fr.affine_for context", node)
-        item = node.items[0]
-        call = item.context_expr
-        callee = self.expr(call.func)
-        if not isinstance(callee, Intrinsic) or callee.name != "affine_for":
-            self.error("with supports only fr.affine_for", node)
-        if not isinstance(item.optional_vars, ast.Name):
-            self.error("affine_for requires 'as <loop_name>'", node)
+    def unroll(self, node, loop, *, base=None):
+        outer = self.static_pipeline
+        if loop.hint is not None:
+            group = self.next_group
+            self.next_group += 1
+        try:
+            for ordinal, value in enumerate(loop.values):
+                if loop.hint is not None:
+                    self.static_pipeline = (group, ordinal, len(loop.values), loop.hint)
+                if base is not None:
+                    value = self.binary("add", base, value) if value else base
+                self.assign(node.target, value)
+                self.statements(node.body)
+        finally:
+            self.static_pipeline = outer
+
+    @staticmethod
+    def fixed_bound(bound, upper):
+        # Split an affine bound into a common symbolic base plus a constant.
+        # A dynamic base is allowed when it cancels in upper - lower.
+        if isinstance(bound, Maximum if upper else Minimum):
+            return None
+        values = bound.values if isinstance(bound, (Maximum, Minimum)) else (bound,)
+        parts = []
+        for value in values:
+            if type(value) is int and -(2**63) <= value < 2**63:
+                base, offset = None, value
+            elif isinstance(value, Value) and value.type == ty.index and value.affine:
+                base, offset = value.affine.split_offset()
+            else:
+                return None
+            if parts and parts[0][0] != base:
+                return None
+            parts.append((base, offset, value))
+        return (min if upper else max)(parts, key=lambda part: part[1])
+
+    def try_unroll(self, node, args, attrs):
+        # Retain a real loop for other attributes and deeper pipelines.
+        if attrs.keys() - {"weft.pipeline_hint"}:
+            return False
+        stages = attrs.get("weft.pipeline_hint", 1)
+        if stages is None:
+            stages = 2
+        if stages > 2:
+            return False
+        lower = self.fixed_bound(args["lower"], False)
+        upper = self.fixed_bound(args["upper"], True)
+        if lower is None or upper is None or lower[0] != upper[0]:
+            return False
+        step = args["step"]
+        if type(step) is not int or not -(2**63) <= step < 2**63 or not step:
+            self.error("PipelinedFor step must be a nonzero i64 compile-time integer", node)
+        if lower[0] is None:
+            values, base = range(lower[1], upper[1], step), None
+        else:
+            values, base = range(0, upper[1] - lower[1], step), lower[2]
+        # Unrolled tuple accumulators can grow at each step. Keep the same
+        # lexical scope as a runtime PipelinedFor, including for zero trips.
+        names = self.carried_names(node)
+        outer = self.env
+        self.env = dict(outer)
+        self.loops.append(Loop(None, (), (), automatic=True))
+        try:
+            self.unroll(node, StaticRange(values, 2 if stages == 2 else None), base=base)
+            for name in names:
+                outer[name] = self.env[name]
+        finally:
+            self.loops.pop()
+            self.env = outer
+        return True
+
+    def carried_names(self, node):
+        # Only assignments to existing bindings can escape a runtime loop.
+        # Static induction variables (often reused in multiple loops) are local.
+        assigned = set()
+        for stmt in node.body:
+            for op in ast.walk(stmt):
+                if isinstance(op, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    targets = op.targets if isinstance(op, ast.Assign) else [op.target]
+                    assigned.update(n.id for t in targets for n in ast.walk(t)
+                                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        return [name for name in self.env if name in assigned and name != node.target.id]
+
+    def flatten_state(self, value, template, node):
+        if isinstance(template, tuple):
+            if not isinstance(value, tuple) or len(value) != len(template):
+                self.error("PipelinedFor must preserve the tuple structure of loop state", node)
+            for item, expected in zip(value, template):
+                yield from self.flatten_state(item, expected, node)
+        else:
+            yield value
+
+    def bind_state(self, names, values):
+        leaves = iter(values)
+
+        def rebuild(template):
+            if isinstance(template, tuple):
+                return tuple(rebuild(item) for item in template)
+            return next(leaves)
+        for name in names:
+            self.env[name] = rebuild(self.env[name])
+
+    def loop(self, node, callee=None):
+        automatic = isinstance(node, ast.For)
+        if automatic:
+            call = node.iter
+            target = node.target.id
+        else:
+            if len(node.items) != 1 or not isinstance(node.items[0].context_expr, ast.Call):
+                self.error("with supports one fr.affine_for context", node)
+            item = node.items[0]
+            call = item.context_expr
+            if not isinstance(item.optional_vars, ast.Name):
+                self.error("affine_for requires 'as <loop_name>'", node)
+            target = item.optional_vars.id
+            callee = self.expr(call.func)
+            if not isinstance(callee, Intrinsic) or callee.name != "affine_for":
+                self.error("with supports only fr.affine_for", node)
         if any(k.arg is None for k in call.keywords) or any(isinstance(x, ast.Starred) for x in call.args):
             self.error("argument expansion is not supported in affine_for", call)
         bound = callee.signature.bind(*call.args, **{k.arg: k.value for k in call.keywords})
         bound.apply_defaults()
-        attributes = self.loop_attributes(bound.arguments["attrs"], node)
         a = {k: self.expr(v) if isinstance(v, ast.AST) else v
              for k, v in bound.arguments.items() if k != "attrs"}
+        stages = a.get("num_stages")
+        if a.get("pipeline_hint") is not None:
+            if stages is not None:
+                self.error("num_stages and pipeline_hint cannot both be specified", node)
+            stages = a["pipeline_hint"]
+        attrs = self.loop_attributes(bound.arguments["attrs"], node, stages)
+        attributes = self.render_loop_attributes(attrs, node)
+        if automatic:
+            a["lower"], a["upper"] = ((0, a["start"]) if a["stop"] is None
+                                      else (a["start"], a["stop"]))
+            if isinstance(a["step"], Value) and a["step"].type == ty.index and a["step"].affine:
+                base, step = a["step"].affine.split_offset()
+                if base is None:
+                    a["step"] = step
+            if self.try_unroll(node, a, attrs):
+                return
+            names = self.carried_names(node)
+            a["iter_args"] = tuple(v for name in names for v in
+                                   self.flatten_state(self.env[name], self.env[name], node))
         if type(a["step"]) is not int or a["step"] <= 0 or a["step"] >= 2**63:
             self.error("affine_for step must be a positive i64 compile-time integer", node)
         lower = self.affine_bound(a["lower"])
@@ -948,14 +1109,20 @@ class Compiler:
         iv = Value(iv_name, ty.index, AffineExpr.variable(iv_name))
         carried = tuple(Value(self.builder.fresh(), v.type) for v in initial)
         results = tuple(Value(self.builder.fresh(), v.type) for v in initial)
-        frame = Loop(iv, carried, results)
+        frame = Loop(iv, carried, results, automatic=automatic)
         outer = self.env
         self.env = dict(outer)
-        self.env[item.optional_vars.id] = frame
+        self.env[target] = iv if automatic else frame
+        if automatic:
+            self.bind_state(names, carried)
         self.loops.append(frame)
         try:
             with self.builder.capture() as body:
                 self.statements(node.body)
+                if automatic:
+                    values = tuple(v for name in names for v in
+                                   self.flatten_state(self.env[name], outer[name], node))
+                    self.emit_yield(frame, tuple(self.as_value(v) for v in values))
                 if not frame.yielded:
                     if initial:
                         self.error("affine_for with iter_args requires a final fr.yield_", node)
@@ -964,9 +1131,10 @@ class Compiler:
             self.env = outer
             self.loops.pop()
             frame.active = False
-        # Loop-local definitions are not visible after the loop, even if the
-        # Python spelling shadows an outer value. Only handle.results escapes.
-        self.env[item.optional_vars.id] = frame
+        if automatic:
+            self.bind_state(names, results)
+        else:
+            self.env[target] = frame
         self.builder.node = node
         prefix = ", ".join(map(str, results)) + " = " if results else ""
         state = ""
