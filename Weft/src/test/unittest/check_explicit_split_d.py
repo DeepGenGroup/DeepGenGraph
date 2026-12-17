@@ -14,6 +14,7 @@ import numpy as np
 
 from check_attention_llvm_numerics import split_args
 from check_auto_pipeline_attention import DelayedDMA
+from check_packed_lds_banks import multiplicity
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'script'))
 from analyze_attention_codegen import llvm_report
@@ -24,10 +25,19 @@ class Model(DelayedDMA):
         super().__init__(*args, **kwargs)
         self.seen_k = False
         self.q_reads = 0
+        self.check_banks = False
+        self.b64_phases = [0, 0]
 
     def memory(self, ptr, ty, write=None):
         if write is None:
             regions = np.asarray(ptr)[self.active] >> 32
+            # Only the Q preload and K use ordinary b64 reads in this
+            # full-tile fixture. V uses a collective matrix instruction.
+            if self.check_banks and ty == '<4 x half>' and np.all(regions == 0):
+                assert self.active.all()
+                for phase in ptr.reshape(-1, 16):
+                    assert multiplicity(phase, 8) == 2, phase
+                    self.b64_phases[int(self.seen_k)] += 1
             if np.any(regions == 1):
                 assert not self.seen_k, "Q global load occurred after KV processing began"
                 self.q_reads += 1
@@ -68,7 +78,7 @@ def check_relative_mask(text):
     print('PASS relative mask comparisons use immediates in [0, 63]')
 
 
-def check(text, k_dma=None):
+def check(text, k_dma=None, auto_rows=False):
     pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
     assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
     print(f'Shared pool: {sum(map(int, pools))} bytes', flush=True)
@@ -121,9 +131,13 @@ def check(text, k_dma=None):
             q[:, -1, 0] = np.nan
         model = Model(text, q, k, v, head=head, block=block, scalar_args=(qlen, kvlen),
                       buffers=[q, k, v, np.full_like(q, np.inf)])
+        model.check_banks = auto_rows and qlen == kvlen == 384
         with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
             out = model.run().reshape(q.shape)
         assert not model.pending, 'outstanding DMA on kernel exit'
+        if model.check_banks:
+            assert all(model.b64_phases), 'missing Q or K b64 reads'
+            print('PASS two-way Q/K b64 phases', model.b64_phases)
         written = ~np.isinf(out)  # Keep written NaN rows observable.
         rows = written.all(axis=2)
         assert np.array_equal(written.any(axis=2), rows), 'partially written output row'
@@ -175,4 +189,13 @@ if __name__ == '__main__':
             check_pv_overlap(text)
         if options.get('relative-mask-immediates'):
             check_relative_mask(text)
-    check(text, options.get('k-dma'))
+    auto_rows = (options.get('wmma-layout') == '3.4' and options.get('qk-tile') == 32
+                 and options.get('swizzle-q', 'auto') == options.get('swizzle-k', 'auto') == 'auto'
+                 and not options.get('shared-copy-constraints') and 'k-dma' not in options)
+    if auto_rows and log.exists():
+        schedule = log.read_text()
+        for axis in (0, 1):
+            assert f'axis={axis} pack=1 rows=0 xor=7:4,8:5, copy=16B/' in schedule
+        assert 'buffer_load_dwordx2' not in text
+        print('PASS automatic Q/K row XOR and full-width DMA')
+    check(text, options.get('k-dma'), auto_rows)

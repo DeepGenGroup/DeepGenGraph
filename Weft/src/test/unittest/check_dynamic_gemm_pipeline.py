@@ -31,6 +31,11 @@ def check(artifacts):
     assert 'pipeline.slots = 2 : i64' in log
     assert 'pipeline.prefetch_distance = 1 : i64' in log
     assert 'weft.dynamic_stride_alignment = 16 : i64' in log
+    # The guarded 64x32 A tile keeps the runtime GM pitch while using the
+    # same 16-byte packet XOR as a statically aligned pitch.
+    assert re.search(r'weft\.shared_swizzles = array<i64: 7, 4, 8, 5>.*memref<64x32xf16, 3>', log)
+    assert re.search(r'weft\.async_copy_gm_to_shm .*weft\.dma_bytes = 16 : i64'
+                     r'.*weft\.dynamic_stride_alignment = 16 : i64.*memref<64x32xf16, 3>', log)
     assert 'buffer_load_dwordx4' in text
     assert 'capacity-guarded=0, pitch-guarded=4' in log
     assert '@llvm.amdgcn.ballot' not in text

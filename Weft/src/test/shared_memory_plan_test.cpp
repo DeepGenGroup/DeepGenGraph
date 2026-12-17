@@ -43,6 +43,91 @@ static LowerInfoMap makeLayouts(func::FuncOp function) {
   return layouts;
 }
 
+// Model the two MMAC operands with the same GM pitch and opposite logical
+// strides. Verify the DMA source independently of the consumer's thread order.
+static void checkRows(MLIRContext &ctx, HWSpecification &hw, int bk, bool key,
+                      ArrayRef<std::pair<int, int>> expected, int alignment = 16,
+                      bool dynamicPitch = false) {
+  auto dims = key ? std::to_string(bk) + "x32" : "32x" + std::to_string(bk);
+  std::string text = fixture;
+  for (size_t at = 0; (at = text.find("32x64", at)) != std::string::npos; at += dims.size())
+    text.replace(at, 5, dims);
+  std::string pitch = dynamicPitch ? "?" : "128";
+  std::string strides = key ? "1, " + pitch : pitch + ", 1";
+  std::string gm = "xf16, strided<[" + strides + "]>, 1>";
+  for (size_t at = 0; (at = text.find("xf16, 1>", at)) != std::string::npos; at += gm.size())
+    text.replace(at, 8, gm);
+  auto module = parseSourceString<ModuleOp>(text, &ctx);
+  check(bool(module), "parse source-order Q/K fixture");
+  auto fn = *module->getOps<func::FuncOp>().begin();
+  LowerInfoMap layouts;
+  fn.walk([&](AsyncCopyGmToShmOp op) {
+    if (!dynamicPitch)
+      op->setAttr("alignment", OpBuilder(&ctx).getI64IntegerAttr(alignment));
+  });
+  fn.walk([&](MulOp op) {
+    LowerInfo info(64);
+    info.base_layout.thread_creg = key ? coordXY_t{4,1} : coordXY_t{1,4};
+    info.base_layout.thread_creg_order = key ? coordXY_t{0,1} : coordXY_t{1,0};
+    info.base_layout.warp_layout = key ? coordXY_t{4,16} : coordXY_t{16,4};
+    info.base_layout.warp_layout_order = key ? coordXY_t{1,0} : coordXY_t{0,1};
+    info.base_layout.warp_repeat = {1,1};
+    info.base_layout.warp_repeat_order = {0,1};
+    info.thread_own_data_size = key ? coordXY_t{bk/4,2} : coordXY_t{2,bk/4};
+    info.block_repeat = key ? coordXY_t{bk/16,2} : coordXY_t{2,bk/16};
+    if (key) {
+      auto k = getAffineDimExpr(0, &ctx), n = getAffineDimExpr(1, &ctx);
+      info.logicalTransform = AffineMap::get(2, 0,
+          {k, n.floorDiv(16)*16 + (n%4)*4 + n.floorDiv(4)%4}, &ctx);
+    }
+    for (auto &operand : op->getOpOperands()) layouts.setOperandLowerInfo(operand, info);
+  });
+  SharedPlanningOptions options;
+  options.exportableDMABytes = {4,8,16};
+  if (dynamicPitch) {
+    auto unguarded = planSharedMemory(fn, layouts, hw, options);
+    check(!unguarded.groups.front().selected,
+          "aligned view origin alone cannot prove dynamic row alignment");
+    fn.walk([&](AsyncCopyGmToShmOp op) {
+      op->setAttr("weft.dynamic_stride_alignment", OpBuilder(&ctx).getI64IntegerAttr(alignment));
+    });
+  }
+  auto plan = planSharedMemory(fn, layouts, hw, options);
+  auto &group = plan.groups.front();
+  check(group.selected.has_value(), "select automatic row layout");
+  const auto &choice = group.candidates[*group.selected];
+  const auto &copy = choice.copies.front();
+  check(copy.bytesPerLane == alignment && choice.layout.packElements == 1 &&
+        choice.layout.xorSwizzles == expected, "derive XOR from BK and widest legal DMA");
+  check(choice.accesses.front().vectorBytes == 8 &&
+        choice.accesses.front().worstBankWays == (alignment == 16 ? 2 : 1),
+        "preserve 4xf16 reads and spread lanes across banks");
+  if (dynamicPitch) {
+    check(!copy.sourceOffsets, "never substitute a static pitch for a runtime stride");
+    // Move every other half to the adjacent row. The known column offsets
+    // are still consecutive, but no DMA packet can span the dynamic pitches.
+    if (!key && bk == 32 && alignment == 16) {
+      for (auto *alloc : group.group.allocations)
+        options.requestedSwizzles[alloc].emplace_back(1, 6);
+      auto split = planSharedMemory(fn, layouts, hw, options);
+      check(!split.groups.front().selected, "reject a dynamic row change within a packet");
+    }
+  }
+  auto forward = choice.layout.getLogicalToPhysicalMap(&ctx);
+  for (int row = 0; row < 32; ++row)
+    for (int k = 0; k < bk; ++k) {
+      auto addr = 2 * (row * bk + k);
+      for (auto [src,dst] : expected) addr ^= ((addr >> src) & 1) << dst;
+      SmallVector<int64_t> coords{key ? k : row, key ? row : k};
+      check(forward.compose(coords)[0] == addr/2 &&
+            copy.sourceCoordinates.compose({addr/2}) == coords,
+            "source coordinates and inverse XOR agree for every element");
+      if (!dynamicPitch)
+        check(copy.sourceOffsets.compose({addr/2})[0] == row*128 + k,
+              "source offsets include the static row pitch");
+    }
+}
+
 int main() {
   DialectRegistry registry;
   registry.insert<WeftDialect, func::FuncDialect, arith::ArithDialect,
@@ -53,6 +138,15 @@ int main() {
   auto function = *module->getOps<func::FuncOp>().begin();
   auto layouts = makeLayouts(function);
   auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, &context);
+  for (bool key : {false, true}) {
+    checkRows(context, *hw, 16, key, {{7,4}});
+    checkRows(context, *hw, 32, key, {{7,4},{8,5}});
+    checkRows(context, *hw, 64, key, {{7,4},{8,5},{9,6}});
+    checkRows(context, *hw, 128, key, {{8,4},{9,5},{10,6}});
+    checkRows(context, *hw, 32, key, {{7,3},{8,4},{9,5}}, 8);
+    checkRows(context, *hw, 32, key, {{7,4},{8,5}}, 16, true);
+    checkRows(context, *hw, 32, key, {{7,3},{8,4},{9,5}}, 8, true);
+  }
   auto groups = collectSharedBufferAccesses(function, layouts, *hw);
   check(groups.size() == 1 && groups[0].complete && groups[0].allocations.size() == 2,
         "selected allocations are one complete layout group");
@@ -76,18 +170,13 @@ int main() {
   options.searchSwizzles = false;
   auto plan = planSharedMemory(function, layouts, *hw, options);
   check(plan.groups.size() == 1 && plan.groups[0].selected, "generic layout/DMA plan selected");
-  bool found8 = false;
-  for (auto &candidate : plan.groups[0].candidates)
-    for (auto &copy : candidate.copies)
-      if (copy.bytesPerLane == 8) {
-        found8 = true; check(!copy.exportable, "8B capability is distinct from enabled export");
-      }
-  check(found8, "8B hardware-legal candidates are retained for inspection");
+  check(plan.groups[0].candidates.size() == 1,
+        "disabling swizzles leaves only the source-order layout");
   auto &chosen = plan.groups[0].candidates[*plan.groups[0].selected];
   check(chosen.legal && chosen.exportable && chosen.bankCost && chosen.accesses.size() == 2,
         "each consumer is assessed and unknown is distinct from zero");
   for (auto &copy : chosen.copies) {
-    check(copy.copyThreads == 64 && copy.bytesPerLane != 8, "selected export is executable");
+    check(copy.copyThreads == 64 && copy.bytesPerLane == 16, "select widest enabled export");
     auto src = copy.sourceOffsets;
     for (int64_t p = 0; p < 2048; ++p) {
       auto xy = copy.sourceCoordinates.compose({p});
@@ -111,7 +200,11 @@ int main() {
   check(!composed.groups[0].candidates.empty(), "composed swizzle is representable");
   bool legal8 = false;
   for (auto &candidate : composed.groups[0].candidates)
-    for (auto &copy : candidate.copies) legal8 |= candidate.legal && copy.bytesPerLane == 8;
+    for (auto &copy : candidate.copies)
+      if (candidate.legal && copy.bytesPerLane == 8) {
+        check(!copy.exportable, "8B capability is distinct from enabled export");
+        legal8 = true;
+      }
   check(legal8, "composed layout proves direct 8B DMA");
   // Its enabled alternative can use 4B; a forced 8B request must fail atomically.
   AsyncCopyGmToShmOp copy;

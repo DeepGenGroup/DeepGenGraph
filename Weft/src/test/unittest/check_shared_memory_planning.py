@@ -7,7 +7,7 @@ import re
 import check_shared_packing as packing
 from check_gemm_matrix_loads import fixture as matrix_fixture
 
-TOOL = Path(__file__).resolve().parents[1] / 'build/test/ThreadTilingTest'
+TOOL = packing.TOOL
 
 
 def run(source, args, out=None, ok=True):
@@ -37,7 +37,21 @@ def main():
         analysis_file = work / 'analysis.mlir'
         analyzed = run(source, ['--convert-weftbase-to-thread=shared-memory-planning=analyze matrix-loads=false'], analysis_file)
         assert 'Shared group 0' in analyzed.stderr and ' selected' in analyzed.stderr
-        assert 'bytes=8' in analyzed.stderr and 'exportable=0' in analyzed.stderr
+        assert 'bytes=16 threads=64 rounds=4 exportable=1' in analyzed.stderr
+        # The nominal tile is dense but the parent pitch is dynamic. With
+        # only an 8B pitch guarantee the default exporter must retry at 4B.
+        dynamic = source.replace('%global: memref<32x64xf16, 1>',
+            '%root: memref<?x?xf16, strided<[?,1]>, 1>').replace(
+            '  %task =', '''  %global = weft.buffer_view %root[0,0], ranges = [32,64]
+    : memref<?x?xf16, strided<[?,1]>, 1> -> memref<32x64xf16, 1>
+  %task =''')
+        analyze = ['--convert-weftbase-to-thread=shared-memory-planning=analyze matrix-loads=false']
+        assert ' selected' not in run(dynamic, analyze).stderr
+        guarded = dynamic.replace('alignment = 16 : i64}',
+            'alignment = 16 : i64, weft.dynamic_stride_alignment = 8 : i64}')
+        report = run(guarded, analyze).stderr
+        assert 'bytes=8 threads=64 rounds=8 exportable=0' in report
+        assert re.search(r' selected\n +copy access=0 bytes=4 .*exportable=1', report)
         assert 'weft.shared_plan' not in analysis_file.read_text()
         assert 'weft.shared_pack' not in analysis_file.read_text()
         renamed = source.replace('@matmul', '@unrelated_kernel').replace('%global', '%input_tensor').replace('%b', '%scratch')
@@ -55,13 +69,16 @@ def main():
             run(text, ['--weft-lower-async-copy'], work/f'lowered-{matrix}.mlir')
         print('PASS ordinary GEMM and matrix readers consume published plans through DMA lowering')
 
-        # A matrix read's collective bank cost remains unknown, but its packet
-        # placement must still participate in selection. In particular, XOR
-        # "off" must not suppress rows=1 (the 128x32 regression) or rows=2.
+        # Automatic matrix reads preserve row order. Explicit packet layouts
+        # remain valid even when XOR is disabled.
         for threads in (64, 128):
-            for rows, cols, expected in ((128, 32, 1), (32, 64, 2)):
+            for rows, cols, expected in ((128, 32, 1), (32, 64, 1), (32, 64, 2)):
                 matrix_source = matrix_fixture(k=rows, n=cols, threads=threads, owned=True)
                 matrix_source = matrix_source.replace('@gemm', '@packet_reader')
+                if expected == 2:
+                    matrix_source = matrix_source.replace('alignment = 16}',
+                        'alignment = 16, weft.shared_pack_axis = 1 : i64, '
+                        'weft.shared_pack = 8 : i64, weft.shared_packet_rows = 2 : i64}')
                 for xor_option in ('', ' swizzle-v=off swizzle-v-arg=1'):
                     options = 'dma-pack-mode=useKPack' + xor_option
                     analysis = run(matrix_source, [

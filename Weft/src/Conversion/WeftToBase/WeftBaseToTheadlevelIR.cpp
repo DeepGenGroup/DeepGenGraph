@@ -362,6 +362,7 @@ static LogicalResult bindSharedPlanningConstraints(func::FuncOp kernel,
   const StringRef roles[] = {"q", "k", "v"};
   for (unsigned i = 0; i < options.size(); ++i) {
     StringRef spec = options[i];
+    if (spec == "auto") continue;
     bool disabled = spec == "off" || spec == "0";
     if (spec == "on" || spec == "1") spec = "8:6";
     auto pair = spec.split(':');
@@ -3687,16 +3688,23 @@ static LogicalResult lowerGlobalToSharedCopy(
   Value buffer = destination;
   resolveViewAccess(rewriter, loc, buffer, indices);
   [&]() -> Value {
-    if (pack == 1 && !columnPacking && !columnMajorSource) {
+    // A masked/synchronous alternative shares its destination with the DMA
+    // arm. Even a plain row may cross an XOR packet boundary. Keep logical
+    // stores until the physical map can prove which elements stay adjacent.
+    bool planned = owned && aliases.commonAttribute("weft.shared_plan");
+    if (pack == 1 && !columnPacking && !columnMajorSource && !planned) {
       auto store = rewriter.create<vector::StoreOp>(loc, *converted, buffer, indices);
       markTiled(store, rewriter);
     } else {
       for (int64_t reg = 0; reg < width; ++reg) {
-        // Column packing keeps the original row-major producer intervals.
-        // Emit scalar logical stores so the physical pass can remap them all,
-        // then coalesce exactly the packets that remain contiguous.
-        auto at = pack > 1 ? coordinates(start, reg) : coordinates(composeAccessIndex(
-            rewriter, loc, rewriter.getAffineDimExpr(0) + reg, start));
+        // The transfer width divides the contiguous dimension and start is
+        // width-aligned. Keep one row base so adjacent stores can coalesce
+        // after applying the physical map, even on a partial tile.
+        auto at = coordinates(start, reg);
+        if (pack == 1) {
+          Value &minor = columnMajorSource ? at.front() : at.back();
+          minor = composeAccessIndex(rewriter, loc, rewriter.getAffineDimExpr(0) + reg, minor);
+        }
         Value target = destination;
         resolveViewAccess(rewriter, loc, target, at);
         Value scalar = rewriter.create<vector::ExtractOp>(loc, *converted,

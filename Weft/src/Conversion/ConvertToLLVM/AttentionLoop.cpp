@@ -537,6 +537,20 @@ bool foldMaskImmediates(ICmpInst &cmp) {
   if (!base || !match(base, m_And(m_Value(raw), m_ConstantInt(bits))) || bits >= 64)
     return false;
   auto possible = computeKnownBits(raw, cmp.getDataLayout()).getMaxValue().getLimitedValue();
+  // With swizzled rows, PRE can merge the thread index from the full and
+  // masked Q copy paths before the lane shift. Recover only bits proven
+  // zero on every incoming edge when value tracking stops at that PHI.
+  Value *index;
+  uint64_t shift;
+  if (match(raw, m_LShr(m_Value(index), m_ConstantInt(shift))) &&
+      index->getType()->getIntegerBitWidth() <= 64 && shift < 64) {
+    if (auto *phi = dyn_cast<PHINode>(index)) {
+      uint64_t incomingBits = 0;
+      for (Value *v : phi->incoming_values())
+        incomingBits |= computeKnownBits(v, cmp.getDataLayout()).getMaxValue().getZExtValue();
+      possible &= incomingBits >> shift;
+    }
+  }
   SmallVector<int> indices;
   SmallVector<uint32_t> offsets;
   unsigned width = rowTy->getNumElements();

@@ -1,7 +1,6 @@
 # Shared swizzle and grouped workgroups
 
-These optimizations are opt-in. Existing callers retain the previous layout and
-launch order. The implementation does not depend on `Attn_p2`, fixed SSA names,
+Q and K use automatic row swizzles by default. Workgroup reordering is optional. The implementation does not depend on `Attn_p2`, fixed SSA names,
 32 heads, a 128-dimensional head, or a fixed number of waves.
 
 Production LDS address canonicalization runs in ThreadIR through
@@ -37,9 +36,10 @@ this pass, plus verifier results and optional matching launch configurations.
 1. `convert-weft-to-base` materializes logical `gpu.block_id` operations.
 2. `weft-reorder-workgroups` optionally permutes these IDs, before async
    scheduling and thread tiling. Launch dimensions remain unchanged.
-3. `convert-weftbase-to-thread` runs LowerInfo inference and shared packing,
-   then selects DMA packing. **After the final DMA packing decision**, it
-   negotiates the requested swizzle and publishes `LowerInfo::shmIO` plus
+3. The thread and fragment tiling passes infer consumer coordinates with
+   LowerInfo. The shared planner uses the source unit stride for physical rows.
+   It proves the widest supported DMA for those rows before deriving an XOR
+   candidate. It publishes the selected map through `LowerInfo::shmIO` and
    allocation attributes.
 4. `pack-shared-memory` (also called by `lower-weft-fragments`) reconstructs
    that `ShmDataIODesc`, rewrites every supported alias/consumer, and uses the
@@ -53,17 +53,31 @@ this pass, plus verifier results and optional matching launch configurations.
 
 The ownership/MMAC layout in `LowerInfo::base_layout` is unchanged. Physical LDS
 swizzling belongs to `ShmDataIODesc`, not to the instruction's register layout.
-Doing it in initial LowerInfo inference alone would be incorrect: subsequent DMA
-planning can replace the original packing.
+
+For FP16 Q and K the physical rows contain BK elements. With a 128-byte
+bank span and DMA128, start at byte bit 4, stop before the first row bit or
+bit 7, and XOR in successive row bits starting above both the row and the
+bank span. For BK=32 this gives `7:4` and `8:5`. For BK=128 it gives
+`8:4`, `9:5`, `10:6`. Non-power-of-two rows limit the targets to bits
+inside an aligned subrow. The planner checks the full inverse source map
+and retains the plain row if the XOR gives no benefit.
+
+For a dynamic GM pitch, the planner follows the source view to the parent
+strides. A guarded async copy supplies `weft.dynamic_stride_alignment` in
+bytes. For each candidate DMA width, every packet must stay on one coordinate
+of each dynamic axis, with aligned, contiguous offsets on the known axes.
+The inverse map retains source coordinates so lowering can use the actual
+runtime pitch. Unguarded dynamic copies, including masked tails in separate
+buffers, keep their existing fallback layout.
 
 ## User options
 
 `MyTest` accepts named options without shifting its existing positional options:
 
 ```text
---swizzle-q=off|on|SOURCE_BIT:TARGET_BIT
---swizzle-k=off|on|SOURCE_BIT:TARGET_BIT
---swizzle-v=off|on|SOURCE_BIT:TARGET_BIT
+--swizzle-q=auto|off|on|SOURCE_BIT:TARGET_BIT
+--swizzle-k=auto|off|on|SOURCE_BIT:TARGET_BIT
+--swizzle-v=auto|off|on|SOURCE_BIT:TARGET_BIT
 --swizzle-q-arg=N
 --swizzle-k-arg=N
 --swizzle-v-arg=N
@@ -76,12 +90,11 @@ planning can replace the original packing.
 The corresponding MLIR thread-tiling pass options omit `--`; workgroup options
 belong to `weft-reorder-workgroups` and omit the `workgroup-` prefix.
 
-All three swizzles default to `off`. `on` / `1` is shorthand for `8:6`, and
+Q/K default to `auto` and V defaults to `off`. `on` / `1` is shorthand for `8:6`, and
 `off` / `0` disables the swizzle. Bits are **byte-address bits relative to the
 allocation**: target bit XORs source bit. Thus `8:6` implements
-`physical_byte ^= ((physical_byte >> 2) & 64)` on the already packed offset.
-Different roles may select different bit pairs. This is an explicit layout
-choice, not an automatic prediction that every enabled operand will get faster.
+`physical_byte ^= ((physical_byte >> 2) & 64)` on the allocation-relative offset.
+Explicit bit pairs override the automatically derived choice.
 
 Argument indices refer to the lowered function ABI. They default to `-1`, which
 uses string argument attributes `weft.shared_role = "q"`, `"k"`, or `"v"`.
@@ -101,21 +114,17 @@ convert-weftbase-to-thread="dma-pack-mode=useKPack swizzle-k=8:6 swizzle-q-arg=0
 ### Legality and limits
 
 - Static, owned, supported rank-two shared tiles and complete alias components.
-- Distinct source/target bits in `[4,30]`; low four byte bits remain unchanged.
+- Explicit role overrides require distinct byte bits in `[4,30]`. Automatic
+  swizzles preserve the low bits of the widest selected DMA packet.
 - Tile byte size must contain complete swizzle periods. No padding is added.
 - All async producers of an alias component must agree on the layout and pass
-  the existing all-packet 16-byte DMA proof with their actual source strides and
+  the all-packet proof for the selected DMA width with their actual source strides and
   alignment. The proof is repeated after view finalization.
 - Scalar/vector coalescing preserves packet offsets explicitly. Collective
   matrix readers must have a proven aligned, contiguous 16-byte footprint.
 - Unsupported escaping users/alias contracts are rejected for explicit requests.
   The current role planner supports async DMA producers; it does not invent a
   synchronous staging path or split DMA into smaller packets.
-
-In particular, the old Q `7:3` permutation is deliberately rejected: it moves
-bytes inside a 16-byte packet and caused the measured DMA/instruction regression.
-Q/V `8:6` are legal experimental layouts, not the same as that old Q scheme.
-Defaults remain off; the measured recommendation is K-only.
 
 ### Workgroup ordering
 

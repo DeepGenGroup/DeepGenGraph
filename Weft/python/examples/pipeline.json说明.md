@@ -1,6 +1,6 @@
 # pipeline.json 调优参数说明
 
-本文说明下方示例中的 **71 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
+本文说明下方示例中的 **64 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
 
 ## 配置格式与默认值
 
@@ -32,16 +32,9 @@
     "lds-reuse-words": 0,
     "retain-fragment-words": 32,
 
-    "dma-pack": "useKPack",
     "dma-export": "asm128",
     "shared-copy-constraints": "",
-    "k-dma": "64-swizzle",
-    "k-dma-arg": 1,
-    "swizzle-q": "off",
-    "swizzle-k": "8:6",
     "swizzle-v": "off",
-    "swizzle-q-arg": -1,
-    "swizzle-k-arg": -1,
     "swizzle-v-arg": -1,
 
     "auto-pipeline-slots": 0,
@@ -109,7 +102,7 @@
 | --- | --- | --- |
 | `pipeline` | `0` | `0/1`，控制旧手工软件流水调度，处理带 `pipeline.stage/order` 的循环。与基于循环提示的自动流水独立，`0` 不等于关闭所有流水。 |
 | `reorder` | `1` | `0/1`，控制展开后的指令重排，改善加载与计算的调度。与 workgroup 顺序无关。 |
-| `pack-shared` | `1` | `0/1`，控制共享内存操作数的物理打包及布局搜索。不是共享内存生命周期复用的总开关。 |
+| `pack-shared` | `1` | `0/1`，控制共享内存行布局及自动 XOR 规划。保留原选项名以兼容旧配置。 |
 | `wmma-layout` | `"3.3"` | WMMA 操作数传递布局：`"3.1"` / `"shared"`（共享内存）、`"3.2"` / `"shuffle"`（lane shuffle）、`"3.3"` / `"b-permute"`、`"3.4"` / `"inner-inst-b-permute"`。数字版本必须写成字符串。 |
 | `math` | `"strict"` | `"strict"`、`"mmac"`、`"mmac-exp2"`、`"mmac-recip"`、`"approx"`，控制浮点重结合、native exp2 和倒数归一化等，见下表。 |
 | `qk-tile` | `0` | QK 沿 head dimension 的归约分块大小。非负整数；`0` 按 DSL 提示和 DMA 策略自动选择。显式正值必须为 16 的倍数并整除 Q/K 对应 D，例如 D=128 时可用 `16/32/64/128`。严格模式不允许改变归约分组，此时需保持完整 QK D。 |
@@ -138,17 +131,26 @@
 
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
-| `dma-pack` | `"legacy"` | `"legacy"`：常规规划；`"useKPack"`：采用宽 DMA 打包，并可扩大未显式指定的 Attention 分块；`"noKPack"`：宽 DMA 策略中减少参与拷贝的 wave。后两者均要求 `WEFT_GM_TO_SHM_MODE="async"`，仍需满足实际布局和硬件约束。 |
+| `dma-pack` | `"legacy"` | `"legacy"`：常规规划；`"useKPack"`：要求最大 DMA 宽度，并可扩大未显式指定的 Attention 分块；`"noKPack"`：宽 DMA 策略中减少参与拷贝的 wave。后两者均要求 `WEFT_GM_TO_SHM_MODE="async"`，仍需满足实际布局和硬件约束。 |
 | `dma-export` | 随拷贝模式选择 | `"split32"`：将宽 DMA 拆成 dword；`"hcu128"`：宽 HCU intrinsic；`"asm128"`：buffer DMA inline asm，支持相应的 8/16 字节宽包。未指定时，async/hybrid 选择 `asm128`，其他模式选择 `split32`。JSON 中不接受 `"auto"`。 |
 | `shared-copy-constraints` | `""` | 为指定 ABI 输入设置早期共享拷贝约束。格式 `"arg:bytes[:src:dst],..."`，例如 `"1:8:9:3"`；空串不添加约束。`arg` 为有效的非负参数索引；`bytes` 为每 lane 的 `4/8/16` 字节；可选 XOR 位 `src/dst` 在 `0..30` 且不同。还须通过实际拷贝、布局和导出器合法性检查。 |
 | `k-dma` | `"128"` | 兼容参数：`"128"` 不添加额外的窄化约束；`"64"` 等价于对 `k-dma-arg` 添加 `arg:8`；`"64-swizzle"` 添加 `arg:8:9:3`。名称中的 64/128 是位宽；当前实现不是在 LLVM 阶段修改 K DMA。 |
 | `k-dma-arg` | `1` | 非负整数，`k-dma` 兼容约束所作用的函数 ABI 输入编号，从 0 开始。必须对应实际拷贝输入；不能仅凭“第二个矩阵操作数”推断它是 K。 |
-| `swizzle-q` | `"off"` | Q 共享内存物理地址 XOR 布局：`"off"` / `0` 关闭，`"on"` / `1` 等价于 `"8:6"`，也可显式写 `"源位:目标位"`。两位须不同且在 `4..30`，保留 16 字节包内地址。 |
-| `swizzle-k` | `"off"` | K 的共享内存 XOR 布局，可选值与 `swizzle-q` 相同。示例使用 `"8:6"`。 |
+| `swizzle-q` | `"auto"` | 自动根据行宽和 DMA 宽度设置 Q 的 XOR 位。`"off"` / `0` 关闭，`"on"` / `1` 等价于 `"8:6"`，也可显式写 `"源位:目标位"`。两位须不同且在 `4..30`，保留 16 字节包内地址。 |
+| `swizzle-k` | `"auto"` | K 的共享内存 XOR 布局，可选值与 `swizzle-q` 相同。 |
 | `swizzle-v` | `"off"` | V 的共享内存 XOR 布局，可选值与 `swizzle-q` 相同。 |
 | `swizzle-q-arg` | `-1` | `-1` 从 `weft.shared_role="q"` 元数据识别输入；非负整数显式指定 Q 的 ABI 参数编号。 |
 | `swizzle-k-arg` | `-1` | `-1` 从 `weft.shared_role="k"` 元数据识别输入；非负整数显式指定 K 的 ABI 参数编号。 |
 | `swizzle-v-arg` | `-1` | `-1` 从 `weft.shared_role="v"` 元数据识别输入；非负整数显式指定 V 的 ABI 参数编号。 |
+
+Q、K 默认沿全局内存的连续轴存放整行，分别对应 `[BM, BK]`、`[BN, BK]`。规划器先按对齐、源步长、完整 wave 和导出能力选择最大可用 DMA 宽度，再比较行内 XOR 与原始行布局的读取开销。无需手填位号。显式 `off` 禁用相应输入的 XOR。日志中的 `pack=1` 表示不交错行，`copy=16B` 表示每个 lane 搬运 128 位。
+
+| FP16 BK | 每行字节数 | DMA128 下的自动 XOR 候选 |
+|---:|---:|---|
+| 16 | 32 | `7:4` |
+| 32 | 64 | `7:4, 8:5` |
+| 64 | 128 | `7:4, 8:5, 9:6` |
+| 128 | 256 | `8:4, 9:5, 10:6` |
 
 Swizzle 位编号基于相对 allocation 的**字节地址**，含义为“目标位 XOR 源位”。例如 `8:6` 对应 `offset ^= ((offset >> 2) & 64)`。显式布局必须满足 tile 大小、alias、生产者及读取包的约束，不能将所有位数组合视为可用配置。`shared-copy-constraints` 的位范围与 `swizzle-q/k/v` 不同：前者参与 DMA 宽度的联合规划，因此 `9:3` 配合 8 字节包可以表达兼容 K 布局；后者要求保留 16 字节包。
 
@@ -262,19 +264,19 @@ Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只
 - `dma-pack="useKPack"` 或 `"noKPack"` 必须搭配环境中的 `"async"`，不是 `"hybrid"`。
 - `mask-add-bypass`、`local-reduce`、`defer-lane-sum` 中任意一个设为 `"approx"`，都要求 `math="approx"`。若将本示例改为 strict，应同时调整这些开关及 QK 分块。
 - `qk-tile`、`vo-tile` 是 head dimension 上的分块，不是 DSL 的 BM/BN，也不负责修改输入形状。显式值优先于对应 DSL 提示，`0` 才交由自动选择。
-- `k-dma="64-swizzle"` 与 `swizzle-k="8:6"` 是两项不同约束；示例同时使用它们，不应把它们理解为同一个开关的重复写法。
+- `k-dma="64-swizzle"` 与 `swizzle-k="8:6"` 是两项不同约束；示例已移除这两个手动约束，以便优先使用 DMA128。
 - `local-reduce-chains=16` 时，`local-reduce-min-inputs` 至少为 `32`；保留默认 `16` 会报错。
 - `pipeline=0`、`auto-pipeline-slots=0`、`auto-pipeline-distance=-1` 都不表示“关闭自动流水”：后两者会读取输入 IR 的循环提示。
 
 ## 显式切分 D 的因果 MHA
 
-[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_attention_causal_dynshape_tileD.py`](mha_attention_causal_dynshape_tileD.py) 单独选用。该预设使用 `wmma-layout="3.4"`、`k-dma="128"`、`swizzle-k="off"` 和 `relative-mask-immediates=1`。不传 `--pipeline` 时示例仍使用默认的 3.3 配置。
+[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_causal_dynshape_tileD.py`](mha_causal_dynshape_tileD.py) 单独选用。该预设使用 `wmma-layout="3.4"`、自动 Q/K 行内 XOR 和 `relative-mask-immediates=1`。不传 `--pipeline` 时示例仍使用默认的 3.3 配置。
 
 在仓库根目录运行以下命令可生成 LLVM IR。
 
 ```bash
 cmake --build Weft/build --target weftc -j8
-PYTHONPATH=Weft/python python3 Weft/python/examples/mha_attention_causal_dynshape_tileD.py \
+PYTHONPATH=Weft/python python3 Weft/python/examples/mha_causal_dynshape_tileD.py \
   --stage compile --compiler Weft/build/bin/weftc --q-len 4096 --kv-len 4096 \
   --pipeline Weft/python/examples/attention.causal.tileD.wmma34.pipeline.json
 ```

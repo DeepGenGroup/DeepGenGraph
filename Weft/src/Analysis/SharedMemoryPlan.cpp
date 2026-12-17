@@ -16,7 +16,7 @@ constexpr StringLiteral layoutAttrs[] = {
     "weft.shared_store_stride", "weft.shared_store_pair", "weft.shared_packet_rows",
     "weft.shared_swizzle_src", "weft.shared_swizzle_dst", "weft.shared_swizzles"};
 
-std::optional<coordXY_t> globalStrides(Value source) {
+std::optional<coordXY_t> globalStrides(Value source, AsyncCopyGmToShmOp issue = {}) {
   auto type = dyn_cast<MemRefType>(source.getType());
   if (!type || type.getRank() != 2) return std::nullopt;
   std::array<unsigned, 2> axes{0, 1};
@@ -37,8 +37,17 @@ std::optional<coordXY_t> globalStrides(Value source) {
   if (!type || type.getMemorySpaceAsInt() != 1 ||
       failed(type.getStridesAndOffset(strides, offset))) return std::nullopt;
   coordXY_t result{strides[axes[0]], strides[axes[1]]};
-  if (llvm::any_of(result, [](int64_t s) { return s <= 0 || ShapedType::isDynamic(s); }))
-    return std::nullopt;
+  for (int64_t stride : result) {
+    if (ShapedType::isDynamic(stride)) {
+      // A guarded copy proves pitch alignment, not a concrete pitch. Leave
+      // the dynamic marker intact for the per-packet proof in evaluate().
+      if (!issue) return std::nullopt;
+      auto proof = issue->getAttrOfType<IntegerAttr>("weft.dynamic_stride_alignment");
+      if (!proof || proof.getInt() <= 0) return std::nullopt;
+    } else if (stride <= 0) {
+      return std::nullopt;
+    }
+  }
   return result;
 }
 
@@ -111,7 +120,7 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
       return fail("copy must write the complete logical allocation before physical packing");
     result.kind = SharedAccessKind::AsyncCopy;
     result.source = copy.getSrc();
-    result.sourceStrides = globalStrides(copy.getSrc());
+    result.sourceStrides = globalStrides(copy.getSrc(), copy);
     result.sourceAlignment = copy.getAlignment();
     result.copyThreads = threads;
     if (auto attr = copy->getAttrOfType<IntegerAttr>("weft.copy_threads")) {
@@ -175,12 +184,32 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
   return result;
 }
 
-bool sameLayout(const ShmDataIODesc &a, const ShmDataIODesc &b) {
-  return a.packAxis == b.packAxis && a.packElements == b.packElements &&
-      a.pairStride == b.pairStride && a.storeStride == b.storeStride &&
-      a.storePair == b.storePair && a.packetRows == b.packetRows &&
-      a.swizzleSourceBit == b.swizzleSourceBit && a.swizzleTargetBit == b.swizzleTargetBit &&
-      a.xorSwizzles == b.xorSwizzles;
+// With one element per group the two existing map encodings are exactly
+// row-major [i,j] (axis=0) and row-major [j,i] (axis=1). Follow the source
+// unit stride, independently of the MMAC operand's lane distribution.
+unsigned rowMinorAxis(const SharedBufferGroup &group) {
+  for (const auto &access : group.accesses)
+    if (access.sourceStrides && access.kind == SharedAccessKind::AsyncCopy)
+      return (*access.sourceStrides)[0] == 1 && (*access.sourceStrides)[1] != 1 ? 0 : 1;
+  for (const auto &access : group.accesses)
+    if (access.sourceStrides)
+      return (*access.sourceStrides)[0] == 1 && (*access.sourceStrides)[1] != 1 ? 0 : 1;
+  return 1;
+}
+
+// Fold row bits above the bank span into the in-row bank bits, preserving
+// every byte of each DMA packet. For a non-power-of-two pitch only permute
+// within aligned subrows so that no packet crosses a row boundary.
+bool swizzleRows(ShmDataIODesc &io, uint64_t rowBytes, unsigned packetBytes,
+                 const HWSpecification &hw) {
+  uint64_t span = hw.dataCopyInfo.bankcount * hw.dataCopyInfo.singleBankBytes;
+  if (!llvm::isPowerOf2_64(span) || !llvm::isPowerOf2_64(packetBytes)) return false;
+  unsigned bankBits = llvm::Log2_64(span);
+  unsigned src = std::max(bankBits, llvm::Log2_64_Ceil(rowBytes));
+  unsigned end = std::min(bankBits, llvm::Log2_64(rowBytes & -rowBytes));
+  for (unsigned dst = llvm::Log2_64(packetBytes); dst < end; ++dst, ++src)
+    if (!io.appendXorSwizzle(src, dst)) break;
+  return io.hasSwizzle();
 }
 
 // Cache logical coordinates once per access. Lane is the inner dimension so
@@ -310,7 +339,9 @@ SharedLayoutCandidate evaluate(const SharedBufferGroup &group, ShmDataIODesc lay
       copy.access = i; copy.copyThreads = access.copyThreads;
       copy.totalElements = total;
       copy.sourceCoordinates = inverse;
-      copy.sourceOffsets = layout.getGlobalSourceMap(ctx, *access.sourceStrides);
+      const auto &strides = *access.sourceStrides;
+      if (!llvm::any_of(strides, [](int64_t s) { return ShapedType::isDynamic(s); }))
+        copy.sourceOffsets = layout.getGlobalSourceMap(ctx, strides);
       if (access.kind == SharedAccessKind::SyncCopy) {
         if (options.requireMaximumDMA && isa<AsyncCopyGmToShmOp>(access.op))
           return reject("synchronous copy cannot satisfy requested maximum-width DMA");
@@ -328,8 +359,14 @@ SharedLayoutCandidate evaluate(const SharedBufferGroup &group, ShmDataIODesc lay
         if (access.requestedDMABytes && dma.bytesPerLane != access.requestedDMABytes) continue;
         if (requireExportable && !llvm::is_contained(options.exportableDMABytes, dma.bytesPerLane)) continue;
         if (dma.bytesPerLane <= best || total * group.elementBytes % (hw.getWarpsize() * dma.bytesPerLane)) continue;
-        if (ShmDataIODesc::selectDMATransferBytes(hw, copy.sourceOffsets, total,
-              group.elementBytes, access.sourceAlignment, dma.bytesPerLane) != dma.bytesPerLane) continue;
+        // Dynamic pitches require both a guarded alignment and an unchanged
+        // coordinate on every dynamic axis throughout each inverse-mapped packet.
+        unsigned legalBytes = copy.sourceOffsets
+            ? ShmDataIODesc::selectDMATransferBytes(hw, copy.sourceOffsets, total,
+                  group.elementBytes, access.sourceAlignment, dma.bytesPerLane)
+            : selectAsyncDMATransferBytes(cast<AsyncCopyGmToShmOp>(access.op),
+                  dma.bytesPerLane, copy.sourceCoordinates, strides);
+        if (legalBytes != dma.bytesPerLane) continue;
         best = dma.bytesPerLane;
       }
       if (!best) {
@@ -562,11 +599,6 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
       g.complete = false; g.reason = "malformed physical-layout constraint";
       plan.groups.push_back(std::move(gp)); continue;
     }
-    SmallVector<ShmDataIODesc, 0> bases;
-    auto addBase = [&](const ShmDataIODesc &io) {
-      if (llvm::none_of(bases, [&](const auto &b) { return sameLayout(b, io); })) bases.push_back(io);
-    };
-    addBase(*original);
     bool fixed = llvm::any_of(ArrayRef(layoutAttrs).take_front(6),
         [&](StringRef key) { return storage->hasAttr(key); });
     bool explicitSwizzle = original->hasSwizzle() || swizzleRequest.has_value() ||
@@ -575,85 +607,46 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
       g.reason = "automatic physical layout search disabled";
       plan.groups.push_back(std::move(gp)); continue;
     }
-    if (!fixed && options.searchLayouts) {
-      auto addWithSwizzles = [&](ShmDataIODesc io) {
-        io.swizzleSourceBit = original->swizzleSourceBit;
-        io.swizzleTargetBit = original->swizzleTargetBit;
-        io.xorSwizzles = original->xorSwizzles;
-        addBase(io);
-      };
-      for (int axis : {0, 1})
-        for (int pack = 1; pack * g.elementBytes <= 16; pack *= 2) {
-          auto io = ShmDataIODesc::getPacked(g.shape, g.elementBytes, axis, pack);
-          if (!io) continue;
-          addWithSwizzles(*io);
-          if (axis == 0 && pack * g.elementBytes <= 8)
-            for (int64_t stride = pack; stride <= g.shape[0] / 2; stride *= 2) {
-              auto paired = ShmDataIODesc::getPacked(g.shape, g.elementBytes, axis, pack, stride);
-              if (paired) addWithSwizzles(*paired);
-            }
-          if (axis == 1)
-            // rows=1 is the row-major packet layout, distinct from rows=0.
-            // A fixed XOR (including explicit "off") constrains only XOR,
-            // not the underlying physical packet placement.
-            for (int64_t rows = 1; rows <= std::min<int64_t>(g.shape[0], hw.getWarpsize()); rows *= 2) {
-              auto packets = ShmDataIODesc::getPacked(g.shape, g.elementBytes, axis, pack, 0, 0, 0, rows);
-              if (packets) addWithSwizzles(*packets);
-            }
-        }
+
+    unsigned minor = rowMinorAxis(g);
+    unsigned matrixBytes = 0;
+    for (const auto &access : g.accesses)
+      if (access.kind == SharedAccessKind::MatrixRead) matrixBytes = access.requiredPacketBytes;
+    auto base = *original;
+    if (!fixed) {
+      // Matrix instructions require explicit packet metadata. rows=1 keeps
+      // their ordinary row-major order without interleaving different rows.
+      auto rows = matrixBytes
+          ? ShmDataIODesc::getPacked(g.shape, g.elementBytes, 1,
+                                     matrixBytes / g.elementBytes, 0, 0, 0, 1)
+          : ShmDataIODesc::getPacked(g.shape, g.elementBytes, 1 - minor, 1);
+      if (!rows) {
+        g.reason = "cannot represent source-order rows";
+        plan.groups.push_back(std::move(gp)); continue;
+      }
+      base = *rows;
+      base.swizzleSourceBit = original->swizzleSourceBit;
+      base.swizzleTargetBit = original->swizzleTargetBit;
+      base.xorSwizzles = original->xorSwizzles;
     }
-    auto addCandidate = [&](ShmDataIODesc io) {
+    auto addCandidate = [&](const ShmDataIODesc &io) {
       auto candidate = evaluate(g, io, samples, hw, options, false);
       bool retry = candidate.legal && !candidate.exportable;
       gp.candidates.push_back(std::move(candidate));
-      if (retry) {
-        auto enabled = evaluate(g, io, samples, hw, options, true);
-        if (enabled.legal) gp.candidates.push_back(std::move(enabled));
-      }
+      if (retry) gp.candidates.push_back(evaluate(g, io, samples, hw, options, true));
     };
-    for (const auto &base : bases) addCandidate(base);
-    // Search generic bank-address bits, bounded by the allocation's complete
-    // XOR periods. No kernel name, ABI argument or tensor role participates.
-    if (options.searchSwizzles && !explicitSwizzle && hw.dataCopyInfo.bankcount > 0 &&
-        hw.dataCopyInfo.singleBankBytes > 0) {
-      unsigned bankBits = llvm::Log2_64(hw.dataCopyInfo.bankcount * hw.dataCopyInfo.singleBankBytes);
-      unsigned granule = 16;
-      for (const auto &dma : hw.dataCopyInfo.dmaTransfers)
-        granule = std::min(granule, dma.bytesPerLane);
-      unsigned lowBit = llvm::Log2_64(std::max<uint64_t>(granule, g.elementBytes));
-      // Expand only the best few physical bases to bound compile time. This is
-      // a deterministic heuristic; legality is still checked for every access.
-      SmallVector<unsigned> order;
-      for (unsigned i = 0; i < gp.candidates.size(); ++i)
-        if (gp.candidates[i].legal && gp.candidates[i].bankCost) order.push_back(i);
-      llvm::stable_sort(order, [&](unsigned a, unsigned b) {
-        auto &x = gp.candidates[a]; auto &y = gp.candidates[b];
-        return std::make_tuple(*x.bankCost, x.dmaInstructions, x.addressCost) <
-               std::make_tuple(*y.bankCost, y.dmaInstructions, y.addressCost);
-      });
-      SmallVector<ShmDataIODesc, 0> seeds;
-      for (unsigned i : ArrayRef(order).take_front(3)) seeds.push_back(gp.candidates[i].layout);
-      for (const auto &seed : seeds)
-        for (unsigned src = bankBits; src < bankBits + 3; ++src)
-          for (unsigned dst = lowBit; dst < bankBits; ++dst) {
-            auto io = seed;
-            if (io.appendXorSwizzle(src, dst)) addCandidate(io);
-          }
-      // A second XOR can improve a different bank bit. Apply in order, and
-      // let the inverse and every producer prove the composed permutation.
-      std::optional<unsigned> best;
-      for (unsigned i = 0; i < gp.candidates.size(); ++i) {
-        auto &c = gp.candidates[i];
-        if (c.legal && c.bankCost && (!best || *c.bankCost < *gp.candidates[*best].bankCost)) best = i;
-      }
-      if (best && gp.candidates[*best].layout.hasSwizzle()) {
-        auto seed = gp.candidates[*best].layout;
-        for (unsigned src = bankBits; src < bankBits + 3; ++src)
-          for (unsigned dst = lowBit; dst < bankBits; ++dst) {
-            auto io = seed;
-            if (io.appendXorSwizzle(src, dst)) addCandidate(io);
-          }
-      }
+    addCandidate(base);
+    // Determine the widest legal, exportable transfer *before* choosing XOR
+    // bits. Keep the plain layout as a fallback and re-prove the inverse map.
+    const auto &plain = gp.candidates.back();
+    if (!fixed && !explicitSwizzle && options.searchSwizzles && !matrixBytes &&
+        plain.legal && plain.exportable && !plain.copies.empty()) {
+      unsigned packetBytes = 0;
+      for (const auto &copy : plain.copies)
+        packetBytes = std::max(packetBytes, copy.bytesPerLane);
+      if (!packetBytes) packetBytes = 16; // Synchronous vector copies.
+      if (swizzleRows(base, g.shape[minor] * g.elementBytes, packetBytes, hw))
+        addCandidate(base);
     }
     for (auto &c : gp.candidates)
       for (auto &other : gp.candidates)
@@ -670,6 +663,12 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
       };
       if (fallbackCount(c) != fallbackCount(prev)) {
         if (fallbackCount(c) < fallbackCount(prev)) gp.selected = i;
+        continue;
+      }
+      // All producers cover the same allocation. Fewer DMA instructions
+      // means wider transfers, even if narrower packets would save LDS cycles.
+      if (c.dmaInstructions != prev.dmaInstructions) {
+        if (c.dmaInstructions < prev.dmaInstructions) gp.selected = i;
         continue;
       }
       // An unmodelled sub-dword access must not pin selection merely because
@@ -690,13 +689,12 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
           else ++unknown;
         }
         return std::make_tuple(unknown, known, packets, candidate.ldsInstructions,
-                               candidate.dmaInstructions, candidate.addressCost);
+                               candidate.addressCost);
       };
       if (!c.bankCost && !prev.bankCost && partialScore(c) < partialScore(prev)) gp.selected = i;
-      // Among fully known plans prefer LDS service, then transfer count.
       if (c.bankCost && prev.bankCost &&
-          std::make_tuple(*c.bankCost, c.dmaInstructions, c.ldsInstructions, c.addressCost) <
-          std::make_tuple(*prev.bankCost, prev.dmaInstructions, prev.ldsInstructions, prev.addressCost))
+          std::make_tuple(*c.bankCost, c.ldsInstructions, c.addressCost) <
+          std::make_tuple(*prev.bankCost, prev.ldsInstructions, prev.addressCost))
         gp.selected = i;
     }
     if (!gp.selected) g.reason = "no exportable candidate satisfies all accesses and constraints";

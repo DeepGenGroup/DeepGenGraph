@@ -362,8 +362,8 @@ calls are needed. The exported SDPA runner uses an explicit bottom-right mask
 because SDPA's `is_causal=True` uses top-left alignment.
 Recompile existing top-left HSACO binaries before running these examples.
 
-SWA uses `attention.swa.pipeline.json`: async Q/V 128-bit and K 64-bit DMA,
-K LDS swizzle, retained Q fragments, and V double buffering. Its aligned
+SWA uses `attention.swa.pipeline.json`: the widest legal DMA for Q/K/V,
+automatic Q/K row swizzles, retained Q fragments, and V double buffering. Its aligned
 `fr.maximum` loop lower bound skips expired KV tiles. With BM=BN=128 and a
 512-key window, each query block visits at most five tiles for aligned
 `kvLen-qLen`, or six for unaligned offsets, independent of prefix length.
@@ -489,7 +489,7 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | Options | Values / meaning |
 | --- | --- |
 | `pipeline` | `0/1`: legacy manual software-pipeline scheduling. |
-| `reorder`, `pack-shared` | `0/1`: fragment instruction reordering and shared-storage packing. |
+| `reorder`, `pack-shared` | `0/1`: fragment instruction reordering and source-order LDS layout planning. |
 | `wmma-layout` | `3.1/shared`, `3.2/shuffle`, `3.3/b-permute`, `3.4/inner-inst-b-permute`. |
 | `math` | `strict`, `mmac`, `mmac-exp2`, `mmac-recip`, `approx`. |
 | `qk-tile`, `vo-tile` | Nonnegative; `0` uses automatic selection, including DSL attention tile hints. Hardware/lowering restrictions still apply. |
@@ -499,7 +499,7 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `dma-export` | `split32`, `hcu128`, `asm128`; target/toolchain support differs. |
 | `shared-copy-constraints` | Empty disables; otherwise `arg:bytes[:src:dst],...`. |
 | `k-dma`, `k-dma-arg` | Compatibility spelling for early shared-copy constraints: `128/64/64-swizzle` and a nonnegative argument index. |
-| `swizzle-q`, `swizzle-k`, `swizzle-v` | `off`, `on` (8:6), or `source:target` LDS byte-bit XOR. |
+| `swizzle-q`, `swizzle-k`, `swizzle-v` | `auto` (Q/K default), `off` (V default), `on` (8:6), or `source:target` LDS byte-bit XOR. Automatic XORs preserve the widest legal DMA packet. |
 | `swizzle-q-arg`, `swizzle-k-arg`, `swizzle-v-arg` | `-1` uses DSL role metadata; nonnegative values explicitly select the buffer argument. |
 | `auto-pipeline-slots` | Nonnegative; `0` uses loop annotations. |
 | `auto-pipeline-distance` | `-1` uses hints; `0` only versions buffers; positive values specify distance. |

@@ -64,7 +64,9 @@ struct SharedCopyPlan {
   AffineMap destination;
   // Physical element -> source-view coordinates. Source SSA retains origin.
   AffineMap sourceCoordinates;
-  AffineMap sourceOffsets; // Element offset relative to source view origin.
+  // Element offset relative to the source view origin. Null for dynamic
+  // pitches: sourceCoordinates and the runtime descriptor determine the offset.
+  AffineMap sourceOffsets;
   bool exportable = false;
 };
 

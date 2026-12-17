@@ -1,5 +1,5 @@
 # =============================================================================
-# Weft Attention 优化汇总（2026-12-16，按当前 weftc 源码整理）
+# Weft Attention 优化汇总（2026-12-17，按当前 weftc 源码整理）
 # =============================================================================
 #
 # PIPELINE 按编译顺序列出 Pass、分析和导出步骤。后面的 Python 伪代码展示
@@ -17,6 +17,12 @@
 # Python 入口 Weft/python/weft/compiler.py 的 graphir_to_llvmir 先单独导出 BlockIR，
 # 再以它为输入编译 LLVM。PipelineConfig.flags 默认选择 wmma-layout=3.3（b-permute），
 # 仅 opt_level=3 时默认打开 O3。Weft/python/examples/*.pipeline.json 可覆盖这些设置。
+#
+# 固定执行的 ThreadIR 清理
+#   SimplifyBoundedAffine 利用循环范围折叠整除和取模。ThreadElideBackedgeBarrier 利用已有
+#   等待消除重复同步，仍遵守 CP-SAT 和 thread-compute 分组消融约束。两项均无单独开关。
+#   收益指命中后省去的索引运算或屏障。循环展开会增加代码量，不变量外提可能延长寄存器
+#   活跃区间，这类变换保留调优开关。
 #
 # 术语
 #   tile 是一个 workgroup 处理的矩阵块，fragment 是其中分给单个线程的部分。
@@ -292,12 +298,12 @@ PIPELINE = [
     #         将相邻小包合并到最宽 128 位。--reorder=0 仍执行这一步。
     #   42.4  允许重排时，reorderUnrolledOperations 在直线代码窗口内按依赖交错访存与计算。
     # AffineLoopNormalize → Mem2Reg → VectorSafeCanonicalizer。
-    (43, "SimplifyBoundedAffine", "Thread", "--simplify-bounded-affine=1（默认）",
+    (43, "SimplifyBoundedAffine", "Thread", "固定执行，随后规范化和 CSE",
      "利用常量 affine.for 边界化简 affine.apply 中的向下取整除法和取模，保留纯线程索引的形式。"),
     #   43.1  loopRange 取迭代变量的保守区间 [lower, upper-1]。对正整数除数 d，将被除数拆为 q*d+r。
     #   43.2  若含循环变量的 r 始终落在同一周期 [k*d, (k+1)*d)，则商为 q+k，余数为 r-k*d。
     #         从内向外化简，外层取模还可去掉内层化简后暴露的 d 的倍数。
-    # 延后的 ReorderWorkgroups 在此执行，即使关闭了上面的范围化简。
+    # 延后的 ReorderWorkgroups 在范围化简和 CSE 之后执行。
     (44, "CanonicalizeThreadLDSAddresses", "Thread", "显式开启 swizzle，或配对预取、QK 交错需要地址证明",
      "统一 LDS 读的基址和字节偏移，为后续配对或交错提供地址证明。首次证明后仅在仍有候选时重跑。"),
     #   44.1  从静态步长、偏移和连续向量访问推导字节地址，检查访问宽度和对齐。
@@ -331,156 +337,162 @@ PIPELINE = [
     #         （1 ≤ n ≤ 255），验证移动计划后才将两次读排在一起并标记。
     #   49.4  仅当配对移走了某个发射位置的全部读且没有未知访问时，才撤掉对应 MMA 锚点。
     #         对保留的锚点在 MMA 前后插入调度屏障，给内联汇编补上 weft.scheduled_mma。
-    (50, "ThreadInterleaveMMAChains", "Thread", "非 CP-SAT，先 --pv-interleave 再 --qk-interleave，分别取 0|1|2|4",
+    (50, "ThreadScheduleLDSMMA", "Thread", "非 CP-SAT，thread-scheduling 组内固定执行",
+     "在同一访存区间内交错 LDS 读和独立的 MMA 累加链，跳过已调度的 MMA 和受保护的读对。"),
+    #   50.1  要求 A/B 均来自区间内的 LDS 读，匹配 2..16 条等深链，每链至少 2 个 MMA，总数不超过 128。
+    #   50.2  每组最多 4 条链，按首次使用安排读取。若同时活跃的读结果超过 32 个 word，放弃改写。
+    #   50.3  验证操作顺序，在 LDS 读和 MMA 切换处插入调度屏障。见 ThreadInterleaveMMAChains.cpp。
+    (51, "ThreadInterleaveMMAChains", "Thread", "非 CP-SAT，先 --pv-interleave 再 --qk-interleave，分别取 0|1|2|4",
      "按指定宽度交错独立的 MMA 累加链。0 关闭，1 保留串行顺序，2/4 交错发射。"),
-    #   50.1  getChain 沿 C 操作数回溯，按输入来源筛选等深链。先尝试整组调度，失败时缩小到
+    #   51.1  getChain 沿 C 操作数回溯，按输入来源筛选等深链。先尝试整组调度，失败时缩小到
     #         独立窗口，或按相同的输入包集合分组。
-    #   50.2  PV 使用 matrix/none，只用已就绪的矩阵读。QK 使用 lds/bounded，可提前读取和计算地址，
+    #   51.2  PV 使用 matrix/none，只用已就绪的矩阵读。QK 使用 lds/bounded，可提前读取和计算地址，
     #         不可拆散已有读对。--qk-prefetch-words 对去重后的输入包计费，含已就绪的包。
-    #   50.3  schedule 校验 SSA 顺序后提交，分别按 PV、QK 的 guard-group 设置调度屏障。
+    #   51.3  schedule 校验 SSA 顺序后提交，分别按 PV、QK 的 guard-group 设置调度屏障。
     # 驱动在 QK 交错前按需复用 CanonicalizeThreadLDSAddresses。CP-SAT 可做地址证明，但跳过两次交错。
-    (51, "ThreadScheduleSoftmaxFragments", "Thread", "非 CP-SAT，--softmax-fragments=fragment|pv",
+    (52, "ThreadScheduleSoftmaxFragments", "Thread", "非 CP-SAT，--softmax-fragments=fragment|pv",
      "把 exp2、FP32 分母累加和 FP16 打包安排到对应片段，保持原求和依赖。"),
-    #   51.1  matchPacket 匹配四元素 FP32 exp2 到 FP16 的截断，要求结果供同块 MMA 的 A 输入使用。
-    #   51.2  收集可移动的纯计算及已就绪的分母加法。fragment 以原转换位置为锚点，pv 以首次消费为锚点。
-    #   51.3  检查 SSA 和已固定的访存、MMA 顺序，再移动操作并插入屏障。发生改写才标记 weft.softmax_fragments。
+    #   52.1  matchPacket 匹配四元素 FP32 exp2 到 FP16 的截断，要求结果供同块 MMA 的 A 输入使用。
+    #   52.2  收集可移动的纯计算及已就绪的分母加法。fragment 以原转换位置为锚点，pv 以首次消费为锚点。
+    #   52.3  检查 SSA 和已固定的访存、MMA 顺序，再移动操作并插入屏障。发生改写才标记 weft.softmax_fragments。
     # sched_barrier 置位表示允许该类指令跨越。MMA 交错用 0x406，片段预取锚点用 0x404
     # 以额外限制 VALU，softmax 打包边界用 0x004，只允许 SALU 跨越。见 ThreadScheduleUtils.h。
-    (52, "ThreadElideBackedgeBarrier", "Thread", "非 CP-SAT，--elide-backedge-barrier=1（默认）",
+    (53, "ThreadElideBackedgeBarrier", "Thread", "非 CP-SAT，thread-compute 组内固定执行",
      "当下一轮等待与循环出口等待都能保护旧读者时，删除冗余的循环尾 barrier。"),
-    #   52.1  检查跨轮 K0 的 shared-plan-v1 标记和控制流一致性，确认尾屏障后只剩寄存器操作。
-    #   52.2  核对入口首次等待使用循环携带的 token，出口在其他副作用之前等待对应循环结果。
-    #         只删除尾屏障，保留覆盖零轮和最后一轮的出口等待。
-    (53, "LowerWeftAsyncCopy", "Thread → 目标操作", "默认，sync 禁用异步发射",
+    #   53.1  检查跨轮 K0 的 shared-plan-v1 标记和控制流一致性，确认尾屏障后只剩寄存器操作。
+    #   53.2  核对入口首次等待使用循环携带的 token，出口在其他副作用之前等待对应循环结果。
+    #         每个命中的循环每轮少一次屏障，保留覆盖零轮和最后一轮的出口等待。
+    # check_causal_tail_specialization.py 的 S=516 用例与旧版单独关闭该项对比，导出的 LLVM 中
+    # s.barrier 静态调用从 38 减至 37，vmcnt(0) 仍为 13 处，MMAC 仍为 512 条。未测 GPU 耗时。
+    (54, "LowerWeftAsyncCopy", "Thread → 目标操作", "默认，sync 禁用异步发射",
      "按已选宽度和布局生成目标搬运、等待与发布同步。"),
-    #   53.1  validateAsyncTaskTokens 校验任务关系。检查所有 copy 的视图和线程数，异步模式要求完整 wave64。
-    #   53.2  selectAsyncDMATransferBytes 选择包宽，复核已发布的源、目的映射和元素总数。计划失效时报错。
-    #   53.3  优先直接 DMA。未发布目的映射且无法直搬时，可先按源存储顺序搬入临时 LDS，
+    #   54.1  validateAsyncTaskTokens 校验任务关系。检查所有 copy 的视图和线程数，异步模式要求完整 wave64。
+    #   54.2  selectAsyncDMATransferBytes 选择包宽，复核已发布的源、目的映射和元素总数。计划失效时报错。
+    #   54.3  优先直接 DMA。未发布目的映射且无法直搬时，可先按源存储顺序搬入临时 LDS，
     #         在匹配的 wait 处重排。两种 DMA 均不可行时，指定了包宽则报错，否则回退到同步复制。
-    #   53.4  DMA 包数能均分且每线程不超过 16 包时逐轮静态发射，否则保留循环。DMA 发射后生成 asyncmark。
-    #   53.5  异步模式下在 wait 处生成 wait.asyncmark(0)，随后执行块同步。临时 LDS 重排后再同步一次，
+    #   54.4  DMA 包数能均分且每线程不超过 16 包时逐轮静态发射，否则保留循环。DMA 发射后生成 asyncmark。
+    #   54.5  异步模式下在 wait 处生成 wait.asyncmark(0)，随后执行块同步。临时 LDS 重排后再同步一次，
     #         最后由 lowerAsyncTaskTokens 消除任务 token。
-    (54, "LowerGPUShuffleToROCDL", "Thread → ROCDL", "默认，随后规范化和 CSE",
+    (55, "LowerGPUShuffleToROCDL", "Thread → ROCDL", "默认，随后规范化和 CSE",
      "在结构化循环仍可见时展开 gpu.shuffle，暴露 lane 编号和跨 lane 访问索引。"),
-    (55, "HoistWaveInvariants", "Thread / ROCDL", "--hoist-lds-bases 和 --hoist-lane-shuffles 默认均为 1",
+    (56, "HoistWaveInvariants", "Thread / ROCDL", "--hoist-lds-bases 和 --hoist-lane-shuffles 默认均为 1",
      "分别外提循环不变的 LDS 基址准备和 lane 索引计算。"),
-    #   55.1  hoistStructured 从内向外处理控制流一致的 affine/scf 循环，追踪 DMA 基址的 readfirstlane
+    #   56.1  hoistStructured 从内向外处理控制流一致的 affine/scf 循环，追踪 DMA 基址的 readfirstlane
     #         和 shuffle 索引的 mbcnt 等依赖。
-    #   55.2  按依赖顺序外提，按需将 shuffle 的准备操作移到入口，mergeEntryReads 合并入口块内重复的读取。
-    #   55.3  若输入中已有 LLVM 函数，则分析其控制流图，只外提满足一致性要求的顶层计数循环中的
+    #   56.2  按依赖顺序外提，按需将 shuffle 的准备操作移到入口，mergeEntryReads 合并入口块内重复的读取。
+    #   56.3  若输入中已有 LLVM 函数，则分析其控制流图，只外提满足一致性要求的顶层计数循环中的
     #         不变量，再做 CSE 并合并入口块中操作数相同的 readfirstlane。
-    (56, "ThreadSoftmaxCvtPack", "Thread", "--softmax-cvt-pack=rtz，改写要求 math=approx 或 mmac-exp2",
+    (57, "ThreadSoftmaxCvtPack", "Thread", "--softmax-cvt-pack=rtz，改写要求 math=approx 或 mmac-exp2",
      "只替换 exp2 的四元素 FP32 → FP16 转换且所有用户均为 MMA 的 A 输入。向零舍入改变精度，分母仍用 FP32。"),
     # 记录 asm128 的逐参数分配大小，按需复用 AnalyzeRegisterPressure 观察 ThreadIR。
 
     # ── MLIR 后端（Conversion/ConvertToLLVM/LowerPipe.cpp）──────────────────
-    (57, "firstLowering", "MLIR 驱动", "默认，最后一次 wave CSE 有改动或启用 cvt-pack 时先做 CSE",
+    (58, "firstLowering", "MLIR 驱动", "默认，最后一次 wave CSE 有改动或启用 cvt-pack 时先做 CSE",
      "LowerAffine 将 affine 降到 SCF 等标准操作，然后执行向量安全规范化、CSE 和 SymbolDCE。"),
     # secondLowering 先按下列顺序处理 ABI，再构建目标为 ROCm 的转换流水。
-    (58, "materializeSignatureABI", "ABI", "存在 weft.kernel_signature",
+    (59, "materializeSignatureABI", "ABI", "存在 weft.kernel_signature",
      "按通用签名从裸指针重建 buffer 视图，保持标量参数顺序。"),
-    #   58.1  逐函数校验完整签名，要求外部启动的无返回值 kernel，参数名唯一、类型与声明一致。
+    #   59.1  逐函数校验完整签名，要求外部启动的无返回值 kernel，参数名唯一、类型与声明一致。
     #         缓冲须为零偏移的 GM 浮点 memref，shape/strides 与秩和静态维匹配，动态表达式引用 index 参数。
-    #   58.2  materializeSignatureExpr 生成动态大小和步长，用单元素 memref 承载指针，
+    #   59.2  materializeSignatureExpr 生成动态大小和步长，用单元素 memref 承载指针，
     #         在入口用 memref.reinterpret_cast 恢复真实视图。
-    #   58.3  更新函数类型，移除 weft.kernel_signature 和 weft.seq_len_args，避免再次处理。
-    (59, "materializeDynamicAttentionABI", "ABI", "仍有动态 memref 或 weft.seq_len_args",
+    #   59.3  更新函数类型，移除 weft.kernel_signature 和 weft.seq_len_args，避免再次处理。
+    (60, "materializeDynamicAttentionABI", "ABI", "仍有动态 memref 或 weft.seq_len_args",
      "为未声明通用签名的动态 Attention 恢复六参数 ABI。"),
-    #   59.1  核对 Q/K/V/O/qLen/kvLen 和 [4,5,5,4] 绑定，要求四个 FP16 张量仅序列轴动态且 B/H/D 一致。
-    #   59.2  Q/O 取 S=qLen，K/V 取 S=kvLen。按 head 步长 S*D、batch 步长 H*S*D 重建稠密视图，
+    #   60.1  核对 Q/K/V/O/qLen/kvLen 和 [4,5,5,4] 绑定，要求四个 FP16 张量仅序列轴动态且 B/H/D 一致。
+    #   60.2  Q/O 取 S=qLen，K/V 取 S=kvLen。按 head 步长 S*D、batch 步长 H*S*D 重建稠密视图，
     #         K 以 BHDS 表达逻辑转置，其余为 BHSD。最后移除长度绑定。
-    (60, "AmendAllocaOpAddrSpace", "MLIR", "函数级 LICM 之后",
+    (61, "AmendAllocaOpAddrSpace", "MLIR", "函数级 LICM 之后",
      "把线程私有 alloca 调整到 ROCm 的 private 地址空间 5。"),
     # ExpandStridedMetadata → ConvertVectorToSCF → LowerAffine → VectorSafeCanonicalizer → CSE。
-    (61, "SynchronizationCleanup", "MLIR", "默认，见 CoalesceWaitsAndBarriers.cpp",
+    (62, "SynchronizationCleanup", "MLIR", "默认，见 CoalesceWaitsAndBarriers.cpp",
      "分别清理基本块内重复的等待与发布操作，以及没有跨线程依赖的同步。"),
-    #   61.1  --coalesce-waits=1（默认）或 CP-SAT 时，coalesceInBlocks 合并仅隔纯计算的重复 wait-all
+    #   62.1  coalesceInBlocks 始终合并仅隔纯计算的重复 wait-all
     #         和 barrier。遇到访存、调用、栅栏或新 DMA 时重置状态，新完成的等待仍需发布。
-    #   61.2  非 CP-SAT 时，removeRedundantWorkgroupBarriers 分析跨线程访存依赖并删除多余屏障。
-    #         即使 --coalesce-waits=0 也会执行这一步。
+    #   62.2  非 CP-SAT 时，removeRedundantWorkgroupBarriers 分析跨线程访存依赖并删除多余屏障。
     # SCFToControlFlow → ConvertControlFlowToLLVM → FinalizeMemRefToLLVMConversion → ConvertFuncToLLVM。
-    (62, "LowerWeftSchedBarrier", "LLVM dialect", "函数转换后",
+    (63, "LowerWeftSchedBarrier", "LLVM dialect", "函数转换后",
      "将 weft.sched_barrier 的允许掩码传给 llvm.amdgcn.sched.barrier，保留编译期调度边界。"),
-    (63, "LLVMFuncOpAddGPUAttr", "LLVM dialect", "默认",
+    (64, "LLVMFuncOpAddGPUAttr", "LLVM dialect", "默认",
      "给 LLVM 函数补齐 GPU kernel 调用约定、线程数和目标相关属性。"),
-    (64, "GPUToROCDLOrNVVM", "LLVM dialect", "weftc 选择 ROCm",
+    (65, "GPUToROCDLOrNVVM", "LLVM dialect", "weftc 选择 ROCm",
      "按目标数据布局转换 GPU 索引、同步、矩阵读与数学操作。"),
-    #   64.1  按 AMDGCN 数据布局和索引位宽创建类型转换器，注册 block_id、thread_id、shuffle 和 barrier 的转换。
-    #   64.2  同一组转换规则中，ReadMatrixFromShmLowering 处理协作矩阵读，ConvertPackLowering
+    #   65.1  按 AMDGCN 数据布局和索引位宽创建类型转换器，注册 block_id、thread_id、shuffle 和 barrier 的转换。
+    #   65.2  同一组转换规则中，ReadMatrixFromShmLowering 处理协作矩阵读，ConvertPackLowering
     #         生成成对转换及两端的寄存器锚点。approx 或 mmac-exp2 另启用 NativeExp2Lowering。
-    #   64.3  applyPartialConversion 统一应用规则，要求不再残留 GPU 方言操作、共享矩阵读或 convert_pack。
-    (65, "VectorToLLVM", "LLVM dialect", "默认",
+    #   65.3  applyPartialConversion 统一应用规则，要求不再残留 GPU 方言操作、共享矩阵读或 convert_pack。
+    (66, "VectorToLLVM", "LLVM dialect", "默认",
      "将高阶向量运算、动态元素访问和带偏移的 LDS 读取降到 LLVM。"),
-    #   65.1  贪心展开广播、形状转换和掩码，按点积展开 contract，按元素展开 transpose。
+    #   66.1  贪心展开广播、形状转换和掩码，按点积展开 contract，按元素展开 transpose。
     #         同一轮处理秩不超过 1 的 transfer，用 FlattenDynamicVectorExtract 和 FlattenDynamicVectorInsert 展平动态下标。
-    #   65.2  applyPartialConversion 用 LDSLoadToLLVM 落实字节偏移与对齐，处理索引位宽转换，
+    #   66.2  applyPartialConversion 用 LDSLoadToLLVM 落实字节偏移与对齐，处理索引位宽转换，
     #         并将剩余 vector 操作转为 LLVM 操作。
     # ArithToLLVMConversion → UBToLLVMConversion → ConvertIndexToLLVM
     # → 复用 ReconcileUnrealizedCasts → 规范化、CSE、SymbolDCE。
     # secondLowering 结束。驱动补齐未知位置和 LLVM 调试作用域。
 
     # ── LLVM IR 与导出（main.cpp、Conversion/ConvertToLLVM/）────────────────
-    (66, "translateModuleToLLVMIR", "LLVM 翻译", "默认，含 strict 和 llvm-cleanup=none",
+    (67, "translateModuleToLLVMIR", "LLVM 翻译", "默认，含 strict 和 llvm-cleanup=none",
      "通过注册的 WeftLLVMTranslation 生成 llvm::Module，落实 MMA 与寄存器锚点的导出属性。"),
-    (67, "cleanupLLVMInstructions", "LLVM", "非 CP-SAT 且非严格，--llvm-cleanup=both|early|late|none，默认 both",
+    (68, "cleanupLLVMInstructions", "LLVM", "非 CP-SAT 且非严格，--llvm-cleanup=both|early|late|none，默认 both",
      "early 在翻译后做两轮 InstCombine。late 在 DMA 导出后先做 SimplifyCFG，再做两轮 InstCombine。"),
-    (68, "anchorNextKSums", "LLVM", "非 CP-SAT，寄存器优化前及导出清理后",
+    (69, "anchorNextKSums", "LLVM", "非 CP-SAT，寄存器优化前及导出清理后",
      "为跨轮 K0 预取分支之前的分母加法添加寄存器锚点，限制加法下沉。重复检查不会重复插入。"),
-    (69, "optimizeRegisterLifetimes", "LLVM", "--register-lifetimes=1（默认）",
+    (70, "optimizeRegisterLifetimes", "LLVM", "--register-lifetimes=1（默认）",
      "缩短线程索引、数学结果、访存地址与比较操作数的寄存器活跃区间。"),
-    #   69.1  普通路径对未处理的函数先做 Reassociate，canonicalizeThreadIDs 合并分支内的线程号读取，
+    #   70.1  普通路径对未处理的函数先做 Reassociate，canonicalizeThreadIDs 合并分支内的线程号读取，
     #         有改动时执行 InstCombine。随后 simplifyThreadExpressions 枚举线程号，证明索引替换等价。
-    #   69.2  运行 InstCombine → OptimizeRegisterLifetimesPass → DCE。中间一步先用 scheduleMathConsumers
+    #   70.2  运行 InstCombine → OptimizeRegisterLifetimesPass → DCE。中间一步先用 scheduleMathConsumers
     #         提前打包数学结果，再由 AddressRematerializer 选择共享基址、在使用点附近重算地址并记录标记。
-    #   69.3  compactIntegerComparisons 压缩整数比较，改写后再做 DCE。已有寄存器优化标记时只做此步。
-    #   69.4  CP-SAT 单独走 simplifyThreadExpressions → 受限的地址重算 → DCE，跳过已处理的函数，
+    #   70.3  compactIntegerComparisons 压缩整数比较，改写后再做 DCE。已有寄存器优化标记时只做此步。
+    #   70.4  CP-SAT 单独走 simplifyThreadExpressions → 受限的地址重算 → DCE，跳过已处理的函数，
     #         保留数学运算顺序，不执行普通路径的比较改写。
-    (70, "reuseLDSFragments", "LLVM", "非 CP-SAT，--lds-reuse-words=N（N>0）",
+    (71, "reuseLDSFragments", "LLVM", "非 CP-SAT，--lds-reuse-words=N（N>0）",
      "在每线程的寄存器预算内复用同址的 LDS 向量读取结果。"),
-    #   70.1  在同一基本块内匹配指针 SSA 和定长向量类型均相同的普通 LDS 读。写入、同步或未知调用
+    #   71.1  在同一基本块内匹配指针 SSA 和定长向量类型均相同的普通 LDS 读。写入、同步或未知调用
     #         会清空候选，待替换读的用户不能是 PHI 或位于其他块。
-    #   70.2  从首次读取到被替换读的最后一个直接用户，逐位置累计重叠区间的 word 数。
+    #   71.2  从首次读取到被替换读的最后一个直接用户，逐位置累计重叠区间的 word 数。
     #         全程未超预算才替换使用点并删除重复读。
 
     # printLLVM22CompatibleIR 从这里开始。--llvm-cleanup 不控制导出规范化或 --llvm-opt。
-    (71, "canonicalizeLLVMExport", "LLVM 导出", "非 CP-SAT 且 --k-lds-prefetch 非零",
+    (72, "canonicalizeLLVMExport", "LLVM 导出", "非 CP-SAT 且 --k-lds-prefetch 非零",
      "执行 EarlyCSE → InstCombine → EarlyCSE。动态 asm128 在 DMA 前先整理地址以辅助范围证明，导出清理后再合并重复描述符。"),
-    (72, "lowerAsyncDMA", "LLVM 导出", "--dma-export=asm128|split32|hcu128",
+    (73, "lowerAsyncDMA", "LLVM 导出", "--dma-export=asm128|split32|hcu128",
      "选择 DMA 导出形式并保护源地址。async/hybrid 默认 asm128，其余默认 split32。"),
-    #   72.1  asm128 调用 lowerWideAsyncDMAToBufferAsm。4 B 保留 intrinsic，动态源的 8/16 B 包
+    #   73.1  asm128 调用 lowerWideAsyncDMAToBufferAsm。4 B 保留 intrinsic，动态源的 8/16 B 包
     #         先尝试证明可用 wave 一致的 64 位基址加有界 32 位偏移。证明失败时，通用签名检查整个
     #         wave 的包偏移，六参数 Attention 检查长度对应的字节容量，越界则用原 64 位地址同步复制。
-    #   72.2  split32 分支调用 splitFullWaveAsyncDMAToDwords，将完整 wave 的宽包拆成 dword。
-    #   72.3  各路径均调用 protectAsyncDMASourceAddresses，保护剩余 DMA 的最终源指针，
+    #   73.2  split32 分支调用 splitFullWaveAsyncDMAToDwords，将完整 wave 的宽包拆成 dword。
+    #   73.3  各路径均调用 protectAsyncDMASourceAddresses，保护剩余 DMA 的最终源指针，
     #         避免常量折叠改变 LDS 目的地址。
-    #   72.4  hcu128 在地址保护后调用 lowerWideAsyncDMAToHCU，将宽包转换为目标 intrinsic。
+    #   73.4  hcu128 在地址保护后调用 lowerWideAsyncDMAToHCU，将宽包转换为目标 intrinsic。
     # 依次复用 cleanupLLVMInstructions（late）、canonicalizeLLVMExport、anchorNextKSums。
-    (73, "legalizeLLVMTextForLLVM22", "LLVM 文本", "首次 O3 往返解析前和最终写出时",
+    (74, "legalizeLLVMTextForLLVM22", "LLVM 文本", "首次 O3 往返解析前和最终写出时",
      "将浮点常量转为 LLVM 22 可解析的精确十六进制表示，保留汇编字符串、符号名和注释。"),
-    (74, "default<O3>", "LLVM 导出", "非 CP-SAT，--llvm-opt=3（默认，0 关闭）",
+    (75, "default<O3>", "LLVM 导出", "非 CP-SAT，--llvm-opt=3（默认，0 关闭）",
      "校验模块，按 LLVM 22 文本格式往返解析，在链接设备库之前运行标准模块优化流水并再次校验。"),
-    (75, "scalarizeVectorGuards", "LLVM 导出", "在可选 O3 之后调用，llvm-opt=0 也会调用",
+    (76, "scalarizeVectorGuards", "LLVM 导出", "在可选 O3 之后调用，llvm-opt=0 也会调用",
      "将打包后的向量条件还原成逐元素判断和 any/all 逻辑。"),
-    #   75.1  匹配 2..64 个 i1 打包为整数后与全零或全一的相等、不等比较。
-    #   75.2  collectGuardComparisons 逐元素追踪整数比较和浮点 ord/uno 判断。全部支持时，
+    #   76.1  匹配 2..64 个 i1 打包为整数后与全零或全一的相等、不等比较。
+    #   76.2  collectGuardComparisons 逐元素追踪整数比较和浮点 ord/uno 判断。全部支持时，
     #         根据目标常量和比较谓词用 and、or 及取反重建条件。
-    (76, "localizeLateRegisterOperands", "LLVM 导出", "非 CP-SAT，已标记寄存器优化的 AMDGPU 函数",
+    (77, "localizeLateRegisterOperands", "LLVM 导出", "非 CP-SAT，已标记寄存器优化的 AMDGPU 函数",
      "在最终使用点附近重建向量比较的操作数、DMA 偏移和矩阵读地址。"),
-    #   76.1  首次处理时用 LateOperandPlan 重建至少四元素的 i32 向量比较操作数和 DMA 偏移，
+    #   77.1  首次处理时用 LateOperandPlan 重建至少四元素的 i32 向量比较操作数和 DMA 偏移，
     #         最多四条连续 DMA 可共享相同的 SSA 子表达式。
-    #   76.2  遍历调用，分别用 separateDMAArithmetic 分隔 DMA 地址计算、localizeMatrixAddress
+    #   77.2  遍历调用，分别用 separateDMAArithmetic 分隔 DMA 地址计算、localizeMatrixAddress
     #         就近生成矩阵读地址。写入 weft.register_late_operands="2"，后续跳过该函数。
-    # 驱动在 75 和 76 之后统一验证模块。
-    (77, "optimizeAttentionLoops", "LLVM 导出", "非 CP-SAT，llvm-opt=3、math=approx、启用 lazy-softmax-base 且至少打开一个子选项",
+    # 驱动在 76 和 77 之后统一验证模块。
+    (78, "optimizeAttentionLoops", "LLVM 导出", "非 CP-SAT，llvm-opt=3、math=approx、启用 lazy-softmax-base 且至少打开一个子选项",
      "AttentionLoopPass 在带 weft.softmax_fragments 属性的 wave64 内层循环中匹配两轮跨 lane 最大值归约，依次尝试已开启的改写。"),
     # AttentionLoop.cpp 的五个子选项默认均关闭。
-    #   77.1  interleavePVPacks（--interleave-pv-packs=1）仅用于 fragment 模式。
+    #   78.1  interleavePVPacks（--interleave-pv-packs=1）仅用于 fragment 模式。
     #         在 P 打包后半段穿插 V 矩阵读和 PV 更新，保持访存顺序。
-    #   77.2  shareAddresses（--selective-address-hoist=1）选择性解除 DMA 和矩阵读的地址锚点，
+    #   78.2  shareAddresses（--selective-address-hoist=1）选择性解除 DMA 和矩阵读的地址锚点，
     #         外提不变线程索引，使公共地址可共享。
-    #   77.3  initializeQK（--qk-init-mov64=1）用两次 v_mov_b64 构造四元素 QK 初值，保留可能非零的行基准。
-    #   77.4  delayMax（--defer-lane-max=1）在外部只观察行是否为空时先投票，将跨 lane 最大值归约移入重缩放分支。
-    #   77.5  buildTree（--local-reduce-tree=3）每行 32 个分数加一个 -inf 初值，按三路树重建两行局部 maxnum。
+    #   78.3  initializeQK（--qk-init-mov64=1）用两次 v_mov_b64 构造四元素 QK 初值，保留可能非零的行基准。
+    #   78.4  delayMax（--defer-lane-max=1）在外部只观察行是否为空时先投票，将跨 lane 最大值归约移入重缩放分支。
+    #   78.5  buildTree（--local-reduce-tree=3）每行 32 个分数加一个 -inf 初值，按三路树重建两行局部 maxnum。
     # 只有实际改写了模块，才再次校验并复用 default<O3>，日志中记作 attentionLoopO3。
     # 最终打印模块，复用 legalizeLLVMTextForLLVM22 写出 .ll。设备库链接和机器码生成在这条流水之外。
 ]
@@ -498,7 +510,7 @@ PIPELINE = [
 # fragment-scheduling 关闭片段延迟求和、重排、循环简化、两种 LDS 预取和两处异步重排。
 #                     仍执行规范化、CSE 和按预算保留不变输入。
 # thread-compute      关闭倒数复用、ThreadReductions 和回边屏障删除，保留线程 mask 绕过与 RTZ 选型。
-# thread-scheduling   关闭展开后重排、普通 GM 预取、PV/QK 交错与 softmax 调度，仍可落实片段预取。
+# thread-scheduling   关闭展开后重排、普通 GM 预取、LDS/MMA 调度、PV/QK 交错与 softmax 调度，仍可落实片段预取。
 
 
 # =============================================================================

@@ -46,7 +46,7 @@ def check(path, variant):
         loops = llvm_report(text)['repeated_mma_regions']
         assert len(loops) == 1 and loops[0]['mma'] == 256, 'expected one full-KV loop'
         assert loops[0]['global_loads'] == 0, 'checked loads remain in the full-KV loop'
-        assert loops[0]['dma128'] and loops[0]['dma64'], 'missing Q/V or K DMA'
+        assert (loops[0]['dma128'], loops[0]['dma64']) == (16, 0), 'expected full-width K/V DMA'
         assert loops[0]['barriers'] <= 9, 'barriers regressed in the full-KV loop'
     rng = np.random.default_rng(2026)
     cases = ((2048, 1024, 0, 0), (2048, 1024, 31, 8), (2048, 1024, 0, 15),

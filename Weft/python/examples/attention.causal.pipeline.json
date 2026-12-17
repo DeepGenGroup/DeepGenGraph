@@ -15,16 +15,9 @@
     "lds-reuse-words": 0,
     "retain-fragment-words": 32,
 
-    "dma-pack": "useKPack",
     "dma-export": "asm128",
     "shared-copy-constraints": "",
-    "k-dma": "64-swizzle",
-    "k-dma-arg": 1,
-    "swizzle-q": "off",
-    "swizzle-k": "8:6",
     "swizzle-v": "off",
-    "swizzle-q-arg": -1,
-    "swizzle-k-arg": -1,
     "swizzle-v-arg": -1,
 
     "auto-pipeline-slots": 0,

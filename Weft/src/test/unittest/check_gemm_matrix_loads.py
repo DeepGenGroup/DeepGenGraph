@@ -68,7 +68,7 @@ def execute_loaded_b(element, threads, packed):
     rows_attr = re.search(r'weft.packed_packet_rows = (\d+)', finished)
     packet_rows = int(rows_attr[1]) if rows_attr else 0
     if packed and element == 'f16':
-        assert packet_rows == 2, 'matrix packet bank plan lost during allocation lowering'
+        assert packet_rows == 1, 'matrix packets must stay in source row order'
     if packed:
         # Observe reads from the packed allocation with externally initialized
         # storage. DMA itself is covered by the async-copy address regressions.
@@ -234,7 +234,7 @@ def main():
         tiled = lower(selected, '--convert-weftbase-to-thread=dma-pack-mode=' + mode)
         # The physical shared plan supersedes the legacy K-role attributes.
         assert 'weft.shared_pack = 8 : i64' in tiled
-        assert 'weft.shared_packet_rows = 2 : i64' in tiled
+        assert 'weft.shared_packet_rows = 1 : i64' in tiled
         assert 'weft.dma_bytes = 16 : i64' in tiled
         assert 'weft.copy_threads = 128 : i64' in tiled
         finished = finalize(selected, mode)

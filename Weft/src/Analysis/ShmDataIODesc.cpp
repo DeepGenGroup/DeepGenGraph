@@ -11,7 +11,8 @@ namespace mlir::weft {
 // wave-uniform destination base. Never pass the per-thread destination.
 // Restrict DMA to layouts for which that mapping is exactly the logical copy.
 unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBytes,
-                                     AffineMap sourceMap) {
+                                     AffineMap sourceMap,
+                                     ArrayRef<int64_t> sourceViewStrides) {
   auto src = cast<MemRefType>(op.getSrc().getType());
   auto dst = cast<MemRefType>(op.getDst().getType());
   if (!src.hasStaticShape() || !dst.hasStaticShape())
@@ -23,8 +24,13 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
     return 0;
   SmallVector<int64_t> srcStrides, dstStrides;
   int64_t offset;
-  if (failed(src.getStridesAndOffset(srcStrides, offset)) ||
-      failed(dst.getStridesAndOffset(dstStrides, offset)))
+  if (!sourceViewStrides.empty()) {
+    if (sourceViewStrides.size() != src.getRank()) return 0;
+    srcStrides.assign(sourceViewStrides.begin(), sourceViewStrides.end());
+  } else if (failed(src.getStridesAndOffset(srcStrides, offset))) {
+    return 0;
+  }
+  if (failed(dst.getStridesAndOffset(dstStrides, offset)))
     return 0;
   int64_t stride = 1;
   for (int64_t dim = dst.getRank() - 1; dim >= 0; --dim) {

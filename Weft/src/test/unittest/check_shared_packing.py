@@ -204,10 +204,11 @@ def main():
             out = work/'gemm.out.mlir'
             run([TOOL, path, *passes, '-o', out])
             text = out.read_text()
-            assert 'weft.packed_width = 4' in text
-            assert re.search(r'vector.load .*memref<\d+xf16, 3>, vector<(4|8)xf16>', text)
+            # The source here is [K,N], so the four K elements of B
+            # reside in separate rows. The producer still writes vectors.
+            assert 'weft.packed_width = 1' in text and 'weft.packed_axis = 0' in text
+            assert len(re.findall(r'memref.load .*memref<\d+xf16, 3>', text)) == 4
             store_width = 4 if k >= 32 else 8
-            # Joint planning may coalesce a wider store than the former fixed packing.
             stores = [int(w) for w in re.findall(r'vector.store .*memref<\d+xf16, 3>, vector<(\d+)xf16>', text)]
             assert stores and min(stores) >= store_width and max(stores) <= 8, stores
             global_widths = [int(w) for w in re.findall(
@@ -240,9 +241,7 @@ def main():
             path.write_text(source)
             run([TOOL, path, *passes, '-o', out])
             text = out.read_text()
-            # Default contiguous C uses ordinary column packing. Strided
-            # producer packing is only needed with the legacy C layout.
-            assert 'weft.packed_axis = 1' in text, text[-4000:]
+            assert 'weft.packed_axis = 0' in text and 'weft.packed_width = 1' in text
             assert text.count('memref.alloc()') == 1, 'Packing must not introduce scratch storage'
             assert text.count('gpu.barrier') == 1, 'Preserve the publication barrier'
             # An external observer must retain the original physical layout.
@@ -266,11 +265,12 @@ def main():
                 path.write_text(source)
                 run([TOOL, path, *passes, '-o', out])
                 text = out.read_text()
-                assert 'weft.packed_axis = 1' in text, text[-4000:]
-                assert 'weft.packed_axis = 0' in text
-                # A's global loads remain 128-bit even though LDS packets are 64-bit.
+                assert text.count('weft.packed_axis = 0') == 2
+                assert text.count('weft.packed_width = 1') == 2
                 if space == 1:
                     assert re.search(r'vector.load[^\n]*, 1>, vector<8xf16>', text)
+                else:
+                    assert re.search(r'vector.load .*memref<\d+xf16, 3>, vector<4xf16>', text)
                 run([TOOL, path, '--convert-weftbase-to-thread=pack-shared-operands=false matrix-loads=false',
                      *passes[1:], '-o', out])
                 assert 'weft.packed_axis' not in out.read_text()
@@ -279,7 +279,7 @@ def main():
                     '  %b =', f'  func.call @escape(%a) : ({a}) -> ()\n  %b =', 1)
                 path.write_text(escaped)
                 run([TOOL, path, *passes, '-o', out])
-                assert 'weft.packed_axis = 1' not in out.read_text()
+                assert out.read_text().count('weft.packed_width = 1') == 1
             print(f'PASS standalone GEMM A/B {m}x{n}x{k}: global/shared producers, disable and escape fallback')
 
         a = 'memref<32x32xf16, 3>'
@@ -306,7 +306,7 @@ def main():
                           f'  %sum = weft.add %c, %c2 : {c}, {c} -> {c}\n  weft.copy %sum to')
         path.write_text(two)
         run([TOOL, path, *passes, '-o', out])
-        assert out.read_text().count('weft.packed_width = 4') == 1
+        assert out.read_text().count('weft.packed_width = 1') == 1
         escaped = f'func.func private @escape({b})\n' + gemm(
             32,32,16,64, f'func.call @escape(%b) : ({b}) -> ()')
         path.write_text(escaped)

@@ -144,13 +144,14 @@ def codegen(path, logpath):
         assert marker in log, marker
     # Removing the DMA arm before planning changes K's fallback layout and
     # revives expensive inverse-address arithmetic. Keep the planned layout.
-    assert log.count('axis=0 pack=8 rows=0 xor=8:6,9:3, '
-                     'copy=8B/256threads/4rounds copy=0B/256threads/0rounds') == 4
+    assert log.count('axis=1 pack=1 rows=0 xor=7:4,8:5, '
+                     'copy=16B/256threads/2rounds copy=0B/256threads/0rounds') == 4
     report = llvm_report(path.read_text())
-    assert report['total']['dma64'] == 20 and report['total']['dma128'] == 16
+    assert report['total']['dma64'] == 0
     assert report['total']['conditional_branches'] <= 36
     loops = report['repeated_mma_regions']
     assert len(loops) == 1 and loops[0]['mma'] == 256, loops
+    assert loops[0]['dma128'] == 16, loops  # Four 8 KiB slices each for K and V.
     assert loops[0]['barriers'] <= 8 and loops[0]['global_loads'] == 0, loops
     assert loops[0]['lane_shuffles'] == 4, loops
     assert loops[0]['dma_resources'] <= 4, loops
