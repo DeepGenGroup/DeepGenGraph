@@ -24,6 +24,43 @@ class VirtualInput(LLVMWorkgroupModel):
         return super().memory(ptr, ty, write)
 
 
+def check_dynamic_pitch(tool, llvm_bin, q, k, v):
+    # Represent a huge strided allocation by one packet per virtual row.
+    source = fixture(256).replace('ptr addrspace(1) %3) #0 {',
+        'ptr addrspace(1) %3, i64 %pitch) #0 !reqd_work_group_size !0 {')
+    source += '!0 = !{i32 256, i32 1, i32 1}\n'
+    source = source.replace('%src = getelementptr i8, ptr addrspace(1) %0, i32 %source.plus',
+        '%row = zext i32 %permuted to i64\n'
+        '  %offset = mul i64 %row, %pitch\n'
+        '  %start = getelementptr i8, ptr addrspace(1) %0, i64 %offset\n'
+        '  %src = getelementptr i8, ptr addrspace(1) %start, i64 16')
+    converted = subprocess.run([tool, '--unbounded-buffer-asm-dma', '-'],
+        input=source, text=True, capture_output=True, check=True).stdout
+    assert 'dma.pitch.fits' in converted and 'amdgcn.ballot' not in converted
+    optimized = subprocess.run([llvm_bin / 'opt', '-S', '-passes=default<O3>,verify',
+        '-o', '-', '-'], input=converted, text=True, capture_output=True, check=True).stdout
+    base = 1 << 44
+    limit = ((1 << 32) - 1 - 16 - 16) // 255
+
+    class VirtualRows(LLVMWorkgroupModel):
+        def memory(self, ptr, ty, write=None):
+            if write is None and np.all(ptr[self.active] > base // 2):
+                expected = base + (np.arange(self.t) ^ 37) * pitch + 16
+                np.testing.assert_array_equal(ptr[self.active], expected[self.active])
+                ptr = (1 << 32) + (np.arange(self.t) ^ 37) * 16
+            return super().memory(ptr, ty, write)
+
+    for pitch in (32, limit & ~15, (limit & ~15) + 16, 1 << 33, -32):
+        for ir in (converted, optimized):
+            model = VirtualRows(ir, q, k, v, scalar_args=(pitch,))
+            model.values['%0'][:] = base
+            result = model.run()
+            assert bool(model.dma_count) == (0 <= pitch <= limit)
+            expected = q.reshape(-1, 8)[np.arange(256) ^ 37]
+            np.testing.assert_array_equal(result[:2048].reshape(256, 8), expected)
+    print('PASS dynamic pitch bounds, uniform guard, exact fallback pointers and O3')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--export-tool', type=Path, default=TOOL)
@@ -31,6 +68,7 @@ def main():
     args = parser.parse_args()
     rng = np.random.default_rng(21)
     q, k, v = [rng.normal(size=(1, 1024, 8)).astype(np.float16) for _ in range(3)]
+    check_dynamic_pitch(args.export_tool, args.llvm_bin, q, k, v)
     for participants in (128, 256):
         source = fixture(participants).replace(
             'ptr addrspace(1) %3) #0', 'ptr addrspace(1) %3, i64 %displacement) #0')

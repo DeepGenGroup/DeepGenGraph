@@ -55,7 +55,7 @@ struct TestAsyncToLLVMPass
     if (!mlir::weft::firstLowering(module, &getContext()) ||
         !mlir::weft::secondLowering(module, &getContext(),
             cuda ? mlir::weft::Target::CUDA : mlir::weft::Target::ROCm,
-            /*coalesceWaits=*/true, nativeExp2))
+            nativeExp2))
       signalPassFailure();
   }
 };
@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::weft::createThreadPrefetchGlobalPacketsPass(); });
   mlir::registerPass([] { return mlir::weft::createThreadLazySoftmaxBasePass(); });
   mlir::registerPass([] { return mlir::weft::createThreadSoftmaxCvtPackPass(); });
+  mlir::registerPass([] { return mlir::weft::createThreadScheduleLDSMMAPass(); });
   mlir::registerPass([] { return mlir::weft::createThreadInterleaveMMAChainsPass(); });
   mlir::weft::registerLegacyThreadSchedulingPipelines();
   mlir::weft::registerFragmentSchedulingPipeline();

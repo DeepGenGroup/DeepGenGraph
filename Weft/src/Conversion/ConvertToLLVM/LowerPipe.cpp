@@ -522,15 +522,14 @@ static LogicalResult materializeDynamicAttentionABI(ModuleOp module) {
 }
 
 bool secondLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context,
-                    Target target, bool coalesceWaits, bool nativeExp2) {
+                    Target target, bool nativeExp2) {
   mlir::PassManager pm(context);
-  return succeeded(buildSecondLoweringPipeline(pm, mod, target, coalesceWaits,
-                                               nativeExp2)) &&
+  return succeeded(buildSecondLoweringPipeline(pm, mod, target, nativeExp2)) &&
          succeeded(pm.run(mod));
 }
 
 LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
-                                         Target target, bool coalesceWaits,
+                                         Target target,
                                          bool nativeExp2) {
   if (failed(materializeSignatureABI(mod)) ||
       failed(materializeDynamicAttentionABI(mod)))
@@ -554,7 +553,6 @@ LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
   pm.addPass(mlir::createCSEPass());
   // CP-SAT permits local duplicate cleanup but owns the remaining barriers.
   pm.addNestedPass<mlir::func::FuncOp>(createSynchronizationCleanupPass(
-      /*coalesceWaits=*/coalesceWaits || preserveSchedule,
       /*analyzeDependencies=*/!preserveSchedule));
   pm.addPass(mlir::createSCFToControlFlowPass()); // scf -> cf
 

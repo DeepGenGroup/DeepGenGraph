@@ -10,13 +10,15 @@ struct AttentionLoopOptions {
   bool deferLaneMax = false;
   bool interleavePVPacks = false;
   unsigned localReduceTree = 0;
+  bool relativeMaskImmediates = false;
 
-  bool enabled() const {
+  bool hasLoopRewrites() const {
     return selectiveAddressHoist || qkInitMov64 || deferLaneMax ||
            interleavePVPacks || localReduceTree;
   }
 };
 
 bool optimizeAttentionLoops(llvm::Module &module, AttentionLoopOptions options);
+bool foldRelativeMaskImmediates(llvm::Module &module);
 } // namespace mlir::weft
 #endif

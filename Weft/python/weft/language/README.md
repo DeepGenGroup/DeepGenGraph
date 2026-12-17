@@ -452,11 +452,9 @@ and `FA_SO_PATH`. For `run --hsaco ...`, weftc and the codegen toolchain are
 not used. Use a weftc build compatible with the copied frontend's IR and
 pipeline options, and ship any shared libraries it needs (`ldd weftc`).
 
-The attention preset is `Weft/python/examples/attention.pipeline.json`. It
-explicitly lists all 68 currently exposed backend options other than stage
-routing and DSL-owned launch geometry, plus the two `WEFT_*` environment
-settings read by `weftc`. The following is a minimal equivalent starting
-configuration (the file itself contains the full inventory):
+The causal attention preset is `Weft/python/examples/attention.causal.pipeline.json`.
+It lists backend options and two `WEFT_*` environment settings. For a minimal
+configuration using legacy copies, start with the following JSON.
 
 ```json
 {
@@ -523,8 +521,8 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `workgroup-group-size` | `0` disables; positive values group query tiles by head. |
 | `workgroup-reverse` | String `"false"/"true"`; reverses query order when grouping is enabled. |
 | `workgroup-query-axis`, `workgroup-head-axis` | Distinct `x/y/z`; this example uses `x/y`. |
-| `simplify-bounded-affine`, `hoist-lds-bases`, `hoist-lane-shuffles`, `elide-backedge-barrier` | `0/1`; default `1`. |
-| `simplify-loop-control`, `coalesce-waits` | `0/1`; default `1`. |
+| `hoist-lds-bases`, `hoist-lane-shuffles` | Both default to `1`. Set either to `0` to disable that hoist. |
+| `simplify-loop-control` | `0/1`; default `1`. Local duplicate waits and barriers are always coalesced. |
 | `llvm-cleanup` | `both/early/late/none`; strict math skips cleanup. |
 | `llvm-opt` | `0/3`: LLVM export optimization, separate from later binary-codegen optimization. |
 | `cpsat-export`, `cpsat-import`, `cpsat-baseline` | Empty disables; nonempty paths enable the CP-SAT workflow. |
@@ -536,12 +534,14 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `WEFT_GM_TO_SHM_MODE` | Environment string: `legacy/async/sync/hybrid`. |
 | `WEFT_GM_TO_SHM_ALIGNMENT` | Environment string: `"0"` infers element alignment, or a positive power of two representing a caller alignment guarantee. |
 
-The expanded file pins `llvm-opt=3`. Remove that key to restore the Python
-`opt_level`-derived export setting; binary-codegen optimization still follows
-`--opt-level`. It also pins `dma-export=split32` for the current legacy-copy
-preset. When tuning async/hybrid copies, explicitly consider `asm128` (the
-backend's automatic choice for those modes); changing the environment alone
-will not override an explicit JSON exporter. Non-legacy `dma-pack` needs
+ThreadIR always simplifies affine divisions and remainders proven by loop
+bounds. Outside CP-SAT, the thread-compute group removes a trailing barrier
+only when both the next iteration and the loop exit provide the required waits.
+
+The causal preset pins `llvm-opt=3`. Remove that key to restore the Python
+`opt_level`-derived export setting. Binary code generation still follows
+`--opt-level`. The preset also pins `dma-export=asm128`. Changing the
+environment alone will not override an explicit JSON exporter. Non-legacy `dma-pack` needs
 `WEFT_GM_TO_SHM_MODE=async`.
 
 CP-SAT needs `pipeline=0` and takes over fragment scheduling, disabling several
@@ -666,7 +666,7 @@ from weft import (parse_and_get_ast, ast_to_graphir, graphir_to_llvmir,
 
 parsed = parse_and_get_ast(kernel)  # AST + declaration metadata; no body lowering
 compiled = ast_to_graphir(parsed, output_dir="/tmp/weft-builds")
-graphir_to_llvmir(compiled, pipeline="Weft/python/examples/attention.pipeline.json")
+graphir_to_llvmir(compiled, pipeline="Weft/python/examples/attention.causal.pipeline.json")
 llvmir_to_binary(compiled, toolchain=Toolchain.detect(
     llvm_dir="/path/to/dtk/aillvm/bin", rocm_bc="/path/to/amdgcn/bitcode",
     gpu_arch="gfx936"))

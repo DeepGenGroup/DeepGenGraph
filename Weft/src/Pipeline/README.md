@@ -94,19 +94,16 @@ DMA、读者、循环生命周期及 LDS 预算落实物理布局与发射。任
   partial wait、region 或 CFG 边界。不同任务 token 的 `weft.wait_buffer_ready`
   **不会**在 Base 层被视为等价。单独的 `barrier; wait-all; barrier` 也不会
   错删后一个 publication barrier。MyTest 的 secondLowering 在同一次 Pass 调用中
-  先合并重复同步，再按跨线程内存依赖删除 barrier。启发式路径设置
-  `--coalesce-waits=0` 后只做依赖分析，CP-SAT 保序路径始终只合并重复同步。
+  先合并重复同步，再按跨线程内存依赖删除 barrier。CP-SAT 保序路径始终只合并重复同步。
   独立命令 `weft-coalesce-waits-and-barriers` 默认只合并重复同步，
   `barrier-optimize` 仍可单独执行依赖分析。
 
-MyTest 默认开启，命名参数不改变原有位置参数：
+重复同步合并始终执行，旧构建参数中的开关不再改变行为。循环简化仍可独立配置。
 
 ```bash
---simplify-loop-control=1 --coalesce-waits=1
+--simplify-loop-control=1
 # 单独测同步合并：
---simplify-loop-control=0 --coalesce-waits=1
-# 旧的流水线输出：
---simplify-loop-control=0 --coalesce-waits=0
+--simplify-loop-control=0
 ```
 
 独立执行：

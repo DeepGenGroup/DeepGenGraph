@@ -62,7 +62,7 @@ def main():
                 '--k-tail-prefetch=4', '--softmax-fragments=pv', '--softmax-cvt-pack=rtz',
                 '--retain-fragment-words=32', '--prefetch-packets=1',
                 '--swizzle-q=off', '--swizzle-k=8:6', '--swizzle-v=off',
-                '--coalesce-waits=0', '--uniform-masks=1', '--fuse-mask-add=0',
+                '--uniform-masks=1', '--fuse-mask-add=0',
                 '--workgroup-query-axis=x', '--workgroup-head-axis=y',
                 '--workgroup-group-size=1', '--workgroup-reverse=0']
         log = work / 'lowering.log'

@@ -1,6 +1,6 @@
 # pipeline.json 调优参数说明
 
-本文说明下方示例中的 **74 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
+本文说明下方示例中的 **71 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
 
 ## 配置格式与默认值
 
@@ -79,12 +79,9 @@
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",
 
-    "simplify-bounded-affine": 1,
     "hoist-lds-bases": 1,
     "hoist-lane-shuffles": 1,
-    "elide-backedge-barrier": 1,
     "simplify-loop-control": 1,
-    "coalesce-waits": 0,
     "llvm-cleanup": "both",
     "llvm-opt": 3,
 
@@ -201,6 +198,7 @@ Guard 是约束编译器指令调度的屏障，不是额外的 GPU 线程同步
 | `qk-init-mov64` | `0` | `1` 用两条 `v_mov_b64_e32` 初始化每个 QK 累加器的四个元素，保留当前行的动态基准。用于支持该指令的目标，例如 gfx936。 |
 | `local-reduce-tree` | `0` | `3` 将每行 32 个分数和负无穷初值按三路分组构建 Max 归约树。与 `local-reduce-chains` 分开控制。 |
 | `defer-lane-max` | `0` | `1` 先用 lane 局部最大值做 wave 投票，仅在重标定分支执行四次跨 lane 交换。若数值最大值还被其他计算使用，保持原路径。 |
+| `relative-mask-immediates` | `0` | `1` 在 wave64 Attention 主循环中，将两行的因果掩码边界分别减去 lane 的列基址和高半区偏移，再与 0 到 63 的立即数比较。仅在能证明边界范围和列映射时改写。 |
 | `interleave-pv-packs` | `0` | `1` 在前八个 P 片段打包后，交错安排 V 读取、PV 矩阵计算和其余打包。要求 `softmax-fragments="fragment"` 和匹配的读取、同步及数据依赖。 |
 
 可在 `block-to-llvm.log` 搜索 `Attention loop:`。本例完整命中时输出 `addresses=37 qk-init=16 max-tree=1 defer-max=1 pv-packs=1`。其中 `addresses` 是移动或移除的地址标记数。复测各项时可保持 group16 和 PV 交错不变，单独切换前四项。将五项都设为 0 可关闭整个后期优化。
@@ -219,14 +217,13 @@ Guard 是约束编译器指令调度的屏障，不是额外的 GPU 线程同步
 
 ## 7. 地址、循环、同步及 LLVM 清理
 
+ThreadIR 固定运行有界 affine 化简，只折叠能由循环边界证明的整除和取模。非 CP-SAT 路径在启用 Thread 计算组时还会检查回边同步，只有下一轮入口和循环出口的等待都能保护读者时，才删除循环尾的冗余屏障。这两项无需配置。
+
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
-| `simplify-bounded-affine` | `1` | `0/1`，利用已知循环和线程范围简化 affine 索引计算，例如除法、取模及边界表达式。 |
 | `hoist-lds-bases` | `1` | `0/1`，整理和提升 LDS 基址计算，减少循环内重复地址工作。 |
 | `hoist-lane-shuffles` | `1` | `0/1`，提升可证明不变的 lane shuffle 相关计算。 |
-| `elide-backedge-barrier` | `1` | `0/1`，移除经依赖分析证明冗余的循环回边同步，不会无条件删除 barrier。 |
 | `simplify-loop-control` | `1` | `0/1`，简化符合条件的循环控制；是否展开或消除循环还取决于标记、trip count 和展开预算。 |
-| `coalesce-waits` | `1` | `0/1`，合并可证明冗余的 wait/barrier。示例显式设为 `0`。 |
 | `llvm-cleanup` | `"both"` | `"none"` 关闭自定义清理；`"early"` 仅早期；`"late"` 仅导出前；`"both"` 两者均启用。`math="strict"` 或 CP-SAT 接管调度时跳过这些清理。 |
 | `llvm-opt` | 取决于 `opt_level` | 仅 `0/3`：`0` 不运行导出阶段的 LLVM O3；`3` 运行 `default<O3>`。Python 在 `opt_level==3` 时默认传 3，否则传 0；直接调用后端默认 3。显式 JSON 值覆盖此推导；CP-SAT 路径不运行该 O3。 |
 
@@ -271,17 +268,20 @@ Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只
 
 ## 显式切分 D 的因果 MHA
 
-[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_attention_causal_dynshape_tileD.py`](mha_attention_causal_dynshape_tileD.py) 单独选用。相对默认的 `attention.causal.pipeline.json`，只改 `wmma-layout="3.4"`、`k-dma="64"` 和 `swizzle-k="off"`。在仓库根目录运行以下命令可生成 LLVM IR。
+[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_attention_causal_dynshape_tileD.py`](mha_attention_causal_dynshape_tileD.py) 单独选用。该预设使用 `wmma-layout="3.4"`、`k-dma="128"`、`swizzle-k="off"` 和 `relative-mask-immediates=1`。不传 `--pipeline` 时示例仍使用默认的 3.3 配置。
+
+在仓库根目录运行以下命令可生成 LLVM IR。
 
 ```bash
+cmake --build Weft/build --target weftc -j8
 PYTHONPATH=Weft/python python3 Weft/python/examples/mha_attention_causal_dynshape_tileD.py \
-  --stage compile --compiler Weft/build/bin/weftc \
+  --stage compile --compiler Weft/build/bin/weftc --q-len 4096 --kv-len 4096 \
   --pipeline Weft/python/examples/attention.causal.tileD.wmma34.pipeline.json
 ```
 
-当前 FP16 配置使用 BM=BN=D=128、BD=32、256 线程和 4×1 个 wave。3.4 在单条 QK 指令内按 `0,4,8,12,1,5,…` 读取 K 的列。使用 8 字节包时，前 16 个 lane 的 K 读取覆盖全部 32 个 4 字节 LDS bank，无需额外 XOR。这里采用仓库的 LDS 地址模型。修改分块、数据类型或 wave 布局后要重新检查。
+当前 FP16 配置使用 BM=BN=D=128、BD=32、256 线程和 4×1 个 wave。每轮完整 KV 循环中，K 使用 128 位 DMA 后，K 和 V 合计发出 16 条 DMA 指令，原先 K 使用 64 位时合计为 24 条。更改分块、数据类型或 wave 布局后，应在目标设备重新计时。
 
-在 `block-to-llvm.log` 中检查 `Static group 0 double buffer`、`Static group 1 double buffer` 和 `Cross BN K0 plan: buffer=`。如果旧版编译器报告 `AutoPipeline stage has no physical matrix readers`，需要重新构建支持 `vector.load` 的 `weftc`。上卡时可再对照 `k-dma="128"`、`swizzle-k="off"`，它减少了 DMA 指令，但模型预测 K 的 LDS 读取有两路冲突。以目标设备上相同序列长度的实测耗时为准。
+在 `block-to-llvm.log` 中检查 `Static group 0 double buffer`、`Static group 1 double buffer`、`Cross BN K0 plan: buffer=` 和 `Relative mask immediates: 2 comparisons`。最后一项表示两处因果掩码比较均已改写。可用 `python3 Weft/src/test/unittest/check_explicit_split_d.py <kernel.ll>` 检查生成的 IR 和数值结果。
 
 ## 实现依据
 

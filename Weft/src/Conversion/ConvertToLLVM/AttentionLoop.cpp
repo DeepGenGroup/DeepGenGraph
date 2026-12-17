@@ -3,10 +3,13 @@
 #include "Conversion/ConvertToLLVM/AttentionLoop.h"
 #include "LateIRPatterns.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/Local.h"
 
 using namespace llvm;
@@ -458,15 +461,117 @@ bool delayMax(Loop &loop, Instruction *local, Instruction *peak) {
   return true;
 }
 
+// Match the clipped inclusive row boundary emitted by causal mask lowering.
+// A truncation is safe here only when start <= end < (start | 127).
+// Both guards must refer to the same coordinates as the subtraction.
+bool clippedRows(Value *rows) {
+  auto *lower = dyn_cast<SelectInst>(rows);
+  if (!lower || !match(lower->getTrueValue(), m_AllOnes())) return false;
+  auto *upper = dyn_cast<SelectInst>(lower->getFalseValue());
+  if (!upper || !match(upper->getFalseValue(), m_SpecificInt(127))) return false;
+  if (!lower->getCondition()->getType()->isVectorTy() ||
+      !upper->getCondition()->getType()->isVectorTy()) return false;
+  Value *ends, *starts;
+  if (!match(upper->getTrueValue(), m_Trunc(m_Sub(m_Value(ends), m_Value(starts)))))
+    return false;
+  unsigned width = cast<FixedVectorType>(rows->getType())->getNumElements();
+  for (unsigned i = 0; i < width; ++i) {
+    auto *end = findScalarElement(ends, i);
+    auto *start = findScalarElement(starts, i);
+    auto *lo = dyn_cast_or_null<ICmpInst>(findScalarElement(lower->getCondition(), i));
+    auto *hi = dyn_cast_or_null<ICmpInst>(findScalarElement(upper->getCondition(), i));
+    if (!end || !start || !lo || !hi || lo->getPredicate() != ICmpInst::ICMP_SLT ||
+        hi->getPredicate() != ICmpInst::ICMP_SLT || lo->getOperand(0) != end ||
+        hi->getOperand(0) != end || lo->getOperand(1) != start ||
+        !match(hi->getOperand(1), m_Or(m_Specific(start), m_SpecificInt(127))))
+      return false;
+  }
+  return true;
+}
+
+// Follow one column through SLP's vector views. Collect constant ORs but
+// keep the dynamic base intact. Reject poison lanes and unknown operations.
+Value *columnBase(Value *v, unsigned lane, unsigned &offset) {
+  for (unsigned depth = 0; depth < 32; ++depth) {
+    if (auto *s = dyn_cast<ShuffleVectorInst>(v)) {
+      int idx = s->getMaskValue(lane);
+      auto *ty = dyn_cast<FixedVectorType>(s->getOperand(0)->getType());
+      if (idx < 0 || !ty) return nullptr;
+      v = s->getOperand(unsigned(idx) / ty->getNumElements());
+      lane = unsigned(idx) % ty->getNumElements();
+    } else if (auto *ins = dyn_cast<InsertElementInst>(v)) {
+      auto *idx = dyn_cast<ConstantInt>(ins->getOperand(2));
+      if (!idx) return nullptr;
+      v = ins->getOperand(idx->equalsInt(lane) ? 1 : 0);
+    } else if (auto *trunc = dyn_cast<TruncInst>(v)) {
+      v = trunc->getOperand(0);
+    } else if (match(v, m_Or(m_Value(), m_Constant()))) {
+      auto *op = cast<Operator>(v);
+      auto *c = cast<Constant>(op->getOperand(1));
+      auto *bits = dyn_cast_or_null<ConstantInt>(
+          c->getType()->isVectorTy() ? c->getAggregateElement(lane) : c);
+      if (!bits || bits->getValue().ugt(127)) return nullptr;
+      offset |= bits->getZExtValue();
+      v = op->getOperand(0);
+    } else {
+      return v->getType()->isIntegerTy() ? v : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+// Compare (row - laneBase - half * 64) with a small immediate instead of
+// keeping the column vector live. Derive both lane permutations from SSA.
+bool foldMaskImmediates(ICmpInst &cmp) {
+  if (cmp.getPredicate() != ICmpInst::ICMP_SLT && cmp.getPredicate() != ICmpInst::ICMP_SGT)
+    return false;
+  auto *rows = dyn_cast<ShuffleVectorInst>(cmp.getOperand(0));
+  if (!rows || rows->getType() != FixedVectorType::get(Type::getInt32Ty(cmp.getContext()), 64))
+    return false;
+  auto *rowTy = dyn_cast<FixedVectorType>(rows->getOperand(0)->getType());
+  if (!rowTy || rowTy->getNumElements() != 2 || !clippedRows(rows->getOperand(0))) return false;
+  Value *cols = cmp.getOperand(1), *raw;
+  unsigned first = 0;
+  auto *base = columnBase(cols, 0, first);
+  uint64_t bits;
+  if (!base || !match(base, m_And(m_Value(raw), m_ConstantInt(bits))) || bits >= 64)
+    return false;
+  auto possible = computeKnownBits(raw, cmp.getDataLayout()).getMaxValue().getLimitedValue();
+  SmallVector<int> indices;
+  SmallVector<uint32_t> offsets;
+  unsigned width = rowTy->getNumElements();
+  for (int row : rows->getShuffleMask()) {
+    if (row < 0 || unsigned(row) >= width) return false;
+    unsigned offset = 0;
+    auto *source = columnBase(cols, offsets.size(), offset);
+    // SLP may omit the AND if the OR already sets all non-base bits.
+    if (source != base && !(source == raw && !(possible & ~(bits | offset)))) return false;
+    if (bits & offset) return false;
+    indices.push_back(row + (offset >= 64 ? width : 0));
+    offsets.push_back(offset % 64);
+  }
+  IRBuilder<> b(&cmp);
+  auto *splat = b.CreateVectorSplat(width, b.CreateTruncOrBitCast(base, b.getInt32Ty()));
+  auto *low = b.CreateNSWSub(rows->getOperand(0), splat, "mask.relative");
+  auto *high = b.CreateNSWSub(low, ConstantVector::getSplat(
+      rowTy->getElementCount(), b.getInt32(64)), "mask.relative.high");
+  cmp.setOperand(0, b.CreateShuffleVector(low, high, indices));
+  cmp.setOperand(1, ConstantDataVector::get(cmp.getContext(), offsets));
+  return true;
+}
+
+bool isWave64Attention(const Function &f) {
+  return f.getCallingConv() == CallingConv::AMDGPU_KERNEL &&
+         !f.hasFnAttribute(Attribute::StrictFP) && f.hasFnAttribute("weft.softmax_fragments") &&
+         !f.getFnAttribute("target-features").getValueAsString().contains("+wavefrontsize32");
+}
+
 struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
   AttentionLoopOptions options;
   explicit AttentionLoopPass(AttentionLoopOptions opts) : options(opts) {}
 
   PreservedAnalyses run(Function &f, FunctionAnalysisManager &am) {
-    if (f.getCallingConv() != CallingConv::AMDGPU_KERNEL || f.hasFnAttribute(Attribute::StrictFP) ||
-        f.hasFnAttribute("weft.attention_loop") ||
-        !f.hasFnAttribute("weft.softmax_fragments") ||
-        f.getFnAttribute("target-features").getValueAsString().contains("+wavefrontsize32"))
+    if (!isWave64Attention(f) || f.hasFnAttribute("weft.attention_loop"))
       return PreservedAnalyses::all();
     unsigned addr = 0, init = 0, tree = 0, lazy = 0, pv = 0;
     for (auto *loop : am.getResult<LoopAnalysis>(f).getLoopsInPreorder()) {
@@ -481,9 +586,12 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
         }
       }
       if (!local) continue;
+      // Strip eligible address identities before matching the V read window.
+      // With unpermuted V (layout 3.4), these can occur between matrix reads
+      // and would otherwise look like unrelated side effects to the scheduler.
+      if (options.selectiveAddressHoist) addr += shareAddresses(*loop);
       if (options.interleavePVPacks && f.getFnAttribute("weft.softmax_fragments").getValueAsString() == "fragment")
         for (auto *bb : loop->blocks()) pv += interleavePVPacks(*bb);
-      if (options.selectiveAddressHoist) addr += shareAddresses(*loop);
       if (options.qkInitMov64) init += initializeQK(*loop);
       if (options.deferLaneMax) lazy += delayMax(*loop, local, peak);
       if (options.localReduceTree == 3) tree += buildTree(local);
@@ -508,4 +616,21 @@ bool mlir::weft::optimizeAttentionLoops(llvm::Module &module, AttentionLoopOptio
   for (auto &f : module)
     if (!f.isDeclaration()) changed |= !pass.run(f, am).areAllPreserved();
   return changed;
+}
+
+bool mlir::weft::foldRelativeMaskImmediates(llvm::Module &module) {
+  unsigned masks = 0;
+  for (auto &f : module) {
+    if (f.isDeclaration() || !isWave64Attention(f)) continue;
+    DominatorTree dt(f);
+    LoopInfo loops(dt);
+    for (auto *loop : loops.getLoopsInPreorder()) {
+      if (!loop->isInnermost()) continue;
+      for (auto *bb : loop->blocks())
+        for (auto &i : *bb)
+          if (auto *cmp = dyn_cast<ICmpInst>(&i)) masks += foldMaskImmediates(*cmp);
+    }
+  }
+  errs() << "Relative mask immediates: " << masks << " comparisons\n";
+  return masks != 0;
 }

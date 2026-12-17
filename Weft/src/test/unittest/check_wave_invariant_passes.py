@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / 'build/test'
+BUILD = HERE.parents[2] / 'build/src/test'
 OPT_TOOL = BUILD / 'ThreadTilingTest'
 LLVM_OPT = Path('/data2/xsl/install/bin/opt')
 
@@ -373,7 +373,9 @@ class StructuredWaveInvariants(unittest.TestCase):
     def test_refuses_divergent_loop_and_conditional_scope(self):
         sources = [self.fixture(prefix='%tid = gpu.thread_id x',
                                 loop='scf.for %i = %start to %tid step %step'),
-                   self.fixture(prefix='scf.if %pred {', suffix='}')]
+                   self.fixture(prefix='%tid = gpu.thread_id x\n'
+                                       '  %active = arith.cmpi ult, %tid, %end : index\n'
+                                       '  scf.if %active {', suffix='}')]
         for source in sources:
             with self.subTest(source=source):
                 output, log = self.lower(source)

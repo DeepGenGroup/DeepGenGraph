@@ -4,9 +4,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from check_shared_cross_iteration import fixture as planned_fixture, run as plan, simulate
+from check_shared_cross_iteration import TOOLS, fixture as planned_fixture, run as plan, simulate
 
-TOOL = Path(__file__).resolve().parents[1] / 'build/test/ThreadTilingTest'
+TOOL = TOOLS / 'ThreadTilingTest'
 PASS = '--weft-thread-elide-backedge-barrier'
 
 

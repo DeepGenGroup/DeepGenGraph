@@ -17,9 +17,9 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 class AttentionExampleTests(unittest.TestCase):
     def test_execution_modes_and_flash_attention_arguments(self):
         variants = (
-            ('mha_attention_causal_dynshape.py', 32, True, -1, -1),
-            ('mha_attention_causal_dynshape_tileD.py', 32, True, -1, -1),
-            ('mha_attention_noncausal_dynshape.py', 32, False, -1, -1),
+            ('mha_causal_dynshape.py', 32, True, -1, -1),
+            ('mha_causal_dynshape_tileD.py', 32, True, -1, -1),
+            ('mha_noncausal_dynshape.py', 32, False, -1, -1),
             ('gqa_attention_causal_dynshape.py', 8, True, -1, -1),
             ('swa_attention_causal_dynshape.py', 32, True, 511, 0),
         )
@@ -97,7 +97,7 @@ class AttentionExampleTests(unittest.TestCase):
     def test_compile_reports_requested_shapes_without_a_gpu(self):
         cases = (
             ('gemm_dyn_shape.py', ['--m', '31', '--n', '67', '--k', '19'],
-             ('M=31, N=67, K=19', 'BM=128, BN=128, BK=32')),
+             ('M=31, N=67, K=19', 'BM={BM}, BN={BN}, BK={BK}')),
             ('flash_decoding_mha_causal.py', ['--batch', '3', '--kv-len', '511', '--decode-steps', '2'],
              ('B=3, H=32, S_q=1, D=128', 'cache_capacity=513', 'initial_kv_len=511', 'decode_steps=2')),
         )
@@ -111,7 +111,7 @@ class AttentionExampleTests(unittest.TestCase):
                      patch.dict(sys.modules, torch=None, flash_attn_2_cuda=None):
                     run(['--stage', 'compile', *args])
                 for field in fields:
-                    self.assertIn(field, output.getvalue())
+                    self.assertIn(field.format_map(run.__globals__), output.getvalue())
                 self.assertIn('kernel.ll', output.getvalue())
 
 

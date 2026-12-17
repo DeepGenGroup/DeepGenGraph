@@ -579,13 +579,24 @@ bool printLLVM22CompatibleIR(llvm::Module &module, llvm::raw_ostream &os,
 
   // Final address identities and packed fragment order are visible only after
   // late operand localization. Re-run LICM/CSE only when a rewrite matched.
-  if (optimizeLLVM && !preserveSchedule && attentionLoop.enabled() &&
+  if (optimizeLLVM && !preserveSchedule && attentionLoop.hasLoopRewrites() &&
       weft::optimizeAttentionLoops(*exportModule, attentionLoop)) {
     if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
     dumpLLVMPass(*exportModule, dumpPasses, "attentionLoop");
     runExportO3(*exportModule);
     if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
     dumpLLVMPass(*exportModule, dumpPasses, "attentionLoopO3");
+  }
+
+  // Fold after address LICM so the mask splat does not move ahead of the
+  // hoisted LDS bases. O3 merges the two predicates' common row arithmetic.
+  if (optimizeLLVM && !preserveSchedule && attentionLoop.relativeMaskImmediates &&
+      weft::foldRelativeMaskImmediates(*exportModule)) {
+    if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
+    dumpLLVMPass(*exportModule, dumpPasses, "relativeMaskImmediates");
+    runExportO3(*exportModule);
+    if (llvm::verifyModule(*exportModule, &llvm::errs())) return false;
+    dumpLLVMPass(*exportModule, dumpPasses, "relativeMaskImmediatesO3");
   }
 
   std::string text;
@@ -651,15 +662,13 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   bool lazySoftmaxBase = false;
   bool softmaxCvtPack = false;
   float lazyBaseThreshold = 8.0f;
-  bool simplifyBoundedAffine = true, hoistLDSBases = true, hoistLaneShuffles = true;
-  bool elideBackedgeBarrier = true;
+  bool hoistLDSBases = true, hoistLaneShuffles = true;
   bool dumpWeftPasses = false;
   bool dumpLLVMPasses = false;
   bool optimizeLLVM = true;
   StringRef llvmCleanup = "both";
   bool analyzeRegisterPressure = false;
   bool simplifyLoopControl = true;
-  bool coalesceWaits = true;
   StringRef maskAddBypass = "off";
   StringRef causalMask = "off";
   StringRef localReduce = "off";
@@ -790,6 +799,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
                    : key == "--qk-init-mov64" ? &attentionLoop.qkInitMov64
                    : key == "--defer-lane-max" ? &attentionLoop.deferLaneMax
                    : key == "--interleave-pv-packs" ? &attentionLoop.interleavePVPacks
+                   : key == "--relative-mask-immediates" ? &attentionLoop.relativeMaskImmediates
                    : nullptr;
     if (loopFlag) {
       if (value != "0" && value != "1") {
@@ -931,19 +941,19 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
         llvm::errs() << pair.first << " must be 0 or 1\n";
         return 1;
       }
-      (pair.first == "--coalesce-waits" ? coalesceWaits : simplifyLoopControl) =
-          pair.second == "1";
-    } else if (option.starts_with("--simplify-bounded-affine=") || option.starts_with("--hoist-lds-bases=") ||
-        option.starts_with("--hoist-lane-shuffles=") || option.starts_with("--elide-backedge-barrier=")) {
-      auto pair = option.split('=');
-      if (pair.second != "0" && pair.second != "1") {
-        llvm::errs() << pair.first << " must be 0 or 1\n";
+      // Historical build.json files may contain --coalesce-waits=0/1.
+      // Local duplicate cleanup is unconditional, even for those builds.
+      if (pair.first == "--simplify-loop-control")
+        simplifyLoopControl = pair.second == "1";
+    } else if (option.starts_with("--hoist-lds-bases=") ||
+               option.starts_with("--hoist-lane-shuffles=")) {
+      auto [name, value] = option.split('=');
+      if (value != "0" && value != "1") {
+        llvm::errs() << name << " must be 0 or 1\n";
         return 1;
       }
-      (pair.first == "--simplify-bounded-affine" ? simplifyBoundedAffine
-       : pair.first == "--hoist-lds-bases" ? hoistLDSBases
-       : pair.first == "--hoist-lane-shuffles" ? hoistLaneShuffles
-                                               : elideBackedgeBarrier) = pair.second == "1";
+      (name == "--hoist-lds-bases" ? hoistLDSBases : hoistLaneShuffles) =
+          value == "1";
     } else if (option.starts_with("--dump-weft-passes=") ||
                option.starts_with("--dump-llvm-passes=")) {
       auto [name, value] = option.split('=');
@@ -1620,11 +1630,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
 
   // Loops are final and normalized here. Run before lowering so that the now
   // loop-invariant applies are hoisted by secondLowering's LICM.
-  if (simplifyBoundedAffine) {
-    passes.addNestedPass<func::FuncOp>(weft::createSimplifyBoundedAffinePass());
-    passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
-    passes.addPass(mlir::createCSEPass());
-  }
+  passes.addNestedPass<func::FuncOp>(weft::createSimplifyBoundedAffinePass());
+  passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
+  passes.addPass(mlir::createCSEPass());
 
   if (deferWorkgroupReorder && failed(reorderWorkgroups())) return 1;
   // Physical storage, slots and unrolling are final. Keep proven address anchors
@@ -1651,9 +1659,6 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // Register vectors and repeated denominators are exposed after unrolling.
   // Perform approximate division here, before any LLVM dialect conversion.
   if (threadCompute && (mathMode == "approx" || mathMode == "mmac-recip")) {
-    // Both optional canonicalization stages above already finish with CSE.
-    if (!simplifyBoundedAffine && !canonicalizeLDS)
-      passes.addPass(mlir::createCSEPass());
     passes.addNestedPass<func::FuncOp>(weft::createApproximateThreadMathPass());
     passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
     passes.addPass(mlir::createCSEPass());
@@ -1692,6 +1697,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     passes.addPass(weft::createThreadPrefetchPairedLDSPass(
         weft::PairedLDSPrefetchOptions{0, "fragment"}));
   }
+  if (threadScheduling && !cpsat.enabled()) {
+    passes.addPass(weft::createThreadScheduleLDSMMAPass());
+  }
   if (threadScheduling && !cpsat.enabled() && pvInterleave) {
     passes.addPass(weft::createThreadInterleavePVPass(pvInterleave, mmaSchedule.pvGuardGroup));
   }
@@ -1710,7 +1718,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     passes.addPass(weft::createThreadScheduleSoftmaxFragmentsPass(softmaxFragments));
   }
 
-  if (threadCompute && !cpsat.enabled() && elideBackedgeBarrier) {
+  if (threadCompute && !cpsat.enabled()) {
     passes.addNestedPass<func::FuncOp>(weft::createThreadElideBackedgeBarrierPass());
   }
 
@@ -1755,7 +1763,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // The second lowering materializes the ABI from the first stage's IR.
   if (failed(runPending()) ||
       failed(weft::buildSecondLoweringPipeline(
-          passes, mod, weft::Target::ROCm, coalesceWaits && !cpsat.enabled(),
+          passes, mod, weft::Target::ROCm,
           mathMode == "approx" || mathMode == "mmac-exp2")) ||
       failed(runPending()))
     return 1;
@@ -1841,10 +1849,11 @@ int main(int argc, char** argv) {
                  << "--pv-guard-group=-1|0..32 (default -1), "
                  << "--qk-guard-group=-1|0..32 (default 2), "
                  << "--qk-prefetch-words=N (default 32 words/thread)\n";
-    llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [uniform-masks:0] [prefetch-packets:0] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pv-interleave=0|1|2|4] [--v-double-buffer=0|1] [--auto-pipeline-slots=0] [--auto-pipeline-distance=-1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--k-lds-prefetch=0..8] [--k-tail-prefetch=0..8] [--cross-bn-k0=0|1] [--causal-mask=off|i32|finite] [--simplify-bounded-affine=1] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--elide-backedge-barrier=1] [--retain-fragment-words=0] [--simplify-loop-control=1] [--coalesce-waits=1] [--swizzle-q/k/v=off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false] [--workgroup-query-axis=y] [--workgroup-head-axis=x]\n";
+    llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [uniform-masks:0] [prefetch-packets:0] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pv-interleave=0|1|2|4] [--v-double-buffer=0|1] [--auto-pipeline-slots=0] [--auto-pipeline-distance=-1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--k-lds-prefetch=0..8] [--k-tail-prefetch=0..8] [--cross-bn-k0=0|1] [--causal-mask=off|i32|finite] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--retain-fragment-words=0] [--simplify-loop-control=1] [--swizzle-q/k/v=off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false] [--workgroup-query-axis=y] [--workgroup-head-axis=x]\n";
     llvm::errs() << "Attention options (default 0): --workgroup-flatten-batch=0|1 "
                     "--selective-address-hoist=0|1 --qk-init-mov64=0|1 "
-                    "--defer-lane-max=0|1 --local-reduce-tree=0|3 --interleave-pv-packs=0|1\n";
+                    "--defer-lane-max=0|1 --local-reduce-tree=0|3 --interleave-pv-packs=0|1 "
+                    "--relative-mask-immediates=0|1\n";
     llvm::errs() << "Named aliases (use --name=value; legacy positional arguments remain supported):\n  --input=VALUE\n  --pipeline=VALUE\n  --output=VALUE\n  --reorder=VALUE\n  --pack-shared=VALUE\n  --wmma-layout=VALUE\n  --math=VALUE\n  --threads=VALUE\n  --block-warps=VALUE\n  --register-lifetimes=VALUE\n  --uniform-masks=VALUE\n  --prefetch-packets=VALUE\n  --fuse-mask-add=VALUE\n  --lds-reuse-words=VALUE\n  --dma-pack=VALUE\n  --dma-export=VALUE\n  --qk-tile=VALUE\n  --vo-tile=VALUE\nNamed and positional values for the same argument cannot be combined.\n";
     return help ? 0 : 1;
   }

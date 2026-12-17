@@ -25,10 +25,12 @@ from weft.language import _BlockIdx
 
 
 M, N, K = wl.dim("m"), wl.dim("n"), wl.dim("k")
-BM, BN, BK = 128, 128, 32
+BM, BN, BK = 64, 64, 32
 AType = wl.global_mem((M, K), wl.f16, strides=(K, 1))
 BType = wl.global_mem((K, N), wl.f16, strides=(N, 1))
 CType = wl.global_mem((M, N), wl.f16, strides=(N, 1))
+
+# [BM,BK] = 8KiB [BN,BK] = 8KiB, 共 16KiB
 
 
 @kernel_global(
@@ -37,6 +39,7 @@ CType = wl.global_mem((M, N), wl.f16, strides=(N, 1))
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("gemm.pipeline.json"),
     outputs=("C",),
+    shm_max_budget=2*1024*(BM*BK+BK*BN)
 )
 def Gemm(A: AType, B: BType, C: CType, m: wl.index, n: wl.index, k: wl.index):
     m0 = _BlockIdx().x * BM

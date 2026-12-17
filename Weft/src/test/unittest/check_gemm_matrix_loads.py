@@ -219,7 +219,7 @@ def main():
 
     # A block read follows the rotated shared slot and remains after its wait
     # when the software pipeline is constructed after matrix-read selection.
-    pipeline = (Path(__file__).parent / 'test_weft_async_pipeline.mlir').read_text()
+    pipeline = (Path(__file__).resolve().parents[1] / 'test_weft_async_pipeline.mlir').read_text()
     selected = lower(pipeline, '--weft-promote-gemm-matrix-loads')
     assert 'pipeline.stage = array<i64: 0, 0, 1, 1, 1, 1, 1>' in selected
     scheduled = lower(selected, '--weft-pipeline-schedule')
@@ -232,11 +232,11 @@ def main():
         selected = lower(fixture(owned=True), '--weft-promote-gemm-matrix-loads')
         assert selected.index('wait_buffer_ready') < selected.index('read_matrix_from_shm')
         tiled = lower(selected, '--convert-weftbase-to-thread=dma-pack-mode=' + mode)
-        if mode != 'legacy':
-            assert 'weft.kpack = 2 : i64' in tiled
-            assert 'weft.dma_bytes = 16 : i64' in tiled
-        if mode == 'noKPack':
-            assert 'weft.copy_threads = 64 : i64' in tiled
+        # The physical shared plan supersedes the legacy K-role attributes.
+        assert 'weft.shared_pack = 8 : i64' in tiled
+        assert 'weft.shared_packet_rows = 2 : i64' in tiled
+        assert 'weft.dma_bytes = 16 : i64' in tiled
+        assert 'weft.copy_threads = 128 : i64' in tiled
         finished = finalize(selected, mode)
         assert 'weft.source_map' in finished, finished
         assert re.search(r'read_matrix_from_shm .* : memref<2048xf16, 3> -> vector<4xi32>', finished)
@@ -272,9 +272,16 @@ def main():
       %g = weft.gemm(%a, %r, %g_init)''').replace(
             ': memref<32x32xf16, 3>, memref<32x64xf16, 3>, memref<32x64xf32> ->',
             ': memref<32x32xf16, 3>, memref<32x64xf16>, memref<32x64xf32> ->')
-        ir = export(finalize(explicit, mode))
+        # Requiring maximum-width DMA forbids a synchronous fallback.
+        error = lower(explicit, '--convert-weftbase-to-thread=dma-pack-mode=' + mode, ok=False)
+        assert "no legal complete-wave DMA" in error
+        # With fallback allowed, preserve the explicit matrix read.
+        direct = lower(explicit, '--convert-weftbase-to-thread=async-direct-only=true',
+            '--finalize-thread-tiling', '--lower-weft-fragments',
+            '--canonicalize', '--cse', '--pack-shared-memory')
+        ir = export(direct)
         assert '@llvm.hcu.ds.read.m32x16.b16.v4i32.p3' in ir
-        assert '@async_lds_staging_' in ir
+        assert '@async_lds_staging_' not in ir and 'load.async.lds' not in ir
     # Physical stride wins over a view's nominal row-major type. Test a
     # rank-reducing view of a transposed rank-four source, as in attention K.
     nested = fixture(owned=True).replace('%input: memref<32x64xf16, 1>',
@@ -289,6 +296,16 @@ def main():
     direct_strided = fixture(owned=True).replace('memref<32x64xf16, 1>',
         'memref<32x64xf16, strided<[1,32]>, 1>')
     assert 'weft.read_matrix_from_shm' not in lower(direct_strided, '--weft-promote-gemm-matrix-loads')
+    # Dynamic outer pitch is legal only after the full-tile alignment proof.
+    dynamic = fixture(owned=True).replace('memref<32x64xf16, 1>',
+        'memref<32x64xf16, strided<[?,1]>, 1>')
+    for proof, expected in [(0, False), (8, False), (16, True)]:
+        candidate = dynamic if not proof else dynamic.replace('alignment = 16 : i64}',
+            f'alignment = 16 : i64, weft.dynamic_stride_alignment = {proof} : i64}}')
+        promoted = lower(candidate, '--weft-promote-gemm-matrix-loads')
+        assert ('weft.read_matrix_from_shm' in promoted) == expected
+    noncontiguous = candidate.replace('[?,1]', '[?,2]')
+    assert 'weft.read_matrix_from_shm' not in lower(noncontiguous, '--weft-promote-gemm-matrix-loads')
     # All writers must agree; finding one contiguous producer is insufficient.
     mixed = fixture(owned=True).replace('%out: memref<32x64xf32, 1>',
         '%other: memref<32x64xf16, strided<[1,32]>, 1>, %out: memref<32x64xf32, 1>')
@@ -298,7 +315,7 @@ def main():
       weft.wait_buffer_ready %task_other : !weft.async_task
       %g =''')
     assert 'weft.read_matrix_from_shm' not in lower(mixed, '--weft-promote-gemm-matrix-loads')
-    print('PASS physical GM strides, nested transpose/views, all writers, direct vector fallback and explicit staged matrix reads')
+    print('PASS physical GM strides, nested transpose/views, all writers, direct vector fallback and explicit matrix reads with synchronous fallback')
     hybrid = lower(pipeline, '--convert-weftbase-to-thread=async-direct-only=true')
     assert hybrid.count('weft.async_copy_gm_to_shm') == 2
     assert hybrid.count('weft.wait_buffer_ready') == 2

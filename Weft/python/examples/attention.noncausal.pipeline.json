@@ -62,12 +62,9 @@
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",
 
-    "simplify-bounded-affine": 1,
     "hoist-lds-bases": 1,
     "hoist-lane-shuffles": 1,
-    "elide-backedge-barrier": 1,
     "simplify-loop-control": 1,
-    "coalesce-waits": 0,
     "llvm-cleanup": "both",
     "llvm-opt": 3,
 

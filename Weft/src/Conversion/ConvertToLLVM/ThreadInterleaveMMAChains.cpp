@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -236,6 +237,177 @@ bool schedule(ArrayRef<Chain *> chains, unsigned width, ModuleOp module,
   return true;
 }
 
+// A read-only epoch may contain ordinary LDS reads on either side of the
+// register MMAs. Never cross a write, task, guard, region or unknown call.
+bool localRead(Operation *op) {
+  if (thread_schedule::protectedLDSPair(op)) return false;
+  if (auto load = dyn_cast<memref::LoadOp>(op))
+    return load.getMemRefType().getMemorySpaceAsInt() == 3 &&
+           load.getType().isF16() && !load.getNontemporal();
+  if (auto read = dyn_cast<ReadMatrixFromShmOp>(op))
+    return !read.isBlockForm() && read.getIntrinsicName() == "llvm.hcu.ds.read.m32x16.b16";
+  if (auto load = dyn_cast<LDSLoadOp>(op))
+    return !load.getNontemporal() && load.getAlignment() >= 8 &&
+           load.getResult().getType() == VectorType::get({4}, Float16Type::get(op->getContext()));
+  return false;
+}
+
+// Track both operands through vector assembly. Do not take ownership of
+// register-fed contractions or a packet produced in another memory epoch.
+bool fromLocalRead(Value value, const DenseSet<Operation *> &reads, unsigned depth = 0) {
+  Operation *op = value.getDefiningOp();
+  if (!op || depth > 12) return false;
+  if (reads.contains(op)) return true;
+  if (isa<vector::BitCastOp, vector::ShapeCastOp, vector::ExtractOp>(op))
+    return fromLocalRead(op->getOperand(0), reads, depth + 1);
+  return isa<vector::FromElementsOp>(op) &&
+         llvm::all_of(op->getOperands(), [&](Value v) {
+           return fromLocalRead(v, reads, depth + 1);
+         });
+}
+
+bool scheduleLDSMMAs(ArrayRef<Operation *> epoch) {
+  if (epoch.empty() || epoch.size() > 2048) return false;
+  DenseSet<Operation *> reads;
+  SmallVector<Chain, 0> chains;
+  unsigned count = 0;
+  for (Operation *op : epoch) {
+    if (localRead(op)) reads.insert(op);
+    if (!isMMA(op)) continue;
+    if (!fromLocalRead(op->getOperand(0), reads) ||
+        !fromLocalRead(op->getOperand(1), reads)) return false;
+    ++count;
+    if (isMMA(op->getOperand(2).getDefiningOp())) continue;
+    auto chain = getChain(op, "any");
+    if (chain.mmas.size() < 2 ||
+        (!chains.empty() && chains.front().mmas.size() != chain.mmas.size()))
+      return false;
+    chains.push_back(std::move(chain));
+  }
+  // Equal-depth, independent recurrence chains wholly inside this epoch.
+  if (chains.size() < 2 || chains.size() > 16 || count > 128 ||
+      count != chains.size() * chains.front().mmas.size()) return false;
+  Ops desired;
+  for (unsigned first = 0; first < chains.size(); first += 4)
+    for (unsigned k = 0; k < chains.front().mmas.size(); ++k)
+      for (unsigned c = first; c < std::min<unsigned>(first + 4, chains.size()); ++c)
+        desired.push_back(chains[c].mmas[k]);
+
+  // Schedule by first use. Issue two MMAs ahead in pairs, keeping each
+  // packet's pure address DAG in the same or an earlier slot. Reverse SSA
+  // propagation gives shared reads the earliest of their consumers' slots.
+  DenseMap<Operation *, unsigned> slots, lastUse;
+  for (auto [i, mma] : llvm::enumerate(desired))
+    slots[mma] = 2 * i + 1;
+  SmallVector<Ops, 0> buckets(2 * count + 1);
+  for (Operation *op : llvm::reverse(epoch)) {
+    unsigned slot = 2 * count;
+    unsigned last = 0;
+    if (isMMA(op)) {
+      if (!slots.count(op)) return false;
+      slot = slots.lookup(op);
+    } else {
+      for (Operation *user : op->getUsers()) {
+        auto it = slots.find(user);
+        if (it == slots.end()) {
+          if (reads.contains(op)) return false;
+          last = 2 * count;
+          continue;
+        }
+        slot = std::min(slot, it->second);
+        // A bitcast or extract does not end the packet's lifetime.
+        last = std::max(last, thread_schedule::wrapper(user)
+                                  ? lastUse.lookup(user) : it->second);
+      }
+      if (reads.contains(op)) {
+        if (slot == 2 * count) return false; // unrelated load
+        slot = slot >= 4 ? (slot / 4 - 1) * 4 : 0;
+      }
+      slots[op] = slot;
+    }
+    lastUse[op] = std::max(slot, last);
+    buckets[slot].push_back(op);
+  }
+  // Bound the total distinct live read payload, including scalar LDS loads.
+  // Do not increase lookahead for wide, already register-heavy tiles.
+  int live = 0;
+  SmallVector<int> delta(buckets.size() + 1);
+  for (Operation *read : reads) {
+    Type t = read->getResult(0).getType();
+    auto vt = dyn_cast<VectorType>(t);
+    if (vt && vt.isScalable()) return false;
+    unsigned bits = vt ? vt.getNumElements() * vt.getElementTypeBitWidth()
+                       : t.getIntOrFloatBitWidth();
+    delta[slots.lookup(read)] += bits;
+    delta[lastUse.lookup(read) + 1] -= bits;
+  }
+  for (int change : delta) {
+    live += change;
+    if (live > 32 * 32) return false;
+  }
+  Ops plan;
+  for (auto &bucket : buckets)
+    llvm::append_range(plan, llvm::reverse(bucket));
+  thread_schedule::LocalSchedulePlan order{epoch, plan};
+  if (!order.validate() || llvm::equal(epoch, plan)) return false;
+  order.apply();
+  // These are compiler scheduling fences, never workgroup synchronizations.
+  // Bracket transitions only; allow independent register arithmetic through.
+  OpBuilder b(plan.front()->getContext());
+  bool previousMMA = false;
+  for (Operation *op : plan) {
+    if (!reads.contains(op) && !isMMA(op)) continue;
+    bool mma = isMMA(op);
+    if (mma != previousMMA)
+      thread_schedule::guardMemoryAndMMA(op, "weft.lds_mma", InterleaveAllowMask);
+    previousMMA = mma;
+    if (!mma) continue;
+    op->setAttr(Marker, b.getI32IntegerAttr(std::min<size_t>(4, chains.size())));
+    if (isa<LLVM::InlineAsmOp>(op)) {
+      op->setAttr("weft.register_mma", b.getUnitAttr());
+      op->setAttr("weft.scheduled_mma", b.getUnitAttr());
+    }
+  }
+  return true;
+}
+
+struct ThreadScheduleLDSMMAPass
+    : PassWrapper<ThreadScheduleLDSMMAPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ThreadScheduleLDSMMAPass)
+  StringRef getArgument() const final { return "weft-thread-schedule-lds-mma"; }
+  void getDependentDialects(DialectRegistry &registry) const final {
+    registry.insert<WeftDialect, LLVM::LLVMDialect>();
+  }
+  void runOnOperation() final {
+    if (failed(thread_schedule::checkGuard(getOperation()))) return signalPassFailure();
+    getOperation().walk([&](func::FuncOp f) {
+      if (f.isExternal() || thread_schedule::protectedFunction(f) ||
+          f->hasAttr("cpsat.preserve_schedule")) return;
+      unsigned scheduled = 0;
+      f.walk([&](Block *block) {
+        Ops epoch;
+        unsigned mmas = 0;
+        for (Operation &op : *block) {
+          bool mma = isMMA(&op);
+          bool available = mma ? !op.hasAttr(Marker) && !op.hasAttr("weft.scheduled_mma")
+                               : localRead(&op) || pure(&op);
+          if (available) {
+            epoch.push_back(&op);
+            mmas += mma;
+          } else {
+            if (mmas >= 4) scheduled += scheduleLDSMMAs(epoch);
+            epoch.clear();
+            mmas = 0;
+          }
+        }
+      });
+      if (scheduled)
+        llvm::errs() << "Thread LDS/MMA schedule: " << scheduled
+                     << " regions, function=" << f.getName() << '\n';
+    });
+  }
+};
+
 class ThreadInterleaveMMAChainsPass
     : public PassWrapper<ThreadInterleaveMMAChainsPass, OperationPass<ModuleOp>> {
 public:
@@ -370,6 +542,10 @@ public:
   }
 };
 } // namespace
+
+std::unique_ptr<Pass> createThreadScheduleLDSMMAPass() {
+  return std::make_unique<ThreadScheduleLDSMMAPass>();
+}
 
 std::unique_ptr<Pass> createThreadInterleaveMMAChainsPass(const MMAChainInterleaveOptions &options) {
   return std::make_unique<ThreadInterleaveMMAChainsPass>(options);

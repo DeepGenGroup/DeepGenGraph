@@ -1,6 +1,16 @@
 # Generic MMA accumulator interleaving in Thread IR
 
-The canonical pass is `weft-thread-interleave-mma-chains`. It recognizes
+The default ThreadIR pipeline runs `weft-thread-schedule-lds-mma` before
+the configurable chain pass. It traces both operands through vector views
+to LDS reads in the same block, groups independent equal-depth chains by
+up to four, and issues packets one pair of MMAs ahead of their first use.
+It limits live packet data to 32 words per thread. Stores, DMA, waits,
+existing guards, protected pairs, control flow and unknown effects stop
+the scheduling window. The pass validates SSA order and keeps each
+accumulator chain intact. Compiler scheduling fences at transitions
+between reads and MMAs do not synchronize workgroups.
+
+The configurable pass is `weft-thread-interleave-mma-chains`. It recognizes
 independent accumulator SSA chains in ordinary GEMM as well as attention;
 chain discovery does not require a matrix-load producer.
 

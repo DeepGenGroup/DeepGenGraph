@@ -24,20 +24,20 @@ def options():
         '--dma-export=asm128', '--qk-tile=32', '--vo-tile=32', '--llvm-opt=3',
         '--retain-fragment-words=32', '--pv-interleave=4', '--v-double-buffer=1',
         '--k-dma=64-swizzle', '--k-dma-arg=1', '--k-lds-prefetch=8',
-        '--simplify-loop-control=1', '--coalesce-waits=0', '--mask-add-bypass=approx',
+        '--simplify-loop-control=1', '--mask-add-bypass=approx',
         '--defer-lane-sum=approx', '--local-reduce=approx', '--local-reduce-chains=4',
         '--local-reduce-min-inputs=16', '--local-reduce-ops=all', '--swizzle-q=off',
         '--swizzle-k=8:6', '--swizzle-v=off', '--workgroup-group-size=4',
         '--workgroup-reverse=1', '--workgroup-query-axis=x', '--workgroup-head-axis=y',
         '--softmax-fragments=pv', '--k-tail-prefetch=4', '--cross-bn-k0=1',
-        '--simplify-bounded-affine=1', '--hoist-lds-bases=1', '--hoist-lane-shuffles=1',
-        '--elide-backedge-barrier=1', '--lazy-softmax-base=8', '--softmax-cvt-pack=rtz',
+        '--hoist-lds-bases=1', '--hoist-lane-shuffles=1',
+        '--lazy-softmax-base=8', '--softmax-cvt-pack=rtz',
         '--causal-mask=finite',
     ]
 
 
 def source(sequence):
-    text = (ROOT / 'blockIR_causal.mlir').read_text()
+    text = (ROOT / 'blockIR_causal.mlir').read_text().replace('frisk.', 'weft.')
     text = text.replace('16777216', str(32 * sequence * 128))
     text = text.replace('524288', str(sequence * 128)).replace('4096', str(sequence))
     return re.sub(r'(gpu.block_id x \{range = )32',
@@ -164,7 +164,8 @@ def main():
         assert proc.returncode == 0, diagnostic[-12000:]
         for marker in ('Masked loop tails: 1 iterations peeled',
                        'Invariant block inputs: 4 guarded tiles retained',
-                       'V double buffer: 4 slices'):
+                       'V double buffer: 4 slices',
+                       'Thread elide backedge barrier: removed 1 per iteration'):
             assert marker in diagnostic, marker
         subprocess.run(['/data2/xsl/install/bin/opt', '-passes=verify', '-disable-output', str(out)], check=True)
         numerics(out.read_text(), args.sequence)

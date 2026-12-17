@@ -237,7 +237,7 @@ def integration(source):
                '--mask-add-bypass=approx', '--defer-lane-sum=approx', '--local-reduce=approx',
                '--swizzle-q=off', '--swizzle-k=8:6', '--swizzle-v=off', '--softmax-cvt-pack=rtz',
                '--workgroup-group-size=32', '--workgroup-query-axis=x', '--workgroup-head-axis=y',
-               '--coalesce-waits=0', '--llvm-opt=3']
+               '--llvm-opt=3']
     with tempfile.TemporaryDirectory(prefix='tail-loop-numerics-') as tmp:
         work = Path(tmp)
         inp, out, log = [work / ('kernel' + suffix) for suffix in ('.mlir', '.ll', '.log')]

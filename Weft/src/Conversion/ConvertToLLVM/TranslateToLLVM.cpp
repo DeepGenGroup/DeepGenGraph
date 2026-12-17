@@ -475,13 +475,17 @@ struct DMAWindow {
   llvm::Value *base;
   llvm::Value *offset;
   uint32_t capacity;
+  llvm::Value *pitchFits = nullptr;
 };
 
 std::optional<DMAWindow>
 boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
-                 const llvm::DataLayout &layout, llvm::IRBuilder<> &builder) {
+                 const llvm::DataLayout &layout, llvm::IRBuilder<> &builder,
+                 bool allowDynamicPitch) {
   llvm::Value *base = source;
   uint64_t maximum = 0, constantOffset = 0;
+  llvm::Argument *pitch = nullptr;
+  uint64_t pitchCoefficient = 0;
   llvm::SmallVector<std::pair<llvm::Value *, llvm::APInt>> uniformTerms, localTerms;
   auto uniform = [&](llvm::Value *v) {
     llvm::SmallPtrSet<llvm::Value *, 32> seen;
@@ -526,6 +530,27 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
       uniformTerms.emplace_back(index, scale);
       return true;
     }
+    // Split a row-major packet address into a uniform tile base and
+    // row(thread) * pitch + column(thread). Only the pitch is dynamic.
+    // Keep the product in the local expression so the original GEP's
+    // modulo-64 arithmetic is preserved when narrowed to 32 bits.
+    if (auto *mul = llvm::dyn_cast<llvm::BinaryOperator>(index);
+        allowDynamicPitch && mul && mul->getOpcode() == llvm::Instruction::Mul &&
+        mul->getType()->isIntegerTy(64) && !scale.isNegative()) {
+      for (unsigned side : {0u, 1u}) {
+        auto *arg = llvm::dyn_cast<llvm::Argument>(mul->getOperand(side));
+        if (!arg || (pitch && pitch != arg)) continue;
+        auto rows = threadOffsetBounds(mul->getOperand(1 - side), layout);
+        if (!rows || rows->first.isNegative()) continue;
+        auto coefficient = rows->second.zext(128) * scale.zext(128);
+        if (coefficient.isZero() || coefficient.ugt(UINT32_MAX - pitchCoefficient))
+          continue;
+        pitch = arg;
+        pitchCoefficient += coefficient.getZExtValue();
+        localTerms.emplace_back(index, scale);
+        return true;
+      }
+    }
     auto range = llvm::computeConstantRangeIncludingKnownBits(
         index, true, llvm::SimplifyQuery(layout));
     llvm::APInt low = range.getSignedMin(), high = range.getSignedMax();
@@ -562,6 +587,16 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
         auto *term = builder.CreateSExtOrTrunc(index, builder.getInt32Ty());
         local = builder.CreateAdd(local, builder.CreateMul(term,
             builder.getInt32(scale.getZExtValue())), "dma.window.offset");
+      }
+      if (pitch) {
+        // Do not multiply an unchecked pitch. The unsigned bound excludes
+        // negative strides and reserves room for every byte of the last
+        // packet. Emit outside all loops so CSE can share the condition
+        // across the prologue and the steady state.
+        uint64_t limit = (UINT32_MAX - maximum - width) / pitchCoefficient;
+        llvm::IRBuilder<> entry(&*pitch->getParent()->getEntryBlock().getFirstInsertionPt());
+        auto *fits = entry.CreateICmpULE(pitch, entry.getInt64(limit), "dma.pitch.fits");
+        return DMAWindow{base, local, UINT32_MAX, fits};
       }
       // A common power-of-two capacity lets packets in the same logical tile
       // share a descriptor. Only actual requested packets need be in bounds.
@@ -600,7 +635,7 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     for (llvm::User *user : function->users())
       if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) copies.push_back(call);
   }
-  unsigned rebased = 0, guarded = 0;
+  unsigned rebased = 0, guarded = 0, pitchGuards = 0;
   SmallVector<llvm::Function *> functions;
   for (auto *call : copies) {
     auto *width = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
@@ -638,8 +673,10 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     if (!staticBytes) {
       llvm::DominatorTree dominators(*call->getFunction());
       llvm::LoopInfo loops(dominators);
-      window = boundedDMAWindow(source, width->getZExtValue(), loops, module.getDataLayout(), b);
+      window = boundedDMAWindow(source, width->getZExtValue(), loops, module.getDataLayout(),
+                                b, dynamicBytesPerSeq.empty());
       window ? ++rebased : ++guarded;
+      if (window && window->pitchFits) ++pitchGuards;
     }
     auto *baseBits = b.CreatePtrToInt(window ? window->base : base, b.getInt64Ty());
     auto *byteOffset = window ? window->offset : b.CreateTrunc(
@@ -686,9 +723,12 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     }
     if (!lds)
       lds = b.CreateCall(readFirst, {b.CreatePtrToInt(call->getArgOperand(1), i32)}, "dma.buffer.lds");
-    if (guardedPointerRange || (!window && !dynamicBytesPerSeq.empty())) {
+    if ((window && window->pitchFits) || guardedPointerRange ||
+        (!window && !dynamicBytesPerSeq.empty())) {
       llvm::Value *fits;
-      if (guardedPointerRange) {
+      if (window && window->pitchFits) {
+        fits = window->pitchFits;
+      } else if (guardedPointerRange) {
         auto *displacement = b.CreateSub(b.CreatePtrToInt(source, b.getInt64Ty()), baseBits);
         auto *packetFits = b.CreateICmpULE(displacement,
             b.getInt64(UINT32_MAX - width->getZExtValue()));
@@ -734,7 +774,8 @@ void lowerWideAsyncDMAToBufferAsm(llvm::Module &module,
     call->eraseFromParent();
   }
   if (rebased || guarded)
-    llvm::errs() << "Dynamic DMA windows: rebased=" << rebased << ", capacity-guarded=" << guarded << "\n";
+    llvm::errs() << "Dynamic DMA windows: rebased=" << rebased << ", capacity-guarded=" << guarded
+                 << ", pitch-guarded=" << pitchGuards << "\n";
   // Inline asm is opaque to asyncmark bookkeeping. This path only accepts
   // drain-all waits, and emits an explicit hardware wait before publication.
   for (auto *function : functions) {

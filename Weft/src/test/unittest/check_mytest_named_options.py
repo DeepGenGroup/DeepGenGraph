@@ -26,6 +26,10 @@ def main():
 
         parsed = 'Failed to parse input MLIR file: ' + missing
         check(['--help'], '--block-warps=VALUE', code=0)
+        for name in ('simplify-bounded-affine', 'elide-backedge-barrier'):
+            for value in ('0', '1'):
+                flag = f'--{name}={value}'
+                check([missing, flag], f'unknown option: {flag}')
         check([], 'usage:')
         check(['--threads=256'], 'expected input.mlir or --input=PATH')
         check([missing], parsed)

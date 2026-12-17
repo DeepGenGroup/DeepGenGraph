@@ -232,10 +232,7 @@ static std::optional<coordXY_t> getGlobalCopyStrides(Value source) {
   int64_t offset;
   if (!type || type.getMemorySpaceAsInt() != int(weftMs::Global) ||
       failed(type.getStridesAndOffset(strides, offset))) return std::nullopt;
-  coordXY_t result{strides[axes[0]], strides[axes[1]]};
-  if (llvm::any_of(result, [](int64_t s) { return ShapedType::isDynamic(s) || s <= 0; }))
-    return std::nullopt;
-  return result;
+  return coordXY_t{strides[axes[0]], strides[axes[1]]};
 }
 
 // An owned B's producer participates in instruction selection. Prefer the
@@ -256,6 +253,15 @@ static bool matrixPacketsMatchProducers(const SharedBufferAliases &aliases) {
     if (type.getMemorySpaceAsInt() != int(weftMs::Global)) continue;
     auto strides = getGlobalCopyStrides(source);
     if (!strides || (*strides)[1] != 1) return false;
+    // A row packet only needs a contiguous minor axis. For dynamic pitches
+    // require the full-tile specialization's proof for every producer, not
+    // just allocation alignment or a promise about the first row.
+    if (ShapedType::isDynamic((*strides)[0])) {
+      auto proof = use->getOwner()->getAttrOfType<IntegerAttr>("weft.dynamic_stride_alignment");
+      if (!proof || proof.getInt() < 16 || proof.getInt() % 16) return false;
+    } else if ((*strides)[0] <= 0) {
+      return false;
+    }
   }
   return true;
 }

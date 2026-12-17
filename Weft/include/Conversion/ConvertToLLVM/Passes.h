@@ -64,12 +64,12 @@ std::unique_ptr<mlir::Pass> createHoistWaveInvariantsPass(bool ldsBases = true, 
 LogicalResult runCSE(ModuleOp mod, bool &changed);
 void buildFirstLoweringPipeline(OpPassManager &pm, bool runInitialCSE);
 LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
-                                         Target target, bool coalesceWaits,
+                                         Target target,
                                          bool nativeExp2);
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context);
 bool firstLowering(mlir::ModuleOp &mod, mlir::MLIRContext *context, bool runInitialCSE);
 bool secondLowering(mlir::ModuleOp& mod, mlir::MLIRContext* context, Target target,
-                    bool coalesceWaits = true, bool nativeExp2 = false);
+                    bool nativeExp2 = false);
 std::string translate(mlir::ModuleOp& mod, mlir::weft::Target target) ;
 
 #define GEN_PASS_REGISTRATION

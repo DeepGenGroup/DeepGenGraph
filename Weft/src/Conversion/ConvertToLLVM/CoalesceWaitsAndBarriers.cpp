@@ -14,8 +14,7 @@ namespace {
 struct CoalesceWaitsAndBarriers
     : PassWrapper<CoalesceWaitsAndBarriers, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CoalesceWaitsAndBarriers)
-  CoalesceWaitsAndBarriers(bool coalesce, bool analyze) {
-    coalesceWaits = coalesce;
+  CoalesceWaitsAndBarriers(bool analyze) {
     analyzeDependencies = analyze;
   }
   CoalesceWaitsAndBarriers(const CoalesceWaitsAndBarriers &other)
@@ -28,15 +27,12 @@ struct CoalesceWaitsAndBarriers
     return "Coalesce local wait-all/barrier sequences and optionally remove dependency-free barriers";
   }
   void runOnOperation() final {
-    if (coalesceWaits)
-      coalesceInBlocks();
+    coalesceInBlocks();
     if (analyzeDependencies)
       weft::removeRedundantWorkgroupBarriers(getOperation());
   }
 
 private:
-  Option<bool> coalesceWaits{*this, "coalesce-waits", llvm::cl::init(true),
-      llvm::cl::desc("Coalesce repeated wait-all and publication in each block")};
   Option<bool> analyzeDependencies{*this, "analyze-dependencies", llvm::cl::init(false),
       llvm::cl::desc("Remove barriers without cross-thread memory dependencies")};
 
@@ -96,11 +92,10 @@ private:
 } // namespace
 
 std::unique_ptr<Pass> mlir::weft::createCoalesceWaitsAndBarriersPass() {
-  return createSynchronizationCleanupPass(/*coalesceWaits=*/true,
-                                          /*analyzeDependencies=*/false);
+  return createSynchronizationCleanupPass(/*analyzeDependencies=*/false);
 }
 
 std::unique_ptr<Pass> mlir::weft::createSynchronizationCleanupPass(
-    bool coalesceWaits, bool analyzeDependencies) {
-  return std::make_unique<CoalesceWaitsAndBarriers>(coalesceWaits, analyzeDependencies);
+    bool analyzeDependencies) {
+  return std::make_unique<CoalesceWaitsAndBarriers>(analyzeDependencies);
 }

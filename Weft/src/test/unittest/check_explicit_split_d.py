@@ -5,6 +5,7 @@ Usage: OPENBLAS_NUM_THREADS=1 python3 check_explicit_split_d.py kernel.ll
 Checks addresses, Q preload ordering, delayed DMA, MMAC/softmax numerics and
 empty rows. This does not model independent waves or GPU performance.
 """
+import json
 from pathlib import Path
 import re
 import sys
@@ -47,7 +48,27 @@ class Model(DelayedDMA):
         return super().call(body)
 
 
-def check(text):
+def check_pv_overlap(text):
+    # The first 32 RTZ pairs pack the full-tile P. The peeled tail has
+    # another set, so only inspect the window within the first 32 pairs.
+    packs = [m.start() for m in re.finditer('v_cvt_pkrtz_f16_f32', text)]
+    assert len(packs) >= 32, 'missing packed P conversions'
+    window = text[packs[0]:packs[31]]
+    assert '@llvm.hcu.ds.read.m32x16.b16' in window, 'V reads delayed until after P packing'
+    assert 'v_mmac_f32' in window, 'PV updates delayed until after P packing'
+    print('PASS V reads and PV MMAC overlap P packing')
+
+
+def check_relative_mask(text):
+    comparisons = re.findall(r'icmp (slt|sgt) <64 x i32> [^,]+, <(i32 [^>]+)>', text)
+    assert {pred for pred, _ in comparisons} == {'slt', 'sgt'}, 'missing relative mask'
+    for _, rhs in comparisons:
+        offsets = [int(x) for x in re.findall(r'i32 (-?\d+)', rhs)]
+        assert len(offsets) == 64 and min(offsets) >= 0 and max(offsets) < 64, offsets
+    print('PASS relative mask comparisons use immediates in [0, 63]')
+
+
+def check(text, k_dma=None):
     pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
     assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
     print(f'Shared pool: {sum(map(int, pools))} bytes', flush=True)
@@ -57,7 +78,11 @@ def check(text):
     loop = loops[0]
     assert loop['lane_shuffles'] == 4, loop  # row max only; sum is at exit
     assert loop['mma'] == 256 and loop['barriers'] == 8, loop
-    assert loop['dma64'] == 16 and loop['dma128'] == 8, loop
+    transfers = loop['dma64'], loop['dma128']
+    if k_dma is None:  # Standalone LLVM without a build manifest.
+        assert transfers in ((0, 16), (16, 8)), loop
+    else:
+        assert transfers == ((0, 16) if k_dma == '128' else (16, 8)), loop
     # The peeled KV tail should consume all four native PV accumulators.
     # Allow 4 exit sum shuffles, 8 tail reductions and 64 final O exchanges.
     total = report['total']
@@ -129,6 +154,8 @@ def check(text):
 
 if __name__ == '__main__':
     path = Path(sys.argv[1])
+    text = path.read_text()
+    build = path.with_name('build.json')
     block = path.with_name('kernel.block.mlir')
     log = path.with_name('block-to-llvm.log')
     if block.exists() and log.exists() and 'weft.static_pipeline' in block.read_text():
@@ -138,4 +165,14 @@ if __name__ == '__main__':
         assert 'Cross BN K0 plan: buffer=' in schedule
         assert 'Shared budget rollback' not in schedule
         print('PASS both static pipelines and cross-iteration K0 prefetch')
-    check(path.read_text())
+    options = {}
+    if build.exists():
+        options = json.loads(build.read_text())['pipeline']['options']
+        expected = {'selective-address-hoist': 1, 'interleave-pv-packs': 1,
+                    'pv-interleave': 4, 'pv-guard-group': -1, 'llvm-opt': 3,
+                    'softmax-fragments': 'fragment', 'softmax-cvt-pack': 'rtz'}
+        if all(options.get(k) == v for k, v in expected.items()):
+            check_pv_overlap(text)
+        if options.get('relative-mask-immediates'):
+            check_relative_mask(text)
+    check(text, options.get('k-dma'))

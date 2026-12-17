@@ -44,7 +44,7 @@ def fixture(chains=2, steps=8, warp=False, views=False, distinct=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tool', type=Path, default=ROOT/'build/test/ThreadTilingTest')
+    parser.add_argument('--tool', type=Path, default=ROOT.parent/'build/src/test/ThreadTilingTest')
     args = parser.parse_args()
     cases = 0
 
@@ -56,6 +56,31 @@ def main():
 
     def transform(source, width=2, guards=2, words=32, mode='qk'):
         return run(source, f'--weft-thread-interleave-{mode}=width={width} guard-group={guards} prefetch-words={words}')
+
+    # Neither operand is assigned an attention role. Both are LDS-fed.
+    auto = '--weft-thread-schedule-lds-mma'
+    source = fixture(chains=4, steps=3, warp=True, distinct=True).replace(
+        'gpu.barrier\n%r0_0', 'gpu.barrier\n'
+        '%left = weft.lds_load %sm[%idx] {alignment = 8 : i64, byte_offset = 128 : i64}'
+        ' : memref<4096xf16, 3> -> vector<4xf16>\n%r0_0').replace(
+            'weft.warp_mma_rr %a,', 'weft.warp_mma_rr %left,')
+    scheduled = run(source, auto)
+    assert result_graph(scheduled) == result_graph(run(source))
+    assert ids(scheduled) == [f'{c}:{k}' for k in range(3) for c in range(4)]
+    assert 'weft.lds_load' in scheduled[scheduled.index('test.id'):scheduled.rindex('test.id')]
+    assert scheduled.count('gpu.barrier') == 2
+    assert run(scheduled, auto) == scheduled
+    cases += 1
+    for boundary in ('gpu.barrier', 'func.call @unknown() : () -> ()',
+                     'memref.store %masked, %out[%i] : memref<4xf32>',
+                     'weft.sched_barrier {mask = 1030 : i32}'):
+        blocked = source.replace('// boundary', boundary)
+        assert run(blocked, auto) == run(blocked), boundary
+        cases += 1
+    for attr in ('llvm.strictfp', 'llvm.optnone', 'cpsat.preserve_schedule'):
+        protected = source.replace(') {\n', f') attributes {{{attr}}} {{\n')
+        assert run(protected, auto) == run(protected)
+        cases += 1
 
     for warp in (False, True):
         for views in (False, True):
@@ -176,7 +201,7 @@ def main():
                 assert 'memory(inaccessiblemem: readwrite)' in optimized
             cases += 1
         for option in ('--qk-interleave=3', '--pv-guard-group=-2', '--qk-guard-group=33', '--qk-prefetch-words=-1'):
-            p = subprocess.run([str(args.tool.parent/'MyTest'), str(ROOT/'test/test_input_shared_d.mlir'),
+            p = subprocess.run([str(ROOT.parent/'build/bin/weftc'), str(ROOT/'test/test_input_shared_d.mlir'),
                                 '0', str(tmp/'unused.ll'), option], capture_output=True, text=True, timeout=30)
             assert p.returncode and 'invalid MMA schedule option' in p.stderr
             cases += 1

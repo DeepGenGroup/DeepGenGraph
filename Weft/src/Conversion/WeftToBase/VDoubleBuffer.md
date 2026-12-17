@@ -161,11 +161,10 @@ addresses, unsupported DMA and overlapping final readers reject the candidate.
 Only scheduling protection remains in LLVM on the main export path:
 `anchorNextKSums` anchors the scalar FP32 recurrence additions before register
 lifetime optimization. The standalone legacy LLVM exporter retains the old
-transformation for compatibility and regression comparisons. The optional
-`weft-thread-elide-backedge-barrier` pass runs after the final ThreadIR LDS
-schedule, before `weft-lower-async-copy`. MyTest's existing
-`--elide-backedge-barrier=0|1` switch controls it (default: enabled). There is no
-LLVM backedge-barrier pass or legacy-exporter elision option.
+transformation for compatibility and regression comparisons. Outside CP-SAT,
+weftc runs `weft-thread-elide-backedge-barrier` as part of the thread-compute
+group after the final ThreadIR LDS schedule and before `weft-lower-async-copy`.
+There is no separate pipeline option for this pass.
 
 The pass requires a block-uniform outer affine/scf loop marked by the shared
 execution plan, including loops inside uniform `scf.if` IO guards. It removes
@@ -183,7 +182,7 @@ through lowering, and runs the cyclic DMA ownership model on affine/scf loops
 with zero, one, multiple and dynamic trips:
 
 ```sh
-python3 3rd/test/unittest/check_thread_backedge_barrier.py
+python3 Weft/src/test/unittest/check_thread_backedge_barrier.py
 ```
 
 Additional validation:

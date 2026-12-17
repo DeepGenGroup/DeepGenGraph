@@ -32,13 +32,12 @@ def check(work, tool, llvm, existing):
     q, k, v = [rng.normal(size=(2, 4096, 128)).astype(np.float16)
                for _ in range(3)]
     results = {}
-    for name, loop, waits in [("baseline", 0, 0), ("wait_only", 0, 1),
-                              ("loop_only", 1, 0), ("combined", 1, 1)]:
+    for name, loop in [("baseline", 0), ("combined", 1)]:
         out, log = work / (name + ".ll"), work / (name + ".log")
-        command = [str(tool), str(HERE / "test_input_shared_d.mlir"), "0", str(out),
+        command = [str(tool), str(HERE.parent / "test_input_shared_d.mlir"), "0", str(out),
                    "1", "1", "3.3", "approx", "256", "4,1",
                    "1", "1", "1", "0", "0", "useKPack", "asm128", "32", "32",
-                   f"--simplify-loop-control={loop}", f"--coalesce-waits={waits}"]
+                   f"--simplify-loop-control={loop}", "--dump-weft-passes=1"]
         if not existing:
             with log.open("w") as stream:
                 subprocess.run(command, check=True, stdout=stream, stderr=stream,
@@ -50,13 +49,16 @@ def check(work, tool, llvm, existing):
         storages = re.findall(r"^@[\w.]+ = .*addrspace\(3\) global "
                               r"\[(\d+) x (i8|half|float)\]", text, re.M)
         size = sum(int(n) * {"i8": 1, "half": 2, "float": 4}[ty] for n, ty in storages)
-        assert size == (32768 if loop else 40960), (name, size)
+        planned = re.findall(r'Shared execution plan: LDS=(\d+)', diagnostic)
+        assert size == max(map(int, planned)) == (32768 if loop else 49152), (name, size)
         if loop:
             # New exports dump the unified pipeline; accept historical logs
             # for --existing as well.
-            marker = "---- after weft-fragment-scheduling -----"
-            if marker not in diagnostic:
-                marker = "---------- after weft-simplify-loop-control ---------"
+            marker = next(line for line in diagnostic.splitlines()
+                          if ("IR Dump After" in line and "SimplifyLoopControl" in line
+                              and "@Attn_p2)" in line) or
+                          line in ("---- after weft-fragment-scheduling -----",
+                                   "---------- after weft-simplify-loop-control ---------"))
             specialized = module_after(diagnostic, marker)
             assert "pipeline.scheduled" not in specialized
             assert "SimplifyLoopControl: 1 small loops specialized" in diagnostic
@@ -84,15 +86,6 @@ def check(work, tool, llvm, existing):
             "mytest_flags": command[4:],
         }
         print("PASS", name, json.dumps(cases), flush=True)
-    for n in range(2):
-        baseline = results["baseline"]["cpu_delayed_dma"][n]
-        wait_only = results["wait_only"]["cpu_delayed_dma"][n]
-        loop_only = results["loop_only"]["cpu_delayed_dma"][n]
-        both = results["combined"]["cpu_delayed_dma"][n]
-        assert wait_only["vm_waits"] < baseline["vm_waits"]
-        assert wait_only["barriers"] < baseline["barriers"]
-        assert both["vm_waits"] < loop_only["vm_waits"]
-        assert both["barriers"] < loop_only["barriers"]
     results["gpu_tested"] = False
     results["note"] = ("CPU model checks numerical execution and deferred DMA storage hazards; "
                        "it does not model independently progressing waves or GPU performance. "
@@ -102,11 +95,11 @@ def check(work, tool, llvm, existing):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mytest", type=Path, default=HERE.parent / "build/test/MyTest")
+    parser.add_argument("--mytest", type=Path, default=HERE.parents[2] / "build/bin/weftc")
     parser.add_argument("--llvm", type=Path, default=Path("/data2/xsl/install/bin"))
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--existing", action="store_true",
-                        help="Validate four existing exports instead of regenerating them")
+                        help="Validate two existing exports instead of regenerating them")
     args = parser.parse_args()
     if args.existing and not args.output_dir:
         parser.error("--existing requires --output-dir")

@@ -98,9 +98,7 @@ def sync_phase_checks():
     }'''
     for options, expected in [
         ("", ["w0", "first", "tail"]),  # Legacy standalone / CP-SAT.
-        ("=coalesce-waits=false analyze-dependencies=true", ["w0", "w1", "second"]),
         ("=analyze-dependencies=true", ["w0", "first"]),
-        ("=coalesce-waits=false", ["w0", "w1", "first", "second", "tail"]),
     ]:
         output = run(source, SYNC + options)
         assert re.findall(r'test.id = "([^"]+)"', output) == expected, output

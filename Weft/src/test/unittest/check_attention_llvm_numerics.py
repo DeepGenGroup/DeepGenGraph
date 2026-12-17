@@ -376,8 +376,9 @@ class LLVMWorkgroupModel:
         if op in ('extractelement', 'extractvalue'):
             v, i = split_args(body)
             i = self.typed(i) if op == 'extractelement' else self.value(i)
-            assert np.all(i == i[0])
-            return self.typed(v)[:, i[0]]
+            values = self.typed(v)
+            assert np.all((i[self.active] >= 0) & (i[self.active] < values.shape[1]))
+            return values[np.arange(self.t), np.where(self.active, i, 0)]
         if op in ('insertelement', 'insertvalue'):
             v, a, i = split_args(body)
             i = self.typed(i) if op == 'insertelement' else self.value(i)

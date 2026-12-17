@@ -55,7 +55,7 @@ def result_graph(text):
         definition = re.match(r'\s*(%[\w]+) = (.*)', line)
         if definition:
             name, body = definition.groups()
-            body = re.sub(r'weft\.(?:(?:pv|qk)_interleave|mma_interleave) = \d+ : i32,? ?', '', body)
+            body = re.sub(r'(?:, )?weft\.(?:(?:pv|qk)_interleave|mma_interleave) = \d+ : i32', '', body)
             body = re.sub(r'%\w+', resolve, body)
             digest = hashlib.sha256(body.encode()).hexdigest()
             values[name] = digest
@@ -69,7 +69,7 @@ def result_graph(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tool', type=Path, default=ROOT/'build/test/ThreadTilingTest')
+    parser.add_argument('--tool', type=Path, default=ROOT.parent/'build/src/test/ThreadTilingTest')
     args = parser.parse_args()
     cases = 0
 
@@ -202,7 +202,7 @@ def main():
         cases += 1
         # The production flag still validates widths; the removed LLVM pass
         # must not remain as a silent fallback in the legacy exporter.
-        p = subprocess.run([str(args.tool.parent/'MyTest'), str(ROOT/'test/test_input_shared_d.mlir'),
+        p = subprocess.run([str(ROOT.parent/'build/bin/weftc'), str(ROOT/'test/test_input_shared_d.mlir'),
                             '0', str(tmp/'unused.ll'), '--pv-interleave=3'],
                            capture_output=True, text=True, timeout=30)
         assert p.returncode and 'use --pv-interleave=0|1|2|4' in p.stderr

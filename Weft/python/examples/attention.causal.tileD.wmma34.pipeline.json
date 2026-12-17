@@ -18,7 +18,7 @@
     "dma-pack": "useKPack",
     "dma-export": "asm128",
     "shared-copy-constraints": "",
-    "k-dma": "64",
+    "k-dma": "128",
     "k-dma-arg": 1,
     "swizzle-q": "off",
     "swizzle-k": "off",
@@ -40,6 +40,7 @@
     "qk-prefetch-words": 32,
 
     "causal-mask": "finite",
+    "relative-mask-immediates": 1,
     "mask-add-bypass": "approx",
     "softmax-fragments": "fragment",
     "lazy-softmax-base": 8,
@@ -62,12 +63,9 @@
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",
 
-    "simplify-bounded-affine": 1,
     "hoist-lds-bases": 1,
     "hoist-lane-shuffles": 1,
-    "elide-backedge-barrier": 1,
     "simplify-loop-control": 1,
-    "coalesce-waits": 0,
     "llvm-cleanup": "both",
     "llvm-opt": 3,
 
