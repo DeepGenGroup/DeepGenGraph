@@ -1,334 +1,141 @@
-# 测试数据 qkv f16，bhsd = 1,32,?,128 
 
-# /data2/xsl/DeepGenGraph/Weft/python/examples/swa_attention_causal_dynshape.py : 
-## baseline：FlexAttention库（Pytorch官方实现）+ torch.compile 
-seqlen=4100 时：
-PASS: max_abs_error=0.001953125; HSACO=1.737179 ms; Flex Attention=4.305388 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.716779, median=1.737179, p90=1.752123, max=1.768459
-PyTorch Flex Attention (ms): min=4.292748, median=4.305388, p90=4.322300, max=4.481386
-acc=2.478379x (Flex Attention median / HSACO median)
+# Attention 性能测试（2026-12-18） git commit= 19b5bbc6f661f59b7e1cde01fa3322ba89171ead
 
-seqlen=4096时：
-PASS: max_abs_error=0.001953125; HSACO=1.657266 ms; Flex Attention=3.282692 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.639986, median=1.657266, p90=1.669777, max=1.698225
-PyTorch Flex Attention (ms): min=3.256452, median=3.282692, p90=3.295875, max=3.540290
-acc=1.980788x (Flex Attention median / HSACO median)
+共 56 组测试，全部通过正确性检查，每组最大绝对误差均为 `0.00048828125`。
 
-qkvlen=1024
-PASS: max_abs_error=0.001953125; HSACO=0.190481 ms; Flex Attention=0.918481 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.184960, median=0.190481, p90=0.194880, max=0.203841
-PyTorch Flex Attention (ms): min=0.909602, median=0.918481, p90=0.929026, max=0.963842
-acc=4.821919x (Flex Attention median / HSACO median)
+- 共同配置为 `dtype=fp16`、`H=32`、`D=128`、`BM=BN=128`，对齐方式为 `bottom-right`。
+- `B` 为批大小，`S = S_q = S_kv` 为序列长度。耗时单位为毫秒（ms），FA 代表 FlashAttention。
+- 加速比取自日志中的 `acc`，即 FA 耗时中位数除以 DSL 耗时中位数，保留四位小数。大于 1 表示 DSL 更快。
 
-## baseline=FA 
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 2048    --kv-len 2048
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.309762, median=0.315762, p90=0.321633, max=0.334082
-baseline (ms): min=0.268802, median=0.280722, p90=0.284497, max=0.287201
-ours_ms=0.315762, baseline_ms=0.280722, acc=0.8890287686011453
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 1024    --kv-len 1024
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.184961, median=0.193761, p90=0.198577, max=0.211361
-baseline (ms): min=0.167680, median=0.178641, p90=0.180961, max=0.181921
-ours_ms=0.193761, baseline_ms=0.178641, acc=0.921965686440006
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 4096    --kv-len 4096
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.559523, median=0.566403, p90=0.572467, max=0.590723
-baseline (ms): min=0.476002, median=0.489282, p90=0.492322, max=0.514082
-ours_ms=0.566403, baseline_ms=0.489282, acc=0.8638407823573291
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python swa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/swa_causal.hsaco   --q-len 4096    --kv-len 8192 
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.570723, median=0.579283, p90=0.584355, max=0.595523
-baseline (ms): min=0.489122, median=0.503362, p90=0.506563, max=0.508323
-ours_ms=0.579283, baseline_ms=0.503362, acc=0.8689405310720837
+## 加速比汇总
 
-# /data2/xsl/DeepGenGraph/Weft/python/examples/mha_attention_causal_dynshape.py
-## Baseline=torch.sdpa
+| 算子 | 专用参数 | DSL 更快的组数 | 最低加速比 | 最高加速比 | 原始日志 |
+| --- | --- | ---: | ---: | ---: | --- |
+| MHA-tileD（causal） | `split_d=4`、`BD=32` | 6/14 | 0.6812× | 1.3442× | [mha_causal.log](mha_causal.log) |
+| MHA-tileD（noncausal） | `split_d=4`、`BD=32` | 13/14 | 0.9680× | 1.3329× | [mha_noncausal.log](mha_noncausal.log) |
+| SWA（causal） | `window=512` | 13/14 | 0.9632× | 1.3080× | [swa_causal.log](swa_causal.log) |
+| GQA（causal） | `H_kv=8` | 5/14 | 0.6700× | 1.3439× | [gqa_causal.log](gqa_causal.log) |
 
-qkvlen=4096:
-PASS: max_abs_error=0.001953125; HSACO=1.067119 ms; SDPA=1.103279 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.051838, median=1.067119, p90=1.074526, max=1.082719
-PyTorch SDPA (ms): min=1.087678, median=1.103279, p90=1.109646, max=1.120958
-acc=1.033886x (SDPA median / HSACO median)
+## MHA-tileD（causal）
 
-qkvlen=4100:
-PASS: max_abs_error=0.001953125; HSACO=1.112160 ms; SDPA=1.181120 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.096160, median=1.112160, p90=1.128655, max=1.140000
-PyTorch SDPA (ms): min=1.115840, median=1.181120, p90=1.192719, max=1.205599
-acc=1.062005x (SDPA median / HSACO median)
+| B | S | DSL 中位数 | FA 中位数 | 加速比 | DSL P90 | FA P90 | DSL 最小值 | FA 最小值 | DSL 最大值 | FA 最大值 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 0.069041 | 0.092802 | 1.3442× | 0.070306 | 0.094978 | 0.062081 | 0.087842 | 0.072642 | 0.101602 |
+| 1 | 1000 | 0.205523 | 0.162882 | 0.7925× | 0.210116 | 0.165282 | 0.199044 | 0.154243 | 0.210563 | 0.166723 |
+| 1 | 1024 | 0.160642 | 0.156883 | 0.9766× | 0.167059 | 0.158755 | 0.153923 | 0.149123 | 0.167522 | 0.159843 |
+| 1 | 2048 | 0.363285 | 0.399447 | 1.0995× | 0.378406 | 0.403510 | 0.352006 | 0.386566 | 0.381926 | 0.405446 |
+| 1 | 4096 | 0.943455 | 1.082417 | 1.1473× | 0.964160 | 1.087873 | 0.930415 | 1.069458 | 0.970896 | 1.089777 |
+| 1 | 4100 | 1.001216 | 1.150258 | 1.1489× | 1.023568 | 1.173378 | 0.983215 | 1.096817 | 1.040816 | 1.180178 |
+| 1 | 8192 | 3.057729 | 3.133170 | 1.0247× | 3.068433 | 3.143426 | 3.039249 | 3.118450 | 3.071249 | 3.154451 |
+| 8 | 512 | 0.287445 | 0.344966 | 1.2001× | 0.290741 | 0.349141 | 0.283364 | 0.334405 | 0.291364 | 0.349765 |
+| 8 | 1000 | 1.113937 | 0.758812 | 0.6812× | 1.116336 | 0.764507 | 1.107537 | 0.750731 | 1.118097 | 0.769131 |
+| 8 | 1024 | 0.857373 | 0.781612 | 0.9116× | 0.862733 | 0.786588 | 0.851853 | 0.764652 | 0.863853 | 0.786892 |
+| 8 | 2048 | 2.309395 | 2.167794 | 0.9387× | 2.322068 | 2.194385 | 2.297635 | 2.152672 | 2.339556 | 2.198914 |
+| 8 | 4096 | 7.039227 | 6.837224 | 0.9713× | 7.048411 | 6.848184 | 7.013707 | 6.818184 | 7.053387 | 6.858824 |
+| 8 | 4100 | 7.512591 | 7.262748 | 0.9667× | 7.523664 | 7.284396 | 7.497871 | 7.228747 | 7.526831 | 7.310189 |
+| 8 | 8192 | 23.913560 | 23.393791 | 0.9783× | 23.930950 | 23.408413 | 23.895241 | 23.377310 | 23.951080 | 23.416512 |
 
-qkvlen=1024
-PASS: max_abs_error=0.001953125; HSACO=0.130240 ms; SDPA=0.178560 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.124800, median=0.130240, p90=0.136657, max=0.138080
-PyTorch SDPA (ms): min=0.169281, median=0.178560, p90=0.180513, max=0.182241
-acc=1.371007x (SDPA median / HSACO median)
+## MHA-tileD（noncausal）
 
-qkvlen=2048
-PASS: max_abs_error=0.001953125; HSACO=0.330561 ms; SDPA=0.423441 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.320481, median=0.330561, p90=0.339313, max=0.342881
-PyTorch SDPA (ms): min=0.400801, median=0.423441, p90=0.426785, max=0.428801
-acc=1.280979x (SDPA median / HSACO median)
+| B | S | DSL 中位数 | FA 中位数 | 加速比 | DSL P90 | FA P90 | DSL 最小值 | FA 最小值 | DSL 最大值 | FA 最大值 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 0.062958 | 0.083917 | 1.3329× | 0.065614 | 0.085453 | 0.060638 | 0.079838 | 0.066237 | 0.087517 |
+| 1 | 1000 | 0.191275 | 0.193754 | 1.0130× | 0.196843 | 0.196794 | 0.185595 | 0.188314 | 0.197435 | 0.197755 |
+| 1 | 1024 | 0.155435 | 0.188793 | 1.2146× | 0.158507 | 0.190426 | 0.153435 | 0.182874 | 0.159515 | 0.191833 |
+| 1 | 2048 | 0.426067 | 0.487905 | 1.1451× | 0.428179 | 0.490432 | 0.421907 | 0.482225 | 0.428946 | 0.491504 |
+| 1 | 4096 | 1.400357 | 1.532033 | 1.0940× | 1.404133 | 1.537969 | 1.396917 | 1.526513 | 1.407637 | 1.542513 |
+| 1 | 4100 | 1.623237 | 1.665476 | 1.0260× | 1.627414 | 1.669108 | 1.617398 | 1.658036 | 1.628917 | 1.670356 |
+| 1 | 8192 | 5.276967 | 5.614397 | 1.0639× | 5.288310 | 5.626509 | 5.270887 | 5.606878 | 5.292966 | 5.643515 |
+| 8 | 512 | 0.277353 | 0.355511 | 1.2818× | 0.279913 | 0.358151 | 0.274233 | 0.342872 | 0.284152 | 0.360791 |
+| 8 | 1000 | 1.033819 | 1.000780 | 0.9680× | 1.037612 | 1.002268 | 1.029260 | 0.994220 | 1.037900 | 1.003020 |
+| 8 | 1024 | 0.836780 | 0.992616 | 1.1862× | 0.838076 | 0.995225 | 0.830860 | 0.985737 | 0.841260 | 0.996296 |
+| 8 | 2048 | 2.908654 | 3.243687 | 1.1152× | 2.913550 | 3.247366 | 2.904734 | 3.235127 | 2.914654 | 3.253046 |
+| 8 | 4096 | 10.685928 | 11.502710 | 1.0764× | 10.691000 | 11.508278 | 10.682488 | 11.496231 | 10.701848 | 11.517509 |
+| 8 | 4100 | 11.874897 | 12.013055 | 1.0116× | 11.879393 | 12.023054 | 11.864418 | 12.006335 | 11.882017 | 12.028735 |
+| 8 | 8192 | 40.933235 | 43.192629 | 1.0552× | 40.982544 | 43.252834 | 40.926674 | 43.185669 | 40.996113 | 43.286304 |
 
-qkvlen=512
-PASS: max_abs_error=0.001953125; HSACO=0.070078 ms; SDPA=0.114077 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.065278, median=0.070078, p90=0.076158, max=0.076638
-PyTorch SDPA (ms): min=0.106717, median=0.114077, p90=0.115693, max=0.128476
-acc=1.627858x (SDPA median / HSACO median)
+## SWA（causal）
 
-qkvlen=1100
-PASS: max_abs_error=0.0029296875; HSACO=0.147277 ms; SDPA=0.193356 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.139197, median=0.147277, p90=0.153293, max=0.162557
-PyTorch SDPA (ms): min=0.183036, median=0.193356, p90=0.195996, max=0.196476
-acc=1.312876x (SDPA median / HSACO median)
+| B | S | DSL 中位数 | FA 中位数 | 加速比 | DSL P90 | FA P90 | DSL 最小值 | FA 最小值 | DSL 最大值 | FA 最大值 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 0.072481 | 0.094802 | 1.3080× | 0.076354 | 0.097313 | 0.069441 | 0.089442 | 0.076801 | 0.098082 |
+| 1 | 1000 | 0.175842 | 0.177683 | 1.0105× | 0.180370 | 0.180611 | 0.169602 | 0.167363 | 0.180962 | 0.181923 |
+| 1 | 1024 | 0.137602 | 0.178323 | 1.2959× | 0.143090 | 0.181171 | 0.131682 | 0.168163 | 0.144002 | 0.181763 |
+| 1 | 2048 | 0.225763 | 0.281925 | 1.2488× | 0.233283 | 0.284388 | 0.216963 | 0.270405 | 0.233444 | 0.285764 |
+| 1 | 4096 | 0.394166 | 0.488167 | 1.2385× | 0.401462 | 0.490808 | 0.385766 | 0.477127 | 0.401926 | 0.492008 |
+| 1 | 4100 | 0.404966 | 0.484327 | 1.1960× | 0.416246 | 0.490502 | 0.390085 | 0.473447 | 0.417286 | 0.492967 |
+| 1 | 8192 | 0.753291 | 0.922253 | 1.2243× | 0.762571 | 0.928830 | 0.743051 | 0.909934 | 0.765452 | 0.929774 |
+| 8 | 512 | 0.332965 | 0.413286 | 1.2412× | 0.334244 | 0.416038 | 0.322885 | 0.405445 | 0.335845 | 0.416486 |
+| 8 | 1000 | 0.933690 | 0.899370 | 0.9632× | 0.939883 | 0.904987 | 0.927051 | 0.890090 | 0.940651 | 0.906730 |
+| 8 | 1024 | 0.738649 | 0.908172 | 1.2295× | 0.744490 | 0.913532 | 0.733289 | 0.898892 | 0.747530 | 0.920652 |
+| 8 | 2048 | 1.449218 | 1.752662 | 1.2094× | 1.456658 | 1.765798 | 1.438578 | 1.737462 | 1.456818 | 1.781942 |
+| 8 | 4096 | 2.848515 | 3.425882 | 1.2027× | 2.857539 | 3.432266 | 2.839555 | 3.413482 | 2.859555 | 3.434122 |
+| 8 | 4100 | 2.848512 | 3.398678 | 1.1931× | 2.854464 | 3.404598 | 2.834752 | 3.381638 | 2.865952 | 3.409959 |
+| 8 | 8192 | 5.655107 | 6.782641 | 1.1994× | 5.664004 | 6.793824 | 5.642467 | 6.765521 | 5.668067 | 6.799601 |
 
-qkvlen=8192
-PASS: max_abs_error=0.001953125; HSACO=3.716097 ms; SDPA=3.158507 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=3.646179, median=3.716097, p90=3.746545, max=3.804896
-PyTorch SDPA (ms): min=3.143467, median=3.158507, p90=3.167722, max=3.285065
-acc=0.849953x (SDPA median / HSACO median)
+## GQA（causal）
 
--------
-## baseline=Hygon FA
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 1024 --kv-len 1024      
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.130400, median=0.136240, p90=0.139424, max=0.148480
-baseline (ms): min=0.148960, median=0.157280, p90=0.159200, max=0.186400
-ours_ms=0.136240, baseline_ms=0.157280, acc=1.154429125407623
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 4096  --kv-len 4096      
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=1.111041, median=1.121121, p90=1.131297, max=1.134401
-baseline (ms): min=1.068801, median=1.080961, p90=1.086657, max=1.096961
-ours_ms=1.121121, baseline_ms=1.080961, acc=0.9641782844635967
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 2048  --kv-len 2048      
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.340001, median=0.351360, p90=0.358289, max=0.364961
-baseline (ms): min=0.386081, median=0.400080, p90=0.405344, max=0.418240
-ours_ms=0.351360, baseline_ms=0.400080, acc=1.1386612534601221
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 512  --kv-len 2048      
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.176640, median=0.181120, p90=0.184032, max=0.191040
-baseline (ms): min=0.241440, median=0.262960, p90=0.266576, max=0.267040
-ours_ms=0.181120, baseline_ms=0.262960, acc=1.4518551275087141
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_causal_dynshape.py --stage run --hsaco ~/deepgengraph/mha_causal.hsaco --q-len 555  --kv-len 2222       
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.202080, median=0.207920, p90=0.212000, max=0.217120
-baseline (ms): min=0.339520, median=0.349520, p90=0.352176, max=0.353440
-ours_ms=0.207920, baseline_ms=0.349520, acc=1.6810311557680904
+| B | S | DSL 中位数 | FA 中位数 | 加速比 | DSL P90 | FA P90 | DSL 最小值 | FA 最小值 | DSL 最大值 | FA 最大值 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 0.065840 | 0.088480 | 1.3439× | 0.071056 | 0.090416 | 0.061600 | 0.083680 | 0.071360 | 0.092000 |
+| 1 | 1000 | 0.201848 | 0.159606 | 0.7907× | 0.205624 | 0.161942 | 0.196967 | 0.153765 | 0.205928 | 0.163526 |
+| 1 | 1024 | 0.159680 | 0.152319 | 0.9539× | 0.164975 | 0.154576 | 0.151359 | 0.148800 | 0.165280 | 0.154879 |
+| 1 | 2048 | 0.366895 | 0.363615 | 0.9911× | 0.376720 | 0.365647 | 0.351535 | 0.356495 | 0.389137 | 0.379216 |
+| 1 | 4096 | 0.946279 | 0.968520 | 1.0235× | 0.958567 | 0.971127 | 0.921478 | 0.959719 | 0.968199 | 0.974440 |
+| 1 | 4100 | 0.994195 | 1.056518 | 1.0627× | 1.015476 | 1.064518 | 0.977795 | 1.044837 | 1.023556 | 1.064838 |
+| 1 | 8192 | 3.039158 | 3.061639 | 1.0074× | 3.051494 | 3.065735 | 3.021237 | 3.052439 | 3.065559 | 3.068119 |
+| 8 | 512 | 0.281769 | 0.319531 | 1.1340× | 0.286457 | 0.322683 | 0.276330 | 0.310731 | 0.298090 | 0.331212 |
+| 8 | 1000 | 1.082270 | 0.725140 | 0.6700× | 1.087614 | 0.727812 | 1.078749 | 0.718260 | 1.088990 | 0.728980 |
+| 8 | 1024 | 0.840588 | 0.717863 | 0.8540× | 0.845644 | 0.722120 | 0.834267 | 0.710263 | 0.846268 | 0.722583 |
+| 8 | 2048 | 2.300472 | 2.033904 | 0.8841× | 2.316441 | 2.053393 | 2.287271 | 2.023584 | 2.322472 | 2.086785 |
+| 8 | 4096 | 6.980929 | 6.593317 | 0.9445× | 6.991744 | 6.605062 | 6.969808 | 6.583237 | 6.995409 | 6.608197 |
+| 8 | 4100 | 7.410194 | 6.957623 | 0.9389× | 7.426435 | 6.974135 | 7.395395 | 6.932981 | 7.437795 | 6.980663 |
+| 8 | 8192 | 23.753319 | 23.169222 | 0.9754× | 23.766904 | 23.181000 | 23.717318 | 23.149940 | 23.770760 | 23.185944 |
 
-# /data2/xsl/DeepGenGraph/Weft/python/examples/mha_attention_noncausal_dynshape.py
-## Baseline=torch.sdpa
+# Flash-Decoding 性能测试（2026-12-18）
 
-qkvlen=4096
-PASS: max_abs_error=0.0003662109375; HSACO=1.505902 ms; SDPA=1.552861 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.498861, median=1.505902, p90=1.508670, max=1.522381
-PyTorch SDPA (ms): min=1.547821, median=1.552861, p90=1.557117, max=1.559341
-acc=1.031184x (SDPA median / HSACO median)
+[flashdecode.log](flashdecode.log) 记录了 3 种初始 KV 长度，每种连续解码 4 步。12 步均通过正确性检查，其中 8 步的 DSL 耗时低于 FlashAttention（FA）。
 
-qkvlen=2048
-PASS: max_abs_error=0.00048828125; HSACO=0.459995 ms; SDPA=0.509115 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.454395, median=0.459995, p90=0.463994, max=0.464954
-PyTorch SDPA (ms): min=0.502394, median=0.509115, p90=0.511403, max=0.512794
-acc=1.106784x (SDPA median / HSACO median)
+- MHA 配置为 `causal=True`、`dtype=fp16`、`B=1`、`H=32`、`S_q=1`、`D=128`，对齐方式为 `bottom-right`。
+- 分块参数为 `BM=16`、`BN=64`、`BP=16`、`split_size=512`。DSL 耗时包含 split 和 merge 两个阶段。
+- `S_kv` 为初始 KV 长度加上当前步数。加速比取自日志中的 `speedup`，即 FA 耗时中位数除以 DSL 耗时中位数，保留四位小数。
 
-qkvlen=4100
-PASS: max_abs_error=0.000244140625; HSACO=1.705342 ms; SDPA=1.684622 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=1.697582, median=1.705342, p90=1.709278, max=1.714701
-PyTorch SDPA (ms): min=1.677422, median=1.684622, p90=1.688174, max=1.692142
-acc=0.987850x (SDPA median / HSACO median)
+## 加速比汇总
 
-qkvlen=1024
-PASS: max_abs_error=0.000732421875; HSACO=0.170318 ms; SDPA=0.208478 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.166398, median=0.170318, p90=0.175214, max=0.176958
-PyTorch SDPA (ms): min=0.203198, median=0.208478, p90=0.210894, max=0.211038
-acc=1.224048x (SDPA median / HSACO median)
+| 初始 KV 长度 | 缓存容量 | 分片数 | DSL 更快的步数 | 最低加速比 | 最高加速比 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 1028 | 3 | 0/4 | 0.5883× | 0.6071× |
+| 2048 | 2052 | 5 | 4/4 | 1.0058× | 1.0578× |
+| 4096 | 4100 | 9 | 4/4 | 2.1072× | 2.3802× |
 
-qkvlen=512
-PASS: max_abs_error=0.001953125; HSACO=0.068639 ms; SDPA=0.103439 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.064639, median=0.068639, p90=0.072656, max=0.073119
-PyTorch SDPA (ms): min=0.099519, median=0.103439, p90=0.105455, max=0.106559
-acc=1.507000x (SDPA median / HSACO median)
+## 逐步解码结果
 
-qkvlen=1100
-PASS: max_abs_error=0.0009765625; HSACO=0.195438 ms; SDPA=0.227678 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.189758, median=0.195438, p90=0.199518, max=0.199679
-PyTorch SDPA (ms): min=0.223838, median=0.227678, p90=0.230078, max=0.238238
-acc=1.164960x (SDPA median / HSACO median)
+| 初始 KV 长度 | 步数 | S_kv | DSL 中位数（ms） | FA 中位数（ms） | 加速比 | 最大绝对误差 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 1 | 1025 | 0.119201 | 0.072001 | 0.6040× | 0.00024414062 |
+| 1024 | 2 | 1026 | 0.120481 | 0.072400 | 0.6009× | 0.00024414062 |
+| 1024 | 3 | 1027 | 0.119921 | 0.072800 | 0.6071× | 0.00024414062 |
+| 1024 | 4 | 1028 | 0.121841 | 0.071681 | 0.5883× | 0.00024414062 |
+| 2048 | 1 | 2049 | 0.125361 | 0.128081 | 1.0217× | 0.00012207031 |
+| 2048 | 2 | 2050 | 0.120401 | 0.127361 | 1.0578× | 0.00012207031 |
+| 2048 | 3 | 2051 | 0.124401 | 0.127840 | 1.0276× | 0.00012207031 |
+| 2048 | 4 | 2052 | 0.124561 | 0.125281 | 1.0058× | 0.00012207031 |
+| 4096 | 1 | 4097 | 0.150961 | 0.348483 | 2.3084× | 9.1552734e-05 |
+| 4096 | 2 | 4098 | 0.146881 | 0.349603 | 2.3802× | 0.00012207031 |
+| 4096 | 3 | 4099 | 0.146321 | 0.334562 | 2.2865× | 0.00012207031 |
+| 4096 | 4 | 4100 | 0.146241 | 0.308162 | 2.1072× | 0.00012207031 |
 
-qkvlen=8192
-PASS: max_abs_error=0.00030517578125; HSACO=5.655155 ms; SDPA=5.630835 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=5.649075, median=5.655155, p90=5.659491, max=5.661715
-PyTorch SDPA (ms): min=5.624115, median=5.630835, p90=5.636483, max=5.638355
-acc=0.995700x (SDPA median / HSACO median)
+# 测试结论
 
-----------
+本轮 FP16 测试中，56 组 Attention 用例和 12 个解码步骤均通过正确性检查，最大绝对误差为 `0.00048828125`。按耗时中位数比较，DSL 在 37/56 组 Attention 用例和 8/12 个解码步骤中快于 FlashAttention。
 
-## baseline=hygon FA
+## 性能现状
 
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 555  --kv-len 2222       
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.181760, median=0.187040, p90=0.191040, max=0.191680
-baseline (ms): min=0.196319, median=0.201200, p90=0.202880, max=0.209440
-ours_ms=0.187040, baseline_ms=0.201200, acc=1.0757057297928099
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 1024  --kv-len 1024 
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.164005, median=0.168564, p90=0.171525, max=0.172645
-baseline (ms): min=0.183205, median=0.187765, p90=0.190245, max=0.191206
-ours_ms=0.168564, baseline_ms=0.187765, acc=1.1139059324769813
+- **非因果 MHA 和因果 SWA 的优势最稳定**。两者各有 13/14 组快于 FA，均仅在 `B=8、S=1000` 时略慢，加速比分别为 0.9680× 和 0.9632×。
+- **因果 MHA 和因果 GQA 在大批量下表现较弱**。`B=1` 时，两者分别有 5/7 和 4/7 组快于 FA。`B=8` 时，两者都仅在 `S=512` 时领先，在 `S=1000` 时差距最大，加速比分别为 0.6812× 和 0.6700×。
+- **Flash-Decoding 在初始 KV 长度为 4096 时优势最明显**。计入 split 和 merge 的总耗时后，4 步加速比为 2.1072×～2.3802×。初始长度为 2048 时与 FA 接近（1.0058×～1.0578×），为 1024 时则明显落后（0.5883×～0.6071×）。
 
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 2048  --kv-len 2048
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.454251, median=0.457931, p90=0.461452, max=0.462412
-baseline (ms): min=0.481131, median=0.486572, p90=0.489612, max=0.490572
-ours_ms=0.457931, baseline_ms=0.486572, acc=1.0625432845526614
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 4096   --kv-len 4096
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=1.498435, median=1.502355, p90=1.506787, max=1.508035
-baseline (ms): min=1.525794, median=1.532275, p90=1.535075, max=1.536355
-ours_ms=1.502355, baseline_ms=1.532275, acc=1.0199157114651085
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 8192   --kv-len 8192
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=5.650361, median=5.655241, p90=5.658857, max=5.662042
-baseline (ms): min=5.603800, median=5.610281, p90=5.614360, max=5.625081
-ours_ms=5.655241, baseline_ms=5.610281, acc=0.9920497643319084
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python mha_attention_noncausal_dynshape.py  --stage run --hsaco ~/deepgengraph/mha_noncausal.hsaco  --q-len 512   --kv-len 1024
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.095522, median=0.100642, p90=0.103522, max=0.104322
-baseline (ms): min=0.112642, median=0.118002, p90=0.119379, max=0.132643
-ours_ms=0.100642, baseline_ms=0.118002, acc=1.1724926164725111
+## 后续优化重点
 
-
-# /data2/xsl/DeepGenGraph/Weft/python/examples/gqa_attention_causal_dynshape.py
-Baseline=torch.sdpa, enable_gqa=True
-
-qkvlen=4100 :
-PASS: max_abs_error=0.001953125; HSACO=0.941921 ms; SDPA=1.078560 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.932801, median=0.941921, p90=0.949280, max=0.956481
-PyTorch SDPA (ms): min=1.022401, median=1.078560, p90=1.088001, max=1.094720
-acc=1.145065x (SDPA median / HSACO median)
-
-qkvlen=4096:
-PASS: max_abs_error=0.001953125; HSACO=0.902641 ms; SDPA=0.990721 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.890081, median=0.902641, p90=0.911233, max=0.916961
-PyTorch SDPA (ms): min=0.981761, median=0.990721, p90=0.995793, max=1.013441
-acc=1.097580x (SDPA median / HSACO median)
-
-qkvlen=1024
-PASS: max_abs_error=0.001953125; HSACO=0.128160 ms; SDPA=0.171840 ms
-Benchmark: warmup=10, repeat=50, alternating order
-HSACO (ms): min=0.122400, median=0.128160, p90=0.134240, max=0.134880
-PyTorch SDPA (ms): min=0.167681, median=0.171840, p90=0.174897, max=0.189921
-acc=1.340824x (SDPA median / HSACO median)
-
------------
-
-## baseline=hygon FA
-
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 512   --kv-len 1024
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.102081, median=0.106081, p90=0.110561, max=0.111681
-baseline (ms): min=0.128641, median=0.134961, p90=0.138257, max=0.139042
-ours_ms=0.106081, baseline_ms=0.134961, acc=1.2722448360808671
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 1024    --kv-len 1024
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.126562, median=0.131521, p90=0.135217, max=0.135841
-baseline (ms): min=0.147681, median=0.152162, p90=0.154738, max=0.155362
-ours_ms=0.131521, baseline_ms=0.152162, acc=1.1569407079470555
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 2048    --kv-len 2048
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.322883, median=0.327203, p90=0.330739, max=0.335203
-baseline (ms): min=0.356164, median=0.363203, p90=0.365972, max=0.368323
-ours_ms=0.327203, baseline_ms=0.363203, acc=1.1100234345021196
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 4096    --kv-len 4096
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.965608, median=0.974728, p90=0.980105, max=0.981929
-baseline (ms): min=0.960488, median=0.967369, p90=0.972825, max=0.975688
-ours_ms=0.974728, baseline_ms=0.967369, acc=0.9924496838467158
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 8192    --kv-len 8192
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=3.333148, median=3.350908, p90=3.367884, max=3.371867
-baseline (ms): min=3.053146, median=3.062346, p90=3.068362, max=3.080666
-ours_ms=3.350908, baseline_ms=3.062346, acc=0.9138854818697468
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gqa_attention_causal_dynshape.py  --stage run --hsaco ~/deepgengraph/gqa_causal.hsaco   --q-len 222    --kv-len 5555 
-baseline=FlashAttention, causal_alignment=bottom-right
-==== Pass =====
-maxerror=0.00048828125 (max absolute error)
-ours (ms): min=0.324002, median=0.329922, p90=0.338403, max=0.339363
-baseline (ms): min=0.438883, median=0.448324, p90=0.452020, max=0.454884
-ours_ms=0.329922, baseline_ms=0.448324, acc=1.3588752111267905
-
-
-# /data2/xsl/DeepGenGraph/Weft/python/examples/gemm_dyn_shape.py
-正确性ok，最佳分块 & pipeline 待调优
-
-## baseline=torch.mm 
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 1024 --k 1024 --hsaco=~/deepgengraph/gemm.hsaco 
-GPU: BW1000 64G; M=1024, N=1024, K=1024
-Correctness: PASS; max_abs_error=0.0625; mismatches=0
-GEMM (ms): min=0.102880, median=0.106240, p90=0.108960, max=0.109601
-torch.mm (ms): min=0.027360, median=0.030720, p90=0.032817, max=0.033600
-GEMM TFLOPS: 20.213513143462404; torch.mm TFLOPS: 69.90506631334092; speedup: 0.28915662640040707
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 1024 --k 666  --hsaco=~/deepgengraph/gemm.hsaco 
-GPU: BW1000 64G; M=1024, N=1024, K=666
-Correctness: PASS; max_abs_error=0.0625; mismatches=0
-GEMM (ms): min=0.076800, median=0.079360, p90=0.083040, max=0.083520
-torch.mm (ms): min=0.033280, median=0.038960, p90=0.043840, max=0.067681
-GEMM TFLOPS: 17.59958692176176; torch.mm TFLOPS: 35.849671819101374; speedup: 0.4909274207744454
-(dtk) xushilong@dcu0:~/DeepGenGraph/Weft/python/examples$ PYTHONPATH=$PYTHONPATH:`pwd`/.. python gemm_dyn_shape.py  --stage run --m 1024 --n 2233 --k 666  --hsaco=~/deepgengraph/gemm.hsaco 
-GPU: BW1000 64G; M=1024, N=2233, K=666
-Correctness: PASS; max_abs_error=0.0; mismatches=0
-GEMM (ms): min=0.114241, median=0.119440, p90=0.123521, max=0.124161
-torch.mm (ms): min=0.050560, median=0.059600, p90=0.065136, max=0.072800
-GEMM TFLOPS: 25.500171895021797; torch.mm TFLOPS: 51.103029829032806; speedup: 0.4989953038074968
+1. 优先排查因果 MHA 和 GQA 在 `B=8` 下的性能差距。四种 Attention 在 `B=8、S=1000` 时均慢于 FA，可对比 `S=1000` 与 `S=1024` 的执行耗时，检查尾块处理开销。
+2. 针对短 KV 解码，分别测量 split 和 merge 的耗时，比较不同分片大小与不分片方案。当前仅测试了 `B=1` 下的三种初始 KV 长度，仍需补测更多长度和批大小，才能确定分片策略的适用范围。
