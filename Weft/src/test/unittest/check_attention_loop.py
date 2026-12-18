@@ -7,12 +7,28 @@ dispatch enabled, set --local-reduce-tree=0 and --defer-lane-max=0, and pass
 """
 import argparse
 from pathlib import Path
+import re
 import numpy as np
 
 from check_gqa_dynamic_attention import GQAModel, llvm_report
 
 
 class BatchModel(GQAModel):
+    def __init__(self, text, q, k, v, head, block):
+        # Older B8 exports specialize the batch, while the DSL now passes it.
+        header = next(line for line in text.splitlines()
+                      if line.startswith('define amdgpu_kernel void '))
+        lengths = (q.shape[1], k.shape[1])
+        if len(re.findall(r'\bi64\b', header)) == 3:
+            lengths += (8,)
+        super().__init__(text, q, k, v, head, block, runtime_lengths=lengths)
+        self.dma_sources = []
+
+    def memory(self, ptr, ty, write=None):
+        if self.issuing and write is None:
+            self.dma_sources.append(ptr[self.active].tobytes())
+        return super().memory(ptr, ty, write)
+
     def call(self, body):
         if '@llvm.amdgcn.workgroup.id.' in body:
             n = (self.runtime_lengths[0] + 127) // 128
@@ -23,6 +39,18 @@ class BatchModel(GQAModel):
                 if f'workgroup.id.{axis}(' in body:
                     return np.full(self.t, value, dtype=np.int64)
         return super().call(body)
+
+
+def check_prefetch_offsets(code, mma_count):
+    # The first MMAC is in the KV header. The last two DMA128 issues before
+    # the final PV updates prefetch the next K tile under a uniform guard.
+    mma = list(re.finditer('v_mmac_f32', code))
+    start = code.rfind('\n\n', 0, mma[0].start())
+    loop = code[start:mma[mma_count - 1].start()]
+    offsets = re.findall(r'buffer_load_dwordx4[^\n]*\(i32 [^,]+, i32 (%[\w.$-]+),', loop)
+    assert len(offsets) == 16, offsets
+    for offset in offsets[-2:]:
+        assert f'  {offset} = ' in code[:start], f'K prefetch recomputes {offset} inside KV'
 
 
 def main():
@@ -41,6 +69,8 @@ def main():
     shuffle = code.index('call i32 @llvm.amdgcn.ds.bpermute(')
     assert vote < shuffle and 'br i1' in code[vote:shuffle]
     assert '"weft.attention_loop"="v1"' in code
+    if loop['dma128'] == 16 and '@mha_causal_dynshape_tileD(' in code:
+        check_prefetch_offsets(code, loop['mma'])
     rng = np.random.default_rng(20261215)
     cases = [(129, 131, 255, 1), (257, 1, 0, 0), (384, 384, 1, 2), (2200, 2200, 37, 0)]
     if args.long:
@@ -63,7 +93,8 @@ def main():
             assert writes[head, start:start+128].all() and writes.sum() == tile.size
             assert np.isfinite(tile).all() and not model.pending
             outputs.append(tile.view(np.uint16))
-            counts.append((model.global_reads, model.dma_calls, model.barriers))
+            assert len(model.dma_sources) == model.dma_calls
+            counts.append((model.global_reads, model.dma_calls, model.barriers, model.dma_sources))
         np.testing.assert_array_equal(*outputs)
         assert counts[0] == counts[1]
         print('PASS B8 G16', qlen, klen, head, block, flush=True)

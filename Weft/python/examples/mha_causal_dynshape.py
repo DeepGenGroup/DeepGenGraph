@@ -21,13 +21,13 @@ BM, BN = 128, 128
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
 QType = wl.global_mem(
-    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q",alignment=16
 )
 KType = wl.global_mem(
-    (B, H, D, SK), wl.f16, strides=(H * SK * D, SK * D, 1, D), role="k"
+    (B, H, D, SK), wl.f16, strides=(H * SK * D, SK * D, 1, D), role="k",alignment=16
 )
 VType = wl.global_mem(
-    (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v"
+    (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v",alignment=16
 )
 OType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
@@ -182,7 +182,7 @@ def run(argv=None):
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}")
     if stage == "compile":
         print(params)
-        print(f"LLVM IR 路径={result}")
+        print(f"LLVM IR 路径 = {result}")
         return result
     o = result
 

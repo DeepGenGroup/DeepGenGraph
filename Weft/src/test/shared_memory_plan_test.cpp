@@ -47,8 +47,10 @@ static LowerInfoMap makeLayouts(func::FuncOp function) {
 // strides. Verify the DMA source independently of the consumer's thread order.
 static void checkRows(MLIRContext &ctx, HWSpecification &hw, int bk, bool key,
                       ArrayRef<std::pair<int, int>> expected, int alignment = 16,
-                      bool dynamicPitch = false) {
-  auto dims = key ? std::to_string(bk) + "x32" : "32x" + std::to_string(bk);
+                      bool dynamicPitch = false, bool crossInstruction = false) {
+  // Keep the K buffer identical for the two permutations of its columns.
+  int rows = key ? 64 : 32;
+  auto dims = key ? std::to_string(bk) + "x" + std::to_string(rows) : "32x" + std::to_string(bk);
   std::string text = fixture;
   for (size_t at = 0; (at = text.find("32x64", at)) != std::string::npos; at += dims.size())
     text.replace(at, 5, dims);
@@ -73,12 +75,14 @@ static void checkRows(MLIRContext &ctx, HWSpecification &hw, int bk, bool key,
     info.base_layout.warp_layout_order = key ? coordXY_t{1,0} : coordXY_t{0,1};
     info.base_layout.warp_repeat = {1,1};
     info.base_layout.warp_repeat_order = {0,1};
-    info.thread_own_data_size = key ? coordXY_t{bk/4,2} : coordXY_t{2,bk/4};
-    info.block_repeat = key ? coordXY_t{bk/16,2} : coordXY_t{2,bk/16};
+    info.thread_own_data_size = key ? coordXY_t{bk/4,rows/16} : coordXY_t{2,bk/4};
+    info.block_repeat = key ? coordXY_t{bk/16,rows/16} : coordXY_t{2,bk/16};
     if (key) {
       auto k = getAffineDimExpr(0, &ctx), n = getAffineDimExpr(1, &ctx);
-      info.logicalTransform = AffineMap::get(2, 0,
-          {k, n.floorDiv(16)*16 + (n%4)*4 + n.floorDiv(4)%4}, &ctx);
+      auto col = crossInstruction
+          ? (n%4)*16 + (n.floorDiv(16)%4)*4 + n.floorDiv(4)%4
+          : n.floorDiv(16)*16 + (n%4)*4 + n.floorDiv(4)%4;
+      info.logicalTransform = AffineMap::get(2, 0, {k, col}, &ctx);
     }
     for (auto &operand : op->getOpOperands()) layouts.setOperandLowerInfo(operand, info);
   });
@@ -98,10 +102,21 @@ static void checkRows(MLIRContext &ctx, HWSpecification &hw, int bk, bool key,
   const auto &choice = group.candidates[*group.selected];
   const auto &copy = choice.copies.front();
   check(copy.bytesPerLane == alignment && choice.layout.packElements == 1 &&
-        choice.layout.xorSwizzles == expected, "derive XOR from BK and widest legal DMA");
+        choice.layout.xorSwizzles == expected, "derive XOR from pitch, read phases and DMA width");
   check(choice.accesses.front().vectorBytes == 8 &&
         choice.accesses.front().worstBankWays == (alignment == 16 ? 2 : 1),
         "preserve 4xf16 reads and spread lanes across banks");
+  if (crossInstruction && bk == 32) {
+    // Force the previous row heuristic to check both the improvement and
+    // that explicit constraints still take precedence over automatic search.
+    for (auto *alloc : group.group.allocations)
+      options.requestedSwizzles[alloc] = {{7,4},{8,5}};
+    auto forced = planSharedMemory(fn, layouts, hw, options);
+    auto &fixed = forced.groups.front();
+    check(fixed.selected && fixed.candidates.size() == 1 &&
+          fixed.candidates[*fixed.selected].accesses.front().worstBankWays == 4,
+          "explicit row XOR retains four-way conflicts across instructions");
+  }
   if (dynamicPitch) {
     check(!copy.sourceOffsets, "never substitute a static pitch for a runtime stride");
     // Move every other half to the adjacent row. The known column offsets
@@ -114,7 +129,7 @@ static void checkRows(MLIRContext &ctx, HWSpecification &hw, int bk, bool key,
     }
   }
   auto forward = choice.layout.getLogicalToPhysicalMap(&ctx);
-  for (int row = 0; row < 32; ++row)
+  for (int row = 0; row < rows; ++row)
     for (int k = 0; k < bk; ++k) {
       auto addr = 2 * (row * bk + k);
       for (auto [src,dst] : expected) addr ^= ((addr >> src) & 1) << dst;
@@ -147,6 +162,11 @@ int main() {
     checkRows(context, *hw, 32, key, {{7,4},{8,5}}, 16, true);
     checkRows(context, *hw, 32, key, {{7,3},{8,4},{9,5}}, 8, true);
   }
+  // Across four instructions, lanes 0..3 read columns 0,16,32,48.
+  // Doubling the row pitch moves the first varying high bit from 9 to 10.
+  checkRows(context, *hw, 16, true, {{9,4}}, 16, false, true);
+  for (bool dynamic : {false, true})
+    checkRows(context, *hw, 32, true, {{10,4},{11,5}}, 16, dynamic, true);
   auto groups = collectSharedBufferAccesses(function, layouts, *hw);
   check(groups.size() == 1 && groups[0].complete && groups[0].allocations.size() == 2,
         "selected allocations are one complete layout group");

@@ -115,7 +115,7 @@ def run(argv=None):
         # compile 只依赖 DSL 声明，不需要 torch 或 GPU。
         result = invoke()
         print(params)
-        print(f"LLVM IR 路径={result}")
+        print(f"LLVM IR 路径 = {result}")
         return result
 
     import torch

@@ -27,6 +27,48 @@ bool identity(Instruction *i, StringRef constraint) {
          i->getMetadata(ir::RegisterLifetimesMarker);
 }
 
+// A rebased DMA uses a changing resource descriptor but can have a fixed
+// per-lane offset. Look through our register-localization markers, including
+// the thread ID inside the conditional next-iteration prefetch. Leave the
+// guard, descriptor and DMA in place. O3 can then hoist the integer math.
+Value *invariantDMABase(Loop &loop, CallInst &dma,
+                        SmallPtrSetImpl<CallInst *> &markers) {
+  Value *base = dma.getArgOperand(1);
+  Value *step;
+  // Keep the last tied operand so each cheap displacement stays local.
+  // Without that boundary LICM can hoist the whole offset, so charge it.
+  if (match(base, m_Add(m_Value(step), m_ConstantInt())) ||
+      match(base, m_Or(m_Value(step), m_ConstantInt()))) {
+    if (auto *anchor = dyn_cast<CallInst>(step); anchor && identity(anchor, "=v,0,i"))
+      base = anchor->getArgOperand(0);
+  }
+  SmallPtrSet<Instruction *, 32> seen;
+  SmallVector<CallInst *> local;
+  auto invariant = [&](auto &self, Value *v) -> bool {
+    if (loop.isLoopInvariant(v)) return true;
+    auto *i = cast<Instruction>(v);
+    if (!seen.insert(i).second) return true;
+    if (seen.size() > 64 || !i->getType()->isIntegerTy()) return false;
+    if (auto *call = dyn_cast<CallInst>(i)) {
+      if (!call->getType()->isIntegerTy(32) || !call->doesNotAccessMemory() ||
+          call->arg_empty() || call->getArgOperand(0)->getType() != call->getType())
+        return false;
+      auto *src = call->getArgOperand(0);
+      if (!identity(call, "=v,0,i") &&
+          !(identity(call, "=v,0") &&
+            ir::isCallTo(dyn_cast<Instruction>(src), "llvm.amdgcn.workitem.id.x")))
+        return false;
+      local.push_back(call);
+      return self(self, src);
+    }
+    return isa<BinaryOperator, CastInst, ICmpInst>(i) && ir::isPureInst(i) &&
+           llvm::all_of(i->operand_values(), [&](Value *op) { return self(self, op); });
+  };
+  if (!invariant(invariant, base) || local.empty()) return nullptr;
+  markers.insert(local.begin(), local.end());
+  return base;
+}
+
 // The producer localizes DMA offset arithmetic by inserting tied identity
 // calls. Keep the last identity for a cheap immediate OR and for the second
 // LDS bank. Let LICM share the more expensive paths, including K read bases.
@@ -38,6 +80,9 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
   SmallPtrSet<Value *, 32> persistent;
   for (auto &phi : loop.getHeader()->phis()) persistent.insert(&phi);
   const bool dma64 = hw.dataCopyInfo.getDMATransfer(8);
+  const bool dma128 = hw.dataCopyInfo.getDMATransfer(16);
+  SmallPtrSet<CallInst *, 32> dmaMarkers;
+  SmallPtrSet<Value *, 16> dmaBases;
   SmallPtrSet<CallInst *, 32> remove;
   SmallPtrSet<Value *, 32> seen;
   auto visit = [&](auto &self, Value *v) -> void {
@@ -59,7 +104,10 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
           if (!isa<Constant>(arg.get()) && loop.isLoopInvariant(arg.get()))
             persistent.insert(arg.get());
       }
-      if (dma64 && ir::dmaBytesPerLane(&i) == 8) {
+      if (dma128 && ir::isDMA128(&i)) {
+        if (auto *base = invariantDMABase(loop, cast<CallInst>(i), dmaMarkers))
+          dmaBases.insert(base);
+      } else if (dma64 && ir::dmaBytesPerLane(&i) == 8) {
         Value *offset = cast<CallInst>(i).getArgOperand(1);
         Value *step;
         if (match(offset, m_Or(m_Value(step), m_ConstantInt()))) {
@@ -85,7 +133,7 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
   // LICM to share its computation. Keep the original localization as a unit
   // when the state budget is exhausted.
   uint64_t count = remove.size() + hoist.size();
-  if (!count) return 0;
+  if (!count && dmaBases.empty()) return 0;
   const auto &layout = pre->getModule()->getDataLayout();
   uint64_t words = count;
   for (Value *v : persistent) {
@@ -94,6 +142,13 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
     if (bits.isScalable()) return 0;
     words += llvm::divideCeil(bits.getFixedValue(), uint64_t(32));
     if (words > mlir::weft::scheduling::StateWords) return 0;
+  }
+  // Charge distinct live bases, not the intermediate arithmetic that
+  // disappears from the loop. Keep the existing LDS plan if space is tight.
+  if (words + dmaBases.size() <= mlir::weft::scheduling::StateWords) {
+    count += dmaBases.size();
+    remove.insert(dmaMarkers.begin(), dmaMarkers.end());
+    llvm::erase_if(hoist, [&](Instruction *i) { return remove.contains(cast<CallInst>(i)); });
   }
   for (auto *call : remove) {
     call->replaceAllUsesWith(call->getArgOperand(0));
@@ -289,6 +344,79 @@ bool markerOnly(Value *v, SmallPtrSetImpl<Value *> &seen) {
   return true;
 }
 
+// Rebase on the first iteration or when any lane votes for it. The vote's
+// bit pattern can change when testing local peaks, so only allow a zero test.
+CallInst *rebaseVote(CondBrInst *br) {
+  Value *first, *voted;
+  if (!match(br->getCondition(), m_Or(m_Value(first), m_Value(voted)))) return nullptr;
+  SmallPtrSet<Value *, 32> uniform;
+  auto *any = dyn_cast<ICmpInst>(voted);
+  if (!ir::isWorkgroupUniform(first, uniform) || !any ||
+      any->getPredicate() != ICmpInst::ICMP_NE || !match(any->getOperand(1), m_Zero()))
+    return nullptr;
+  auto *vote = dyn_cast<CallInst>(any->getOperand(0));
+  if (!ir::isCallTo(vote, "llvm.amdgcn.ballot.i64") || !vote->hasOneUse() ||
+      vote->getParent() != br->getParent()) return nullptr;
+  return vote;
+}
+
+// A complete noncausal tile has no empty-row test. The wave-wide OR of
+// (max(row0, row1) > limit) is unchanged by either XOR max round. Keep the
+// exact maxima for the rebase path, including the unconditional first tile.
+bool delayScalarMax(Loop &loop) {
+  auto *bb = loop.getHeader();
+  auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+  if (!br) return false;
+  auto *slow = br->getSuccessor(0);
+  if (!loop.contains(slow) || slow->getSinglePredecessor() != bb ||
+      slow->getSingleSuccessor() != br->getSuccessor(1)) return false;
+  auto *vote = rebaseVote(br);
+  if (!vote) return false;
+  auto *over = dyn_cast<FCmpInst>(vote->getArgOperand(0));
+  if (!over || !over->hasOneUse() || over->getPredicate() != FCmpInst::FCMP_OGT ||
+      !isa<ConstantFP>(over->getOperand(1))) return false;
+  auto *both = dyn_cast<CallInst>(over->getOperand(0));
+  if (!both || !maxnum(both) || !both->hasOneUse() || !both->getType()->isFloatTy() ||
+      both->getParent() != bb) return false;
+
+  SmallPtrSet<Instruction *, 16> moves;
+  Instruction *local[2];
+  for (unsigned j : {0u, 1u}) {
+    auto *peak = dyn_cast<Instruction>(both->getArgOperand(j));
+    if (!peak) return false;
+    for (auto *u : peak->users()) {
+      auto *use = dyn_cast<Instruction>(u);
+      if (use != both && (!use || use->getParent() != slow || isa<PHINode>(use)))
+        return false;
+    }
+    auto *root = peak;
+    for (unsigned mask : {32u, 16u}) {
+      if (!maxnum(root) || (root != peak && !root->hasNUses(2))) return false;
+      auto *x = dyn_cast<Instruction>(root->getOperand(0));
+      auto *bits = dyn_cast<BitCastInst>(root->getOperand(1));
+      if (!x || !bits || !bits->hasOneUse()) return false;
+      auto *ds = dyn_cast<CallInst>(bits->getOperand(0));
+      if (!ir::isCallTo(ds, "llvm.amdgcn.ds.bpermute") || !ds->hasOneUse() ||
+          !xorLane(ds->getArgOperand(0), mask)) return false;
+      auto *src = dyn_cast<BitCastInst>(ds->getArgOperand(1));
+      if (!src || !src->hasOneUse() || src->getOperand(0) != x) return false;
+      Instruction *round[] = {src, ds, bits, root};
+      for (auto *i : round)
+        if (i->getParent() != bb || !moves.insert(i).second) return false;
+      root = x;
+    }
+    if (!maxnum(root)) return false;
+    local[j] = root;
+  }
+  // All intermediate users belong to the matched chains. Preserve their
+  // relative order even when the two rows were interleaved by LLVM.
+  for (unsigned j : {0u, 1u}) both->setArgOperand(j, local[j]);
+  auto dest = slow->getFirstInsertionPt();
+  for (auto &i : llvm::make_early_inc_range(*bb))
+    if (moves.contains(&i)) i.moveBefore(dest);
+  return true;
+}
+
 // For each row, the previous empty flag is identical on the four peers.
 // Wave OR of (score > threshold || (empty && score != -inf)) is invariant
 // under the XOR max rounds. A skipped round never changes the empty flag.
@@ -301,16 +429,8 @@ bool delayMax(Loop &loop, Instruction *local, Instruction *peak) {
   auto *join = fast->getSingleSuccessor();
   if (!join || slow->getSingleSuccessor() != join ||
       slow->getSinglePredecessor() != bb || fast->getSinglePredecessor() != bb) return false;
-
-  Value *first, *voted;
-  if (!match(br->getCondition(), m_Or(m_Value(first), m_Value(voted)))) return false;
-  SmallPtrSet<Value *, 32> uniform;
-  auto *any = dyn_cast<ICmpInst>(voted);
-  if (!ir::isWorkgroupUniform(first, uniform) || !any ||
-      any->getPredicate() != ICmpInst::ICMP_NE || !match(any->getOperand(1), m_Zero()))
-    return false;
-  auto *vote = dyn_cast<CallInst>(any->getOperand(0));
-  if (!ir::isCallTo(vote, "llvm.amdgcn.ballot.i64")) return false;
+  auto *vote = rebaseVote(br);
+  if (!vote) return false;
   Value *over, *became;
   if (!match(vote->getArgOperand(0), m_Or(m_Value(over), m_Value(became)))) return false;
   auto *threshold = dyn_cast<FCmpInst>(over);
@@ -556,16 +676,23 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
     unsigned addr = 0, init = 0, lazy = 0, pv = 0;
     for (auto *loop : am.getResult<LoopAnalysis>(f).getLoopsInPreorder()) {
       if (!loop->isInnermost()) continue;
+      bool hasMMA = false;
       Instruction *local = nullptr, *peak = nullptr;
       for (auto *bb : loop->blocks()) {
         for (auto &i : *bb) {
-          if (!maxnum(&i) || i.getType() != FixedVectorType::get(Type::getFloatTy(f.getContext()), 2))
+          if (auto *a = ir::getInlineAsm(&i); a &&
+              mlir::weft::isRegisterMMA(a->getAsmString(), a->getConstraintString()))
+            hasMMA = true;
+          if (!options.deferLaneMax || !maxnum(&i) ||
+              i.getType() != FixedVectorType::get(Type::getFloatTy(f.getContext()), 2))
             continue;
           auto *x = matchRound(matchRound(&i, 32), 16);
           if (x && maxnum(x)) { local = x; peak = &i; }
         }
       }
-      if (!local) continue;
+      // Address sharing, accumulator init and PV scheduling have their own
+      // proofs. Scalarized or disabled lazy rebasing must not suppress them.
+      if (!hasMMA) continue;
       // Strip eligible address identities before matching the V read window.
       // With unpermuted V (layout 3.4), these can occur between matrix reads
       // and would otherwise look like unrelated side effects to the scheduler.
@@ -574,7 +701,8 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
       if (interleave)
         for (auto *bb : loop->blocks()) pv += interleavePVPacks(*bb);
       if (mov64) init += initializeQK(*loop);
-      if (options.deferLaneMax) lazy += delayMax(*loop, local, peak);
+      if (options.deferLaneMax)
+        lazy += local ? delayMax(*loop, local, peak) : delayScalarMax(*loop);
     }
     errs() << "Attention loop: " << f.getName() << ": addresses=" << addr
            << " qk-init=" << init

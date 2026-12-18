@@ -195,7 +195,7 @@ def run(argv=None):
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}, window={WINDOW}")
     if stage == "compile":
         print(params)
-        print(f"LLVM IR 路径={result}")
+        print(f"LLVM IR 路径 = {result}")
         return result
     o = result
 

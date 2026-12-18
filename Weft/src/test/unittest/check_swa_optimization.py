@@ -93,7 +93,7 @@ def check_lazy_contract():
     import sys
     sys.path.insert(0, str(ROOT / 'Weft/python'))
     from weft.language import compile
-    kernel = runpy.run_path(str(ROOT / 'Weft/python/examples/swa_attention_causal_dynshape.py'))['Attn_p2']
+    kernel = runpy.run_path(str(ROOT / 'Weft/python/examples/swa_attention_causal_dynshape.py'))['swa_dynshape']
     graph = compile(kernel).text
 
     def run(tool, source, *args):

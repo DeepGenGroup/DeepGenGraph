@@ -1,5 +1,6 @@
 {
   "options": {
+    "wmma-layout": "3.4",
     "math": "approx",
 
     "softmax-fragments": "pv",
@@ -7,7 +8,7 @@
 
     "llvm-opt": 3,
 
-    "workgroup-group-size": 4,
+    "workgroup-group-size": 16,
     "workgroup-reverse": true
   },
   "environment": {

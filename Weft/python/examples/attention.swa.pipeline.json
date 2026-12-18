@@ -1,8 +1,9 @@
 {
   "options": {
+    "wmma-layout": "3.4",
     "math": "approx",
 
-    "softmax-fragments": "pv",
+    "softmax-fragments": "fragment",
     "rounding": "rtz",
 
     "llvm-opt": 3

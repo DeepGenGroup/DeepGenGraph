@@ -19,7 +19,7 @@ from weft import compile_kernel
 
 
 def contracts(work):
-    kernel = runpy.run_path(str(ROOT / 'Weft/python/examples/mha_attention_causal_dynshape.py'))['Attn_p2']
+    kernel = runpy.run_path(str(ROOT / 'Weft/python/examples/mha_causal_dynshape.py'))['mha_causal_dynshape']
     compiled = compile_kernel(kernel, output_dir=work, stage='graph_ir')
     block, _ = run(BUILD / 'test/WeftGraphOpt', compiled.graph_ir.read_text(), '--cse', '--lower-weft-graph')
     tool = BUILD / 'test/ThreadTilingTest'

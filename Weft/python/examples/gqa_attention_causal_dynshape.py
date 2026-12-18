@@ -24,13 +24,13 @@ BM, BN = 128, 128
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
 QType = wl.global_mem(
-    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q", alignment=16
 )
 KType = wl.global_mem(
-    (B, KV_HEADS, D, SK), wl.f16, strides=(KV_HEADS * SK * D, SK * D, 1, D), role="k"
+    (B, KV_HEADS, D, SK), wl.f16, strides=(KV_HEADS * SK * D, SK * D, 1, D), role="k",alignment=16
 )
 VType = wl.global_mem(
-    (B, KV_HEADS, SK, D), wl.f16, strides=(KV_HEADS * SK * D, SK * D, D, 1), role="v"
+    (B, KV_HEADS, SK, D), wl.f16, strides=(KV_HEADS * SK * D, SK * D, D, 1), role="v", alignment=16
 )
 OType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
@@ -45,6 +45,7 @@ OType = wl.global_mem(
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("gqa.pipeline.json"),
     outputs=("O",),
+    shm_max_budget=16384
 )
 def gqa_dynshape(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index, batch: wl.index):
@@ -184,7 +185,7 @@ def run(argv=None):
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}, H_kv={KV_HEADS}")
     if stage == "compile":
         print(params)
-        print(f"LLVM IR 路径= {result}")
+        print(f"LLVM IR 路径 =  {result}")
         return result
     o = result
 

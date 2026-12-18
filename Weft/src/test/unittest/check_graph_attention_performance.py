@@ -88,7 +88,7 @@ def contracts():
         rejected, log = run(tool, bad, LAZY)
         assert 'scaled-state=' not in log and 'weft.lazy_softmax_base' not in rejected, log
     # Existing mutable-carrier BlockIR must continue to match.
-    legacy, log = run(tool, (ROOT / 'blockIR_noncausal.mlir').read_text(),
+    legacy, log = run(tool, (ROOT / 'blockIR_noncausal.mlir').read_text().replace('frisk.', 'weft.'),
                       '--weft-op-fuse=allow-reassociation=true',
                       '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', LAZY)
     assert 'scaled-state=5' in log, log

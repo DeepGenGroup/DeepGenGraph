@@ -1462,8 +1462,12 @@ struct SpecializeBlockIOPass
     }
     bool bypass = bypassZeroScoreAdd && !mask_add_bypass::isProtected(kernel);
     for (auto mask : scores) {
-      padding += foldCompleteScorePadding(mask);
-      folded += foldScoreMask(mask, bypass, bypassed);
+      // The whole-mask proof needs the original comparison and may erase
+      // the mask. Only simplify individual padding terms of surviving masks.
+      if (foldScoreMask(mask, bypass, bypassed))
+        ++folded;
+      else
+        padding += foldCompleteScorePadding(mask);
     }
     // Remove the now-unused pure mem_mask producers before pipeline analysis.
     SmallVector<MemMaskOp> dead;

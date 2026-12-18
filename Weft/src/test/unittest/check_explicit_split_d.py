@@ -27,6 +27,7 @@ class Model(DelayedDMA):
         self.q_reads = 0
         self.check_banks = False
         self.b64_phases = [0, 0]
+        self.peak_shuffles = []
 
     def memory(self, ptr, ty, write=None):
         if write is None:
@@ -45,6 +46,9 @@ class Model(DelayedDMA):
         return super().memory(ptr, ty, write)
 
     def call(self, body):
+        # The QK half of each full tile ends after 128 of its 256 MMACs.
+        if '@llvm.amdgcn.ds.bpermute(' in body and self.mmac_count % 256 == 128:
+            self.peak_shuffles.append((self.mmac_count // 256, int(self.active.sum())))
         if '@llvm.amdgcn.workgroup.id.x(' in body:
             return np.full(self.t, self.block, dtype=np.int64)
         if '@llvm.amdgcn.workgroup.id.y(' in body:
@@ -78,7 +82,23 @@ def check_relative_mask(text):
     print('PASS relative mask comparisons use immediates in [0, 63]')
 
 
-def check(text, k_dma=None, auto_rows=False):
+def check_noncausal_loop(text, schedule, defer):
+    from check_attention_loop import check_prefetch_offsets
+    assert 'score-masks-folded=1' in schedule and 'zero-score-adds-bypassed=1' in schedule
+    assert re.search(rf'Attention loop: .*addresses=[1-9]\d* qk-init=16 defer-max={int(defer)} ', schedule)
+    assert text.count('v_mov_b64_e32') == 32
+    check_prefetch_offsets(text, 256)
+    vote = text.index('call i64 @llvm.amdgcn.ballot.i64(')
+    shuffle = text.index('call i32 @llvm.amdgcn.ds.bpermute(')
+    if defer:
+        assert vote < shuffle and 'br i1' in text[vote:shuffle]
+    else:
+        assert shuffle < vote
+    print(f'PASS noncausal mask, DMA offsets, QK init and scalar max (defer={defer})')
+
+
+def check(text, k_dma=None, auto_rows=False, defer=None):
+    noncausal = '@mha_noncausal_dynshape_tileD(' in text
     pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
     assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
     print(f'Shared pool: {sum(map(int, pools))} bytes', flush=True)
@@ -88,6 +108,9 @@ def check(text, k_dma=None, auto_rows=False):
     loop = loops[0]
     assert loop['lane_shuffles'] == 4, loop  # row max only; sum is at exit
     assert loop['mma'] == 256 and loop['barriers'] == 8, loop
+    # Per-slice alignment fallbacks introduce inner loops and prevent the
+    # attention scheduler from recognizing the full-tile KV loop.
+    assert loop['global_loads'] == 0, loop
     transfers = loop['dma64'], loop['dma128']
     if k_dma is None:  # Standalone LLVM without a build manifest.
         assert transfers in ((0, 16), (16, 8)), loop
@@ -99,6 +122,10 @@ def check(text, k_dma=None, auto_rows=False):
     assert total['mma'] == 2 * loop['mma'], total
     assert total['lane_shuffles'] - loop['lane_shuffles'] <= 4 + 8 + 64, total
     print('PASS single KV loop and native accumulator handoff to the tail', flush=True)
+    # The current kernel takes batch after the two lengths. Older exports
+    # specialize batch=1 and have only six arguments.
+    params = re.search(r'^define amdgpu_kernel void @[\w.]+\((.*)\)', text, re.M)[1]
+    dynamic_batch = len(split_args(params)) == 7
     rng = np.random.default_rng(20261211)
     # Includes KV tails, multiple KV iterations, query tails, unequal lengths,
     # completely masked rows, a zero-trip KV loop, distinct head data, the
@@ -108,6 +135,8 @@ def check(text, k_dma=None, auto_rows=False):
              (1, 1, 0, 0), (33, 33, 2, 0), (384, 384, 7, 0),
              (128, 512, 0, 0),
              (4096, 4096, 7, 0)]
+    if noncausal:
+        cases.append((128, 384, 0, 0))
     for qlen, kvlen, head, block in cases:
         q = (rng.standard_normal((32, qlen, 128)) * 0.4).astype(np.float16)
         k = (rng.standard_normal((32, kvlen, 128)) * 0.4).astype(np.float16)
@@ -117,6 +146,13 @@ def check(text, k_dma=None, auto_rows=False):
             k[:, :128] = 0
             k[:, 128:256] = 2
             k[:, 256:] = 4
+        if (qlen, kvlen) == (128, 384):
+            # First tile rebases, second skips the XOR rounds. In the last
+            # tile just one key exceeds the limit for one query row.
+            q.fill(0)
+            q[:, 0] = 1
+            k.fill(0)
+            k[:, 319] = 16
         if (qlen, kvlen) == (128, 512):
             # Only one lane group owns nonzero mass in the first tile. The
             # second tile underflows; the third rebases far enough that old
@@ -129,12 +165,17 @@ def check(text, k_dma=None, auto_rows=False):
             # NaN in the first QK partial must survive the accumulation chain
             # and poison its output row even when row-max NaN guards are elided.
             q[:, -1, 0] = np.nan
-        model = Model(text, q, k, v, head=head, block=block, scalar_args=(qlen, kvlen),
+        scalars = (qlen, kvlen, 1) if dynamic_batch else (qlen, kvlen)
+        model = Model(text, q, k, v, head=head, block=block, scalar_args=scalars,
                       buffers=[q, k, v, np.full_like(q, np.inf)])
         model.check_banks = auto_rows and qlen == kvlen == 384
         with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
             out = model.run().reshape(q.shape)
         assert not model.pending, 'outstanding DMA on kernel exit'
+        if (qlen, kvlen) == (128, 384) and defer is not None:
+            # All four waves, then none, then only the wave owning query 0.
+            expected_waves = [(0, 256), (2, 64)] if defer else [(i, 256) for i in range(3)]
+            assert model.peak_shuffles == [pair for pair in expected_waves for _ in range(4)]
         if model.check_banks:
             assert all(model.b64_phases), 'missing Q or K b64 reads'
             print('PASS two-way Q/K b64 phases', model.b64_phases)
@@ -147,7 +188,8 @@ def check(text, k_dma=None, auto_rows=False):
         indices = np.flatnonzero(rows[h])
         assert len(indices) == min(128, qlen - indices[0]) and indices[0] % 128 == 0
         scores = q[h, indices].astype(np.float32) @ k[h].astype(np.float32).T / np.sqrt(128)
-        mask = np.arange(kvlen)[None, :] <= indices[:, None] + kvlen - qlen
+        mask = (np.ones_like(scores, dtype=bool) if noncausal else
+                np.arange(kvlen)[None, :] <= indices[:, None] + kvlen - qlen)
         scores = np.where(mask, scores, -np.inf)
         peak = np.max(scores, axis=1, keepdims=True)
         peak = np.where(np.isfinite(peak), peak, 0)
@@ -157,7 +199,7 @@ def check(text, k_dma=None, auto_rows=False):
         actual = out[h, indices].astype(np.float32)
         np.testing.assert_allclose(actual, expected, atol=1e-2, rtol=1e-2)
         assert np.all(actual[~mask.any(axis=1)] == 0), 'empty rows must be exactly zero'
-        if indices[-1] + kvlen - qlen < 0:
+        if not noncausal and indices[-1] + kvlen - qlen < 0:
             assert model.mmac_count == 0, 'entirely masked block must skip the KV loop'
         assert model.q_reads > 0
         print(f'PASS qLen={qlen} kvLen={kvlen} head={h} rows={indices[0]}..{indices[-1]} '
@@ -180,11 +222,21 @@ if __name__ == '__main__':
         assert 'Shared budget rollback' not in schedule
         print('PASS both static pipelines and cross-iteration K0 prefetch')
     options = {}
+    defer = None
     if build.exists():
         manifest = json.loads(build.read_text())
+        noncausal = manifest['kernel'] == 'mha_noncausal_dynshape_tileD'
         options = manifest['pipeline']['options']
         arch = manifest.get('target', {}).get('GPU_ARCH', 'gfx936')
-        if (block.exists() and log.exists() and options.get('causal-mask', 'auto') == 'auto' and
+        if (noncausal and log.exists() and arch == 'gfx936' and not options.get('ablate') and
+                options.get('math') == 'approx' and options.get('llvm-opt') == 3 and
+                options.get('wmma-layout') == '3.4' and options.get('register-lifetimes', True) and
+                options.get('softmax-fragments') in ('pv', 'fragment') and
+                options.get('lazy-softmax-base', 8) not in (0, '0', 'off') and
+                options.get('k-dma', '128') == '128'):
+            defer = options.get('defer-lane-max', True) not in (False, '0')
+            check_noncausal_loop(text, log.read_text(), defer)
+        if (not noncausal and block.exists() and log.exists() and options.get('causal-mask', 'auto') == 'auto' and
                 options.get('ablate') != 'causal-mask'):
             finite = options.get('math') == 'approx' and 'weft.finite_scores' in block.read_text()
             mode = 'finite' if finite else 'i32'
@@ -205,17 +257,17 @@ if __name__ == '__main__':
                 schedule = log.read_text()
                 if 'defer-lane-max' not in options and 'uniform-masks' not in options:
                     assert re.search(r'Attention loop: .*defer-max=[1-9]', schedule)
-                    if options.get('mask-add-bypass', 'approx') == 'approx' and options.get('fuse-mask-add', True):
+                    if not noncausal and options.get('mask-add-bypass', 'approx') == 'approx' and options.get('fuse-mask-add', True):
                         assert re.search(r'MaskAddBypassBlock: .*: [1-9]\d* groups', schedule)
                 if 'pv-interleave' not in options:
                     assert re.search(r'width=auto \(2=\d+, 4=[1-9]', schedule)
                 if 'lazy-softmax-base' not in options:
                     assert 'Block lazy softmax base: scaled-state=' in schedule
-                if 'local-reduce-tree' not in options:
+                if not noncausal and 'local-reduce-tree' not in options:
                     assert re.search(r'Local reduction trees: .*max-tree=[1-9]', schedule)
         if arch != 'gfx936' or options.get('ablate') == 'acc-init-mov64':
             assert 'v_mov_b64_e32' not in text
-        if (arch == 'gfx936' and options.get('wmma-layout') == '3.4' and
+        if (not noncausal and arch == 'gfx936' and options.get('wmma-layout') == '3.4' and
                 options.get('math') == 'approx' and options.get('llvm-opt') == 3 and
                 options.get('causal-mask', 'auto') != 'off' and
                 options.get('relative-mask-immediates', True) and not options.get('ablate')):
@@ -232,4 +284,4 @@ if __name__ == '__main__':
             assert f'axis={axis} pack=1 rows=0 xor=7:4,8:5, copy=16B/' in schedule
         assert 'buffer_load_dwordx2' not in text
         print('PASS automatic Q/K row XOR and full-width DMA')
-    check(text, options.get('k-dma'), auto_rows)
+    check(text, options.get('k-dma'), auto_rows, defer)

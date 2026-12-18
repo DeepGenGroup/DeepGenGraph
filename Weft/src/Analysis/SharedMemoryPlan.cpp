@@ -245,6 +245,53 @@ std::optional<Samples> sample(const LogicalAccess &access, uint64_t limit) {
   return result;
 }
 
+// A permutation across MMA instructions can move the varying row bits well
+// above the bank span. Try one alternative to the pitch-based XOR: each read
+// phase votes for the lowest contiguous source field whose bits all vary.
+// Keep the original destinations so that DMA packets and row boundaries stay
+// intact. The normal proof and cost model still decide between candidates.
+std::optional<ShmDataIODesc> swizzleReadPhases(const SharedBufferGroup &group,
+    const SharedLayoutCandidate &plain, const ShmDataIODesc &rows, unsigned minor,
+    ArrayRef<std::optional<Samples>> samples, const HWSpecification &hw) {
+  unsigned first = rows.xorSwizzles.front().first;
+  unsigned width = rows.xorSwizzles.size();
+  uint64_t field = (uint64_t(1) << width) - 1;
+  std::array<uint64_t, 31> votes{};
+  for (const auto &access : plain.accesses) {
+    if (group.accesses[access.access].kind != SharedAccessKind::Read ||
+        !access.worstBankWays || *access.worstBankWays <= 1)
+      continue;
+    auto phases = hw.getBankConflictPhases(access.vectorBytes, ShmAccessKind::Read);
+    if (!phases) continue;
+    const auto &s = *samples[access.access];
+    unsigned elements = access.vectorBytes / group.elementBytes;
+    for (size_t start = 0; start < s.points.size(); start += hw.getWarpsize() * s.registers)
+      for (unsigned reg = 0; reg < s.registers; reg += elements)
+        for (const auto &phase : *phases) {
+          uint64_t varying = 0;
+          int64_t base = -1;
+          for (unsigned lane : phase) {
+            auto xy = s.points[start + lane * s.registers + reg];
+            if (xy[0] < 0) continue;
+            int64_t addr = (xy[1 - minor] * group.shape[minor] + xy[minor]) * group.elementBytes;
+            if (base < 0) base = addr;
+            varying |= addr ^ base;
+          }
+          for (unsigned src = first; src + width <= votes.size() && (varying >> src); ++src)
+            if (((varying >> src) & field) == field) {
+              ++votes[src];
+              break;
+            }
+        }
+  }
+  unsigned best = std::max_element(votes.begin(), votes.end()) - votes.begin();
+  if (!votes[best] || best == first) return std::nullopt;
+  auto alternative = plain.layout;
+  for (auto [src, dst] : rows.xorSwizzles)
+    if (!alternative.appendXorSwizzle(best + (src - first), dst)) return std::nullopt;
+  return alternative;
+}
+
 std::optional<SharedAccessPlan> evaluateAccess(const SharedAccessDesc &access,
     const Samples &samples, const ShmDataIODesc &layout, HWSpecification &hw,
     unsigned alignment) {
@@ -645,8 +692,11 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
       for (const auto &copy : plain.copies)
         packetBytes = std::max(packetBytes, copy.bytesPerLane);
       if (!packetBytes) packetBytes = 16; // Synchronous vector copies.
-      if (swizzleRows(base, g.shape[minor] * g.elementBytes, packetBytes, hw))
+      if (swizzleRows(base, g.shape[minor] * g.elementBytes, packetBytes, hw)) {
+        auto alternative = swizzleReadPhases(g, plain, base, minor, samples, hw);
         addCandidate(base);
+        if (alternative) addCandidate(*alternative);
+      }
     }
     for (auto &c : gp.candidates)
       for (auto &other : gp.candidates)

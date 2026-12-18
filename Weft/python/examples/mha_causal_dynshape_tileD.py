@@ -6,7 +6,7 @@ CPU 编译：PYTHONPATH=Weft/python python3 本文件 --stage compile
 compile 返回 LLVM IR 路径；执行模式返回 O；metadata 均自动从 DSL 解析生成。
 GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
 causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
-全局缓冲区使用连续 BHSD 物理布局，尾块用 mask 处理。
+全局缓冲区使用连续 BHSD 物理布局，Q/K/V 起始地址须按 16 字节对齐，尾块用 mask 处理。
 """
 
 from pathlib import Path
@@ -22,14 +22,16 @@ SPLIT_D = 4
 BD = D // SPLIT_D
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
+# 启动器检查 Q/K/V 的基地址。每行 256 字节，每个 D 分片 64 字节，
+# 动态长度不影响 DMA 对齐，完整 KV 块无需在循环内逐片检查和回退。
 QType = wl.global_mem(
-    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q", alignment=16
 )
 KType = wl.global_mem(
-    (B, H, D, SK), wl.f16, strides=(H * SK * D, SK * D, 1, D), role="k"
+    (B, H, D, SK), wl.f16, strides=(H * SK * D, SK * D, 1, D), role="k", alignment=16
 )
 VType = wl.global_mem(
-    (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v"
+    (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v", alignment=16
 )
 OType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
@@ -197,7 +199,7 @@ def run(argv=None):
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}, split_d={SPLIT_D}, BD={BD}")
     if stage == "compile":
         print(params)
-        print(f"LLVM IR 路径={result}")
+        print(f"LLVM IR 路径 = {result}")
         return result
     o = result
 

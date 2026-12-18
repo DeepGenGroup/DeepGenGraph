@@ -1,5 +1,6 @@
 {
   "options": {
+    "wmma-layout": "3.4",
     "math": "approx",
 
     "softmax-fragments": "fragment",

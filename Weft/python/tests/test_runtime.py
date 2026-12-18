@@ -202,6 +202,16 @@ class RuntimeTests(unittest.TestCase):
                 raise RuntimeError('caller')
         self.assertEqual(self.events[-2:], ['sync', 'unload'])
 
+    def test_split_d_checks_dma_input_alignment_at_launch(self):
+        path = EXAMPLE.with_name('mha_causal_dynshape_tileD.py')
+        kernel = runpy.run_path(str(path))[path.stem]
+        launcher = runtime.build_launcher(kernel.metadata)
+        launcher.bind(*self.inputs, 17, 11, BATCH)
+        for name, tensor in zip(('Q', 'K', 'V'), self.inputs):
+            with self.subTest(name=name), patch.object(tensor, 'ptr', tensor.ptr + 2):
+                with self.assertRaisesRegex(ValueError, f'{name} requires 16-byte pointer alignment'):
+                    launcher.bind(*self.inputs, 17, 11, BATCH)
+
     def test_launch_from_saved_metadata_and_physical_k_layout(self):
         kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         metadata = compiler.parse_and_get_ast(kernel).metadata
