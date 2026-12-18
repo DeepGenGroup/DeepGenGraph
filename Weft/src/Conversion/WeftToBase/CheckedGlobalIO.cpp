@@ -18,6 +18,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include <algorithm>
 #include <optional>
+#include <numeric>
 
 namespace mlir::weft {
 namespace {
@@ -277,6 +278,13 @@ bool alignedExpr(AffineExpr expr, ValueRange operands, unsigned dims,
   switch (expr.getKind()) {
   case AffineExprKind::Add: return aligned(lhs, width) && aligned(rhs, width);
   case AffineExprKind::Mul: return aligned(lhs, width) || aligned(rhs, width);
+  case AffineExprKind::FloorDiv: {
+    // Unflattened K origins can contain (iv floordiv sequence_length).
+    // The loop bounds can prove this term constant even for a dynamic IV.
+    CopyBounds bounds;
+    auto range = bounds.expression(expr, operands, dims);
+    return range && range->low == range->high && range->low % width == 0;
+  }
   case AffineExprKind::Mod:
     if (auto c = dyn_cast<AffineConstantExpr>(rhs); c && c.getValue() > 0)
       return c.getValue() % width == 0 && aligned(lhs, width);
@@ -288,6 +296,24 @@ bool alignedExpr(AffineExpr expr, ValueRange operands, unsigned dims,
 bool alignedIndex(Value value, int64_t width, unsigned depth) {
   if (depth > 64 || !value.getType().isIndex()) return false;
   if (auto c = value.getDefiningOp<arith::ConstantIndexOp>()) return c.value() % width == 0;
+  if (auto loop = affine::getForInductionVarOwner(value)) {
+    auto lower = loop.getLowerBoundMap();
+    if (loop.getStepAsInt() % width) return false;
+    // A lower bound is the maximum of all map results. For example,
+    // max(0, -block_id) is always zero even though block_id can be odd.
+    CopyBounds bounds;
+    std::optional<int64_t> alignedFloor;
+    for (AffineExpr expr : lower.getResults())
+      if (auto c = dyn_cast<AffineConstantExpr>(expr); c && c.getValue() % width == 0)
+        alignedFloor = std::max(alignedFloor.value_or(INT64_MIN), c.getValue());
+    return llvm::all_of(lower.getResults(), [&](AffineExpr expr) {
+      if (alignedExpr(expr, loop.getLowerBoundOperands(), lower.getNumDims(),
+                      width, depth + 1)) return true;
+      if (!alignedFloor) return false;
+      auto range = bounds.expression(expr, loop.getLowerBoundOperands(), lower.getNumDims());
+      return range && range->high <= *alignedFloor;
+    });
+  }
   if (auto apply = value.getDefiningOp<affine::AffineApplyOp>())
     return alignedExpr(apply.getAffineMap().getResult(0), apply.getMapOperands(),
                        apply.getAffineMap().getNumDims(), width, depth + 1);
@@ -591,6 +617,108 @@ bool completeDynamicAxis(const CopyFootprint &footprint, unsigned axis, MemMaskO
        completeLoopTile(origin, length, extent));
 }
 } // namespace
+
+// A launch contract applies to the passed pointer, before any view offset.
+// In particular, it says nothing about the runtime row pitch.
+static int64_t declaredBaseAlignment(Value root) {
+  auto arg = dyn_cast<BlockArgument>(root);
+  if (!arg) return 1;
+  auto f = dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp());
+  if (!f || arg.getOwner() != &f.front()) return 1;
+  auto attr = f.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "weft.base_alignment");
+  if (!attr || !attr.getType().isInteger(64) || attr.getInt() <= 0 ||
+      !llvm::isPowerOf2_64(attr.getInt())) return 1;
+  return attr.getInt();
+}
+
+// A symbolic stride such as kvLen * 128 preserves alignment independently
+// of kvLen. Only use products from the actual descriptor's ABI expression.
+static int64_t strideDivisor(Attribute expr) {
+  if (auto c = dyn_cast<IntegerAttr>(expr); c && c.getType().isInteger(64))
+    return std::gcd<int64_t>(16, c.getInt() % 16);
+  auto dict = dyn_cast<DictionaryAttr>(expr);
+  if (!dict) return 1;
+  auto op = dict.getAs<StringAttr>("op");
+  auto args = dict.getAs<ArrayAttr>("operands");
+  if (!op || op.getValue() != "*" || !args || args.size() != 2) return 1;
+  return std::min<int64_t>(16, strideDivisor(args[0]) * strideDivisor(args[1]));
+}
+
+TileAlignment tileOriginAlignment(Value tile) {
+  auto type = cast<MemRefType>(tile.getType());
+  unsigned bits = type.getElementTypeBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32) return {1, 1};
+  int64_t bytes = bits / 8;
+  bool global = type.getMemorySpaceAsInt() == 1;
+
+  // A buffer_view's result type discards its physical strides. Compose its
+  // origin in the root's trailing axes, including rank-reducing slices.
+  SmallVector<BufferViewOp> views;
+  while (auto view = tile.getDefiningOp<BufferViewOp>()) {
+    views.push_back(view);
+    tile = view.getSource();
+  }
+  auto root = cast<MemRefType>(tile.getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (root.getRank() < type.getRank() || failed(root.getStridesAndOffset(strides, offset)))
+    return {bytes, bytes};
+  // Dynamic strides within the tile require a separate row-pitch proof.
+  // Outer dynamic dimensions only affect the guarded origin. Without this
+  // distinction even the synchronous arm of a versioned GEMM gets waits.
+  if (global && llvm::any_of(ArrayRef<int64_t>(strides).take_back(type.getRank()),
+                             [](int64_t stride) { return ShapedType::isDynamic(stride); }))
+    return {1, 1};
+  int64_t alignment = 16;
+  int64_t guaranteed = bytes;
+  ArrayAttr strideExprs;
+  if (global) {
+    guaranteed = std::max(bytes, declaredBaseAlignment(tile));
+    if (ShapedType::isDynamic(offset)) guaranteed = bytes;
+    if (guaranteed > bytes) {
+      auto arg = cast<BlockArgument>(tile);
+      auto f = cast<func::FuncOp>(arg.getOwner()->getParentOp());
+      auto signature = f->getAttrOfType<ArrayAttr>("weft.kernel_signature");
+      if (signature && arg.getArgNumber() < signature.size())
+        if (auto entry = dyn_cast<DictionaryAttr>(signature[arg.getArgNumber()]))
+          strideExprs = entry.getAs<ArrayAttr>("strides");
+    }
+  } else {
+    auto alloc = tile.getDefiningOp<AllocBufferOp>();
+    if (!alloc || !alloc.getAlignment() || ShapedType::isDynamic(offset))
+      return {bytes, bytes};
+    alignment = std::gcd<int64_t>(alignment, alloc.getAlignment());
+  }
+  if (!ShapedType::isDynamic(offset))
+    alignment = std::gcd(alignment, (offset % alignment) * bytes);
+  for (auto view : views) {
+    auto map = view.getIndexMap();
+    if (map.getNumResults() > strides.size()) return {bytes, bytes};
+    auto physical = ArrayRef<int64_t>(strides).take_back(map.getNumResults());
+    for (auto [i, expr] : llvm::enumerate(map.getResults())) {
+      int64_t stride = physical[i];
+      // A runtime GM pitch contributes to the checked byte address. It does
+      // not prove anything about packet contiguity or other rows.
+      if (ShapedType::isDynamic(stride)) {
+        if (!global) return {bytes, bytes};
+        unsigned axis = strides.size() - physical.size() + i;
+        int64_t divisor = strideExprs && axis < strideExprs.size()
+            ? strideDivisor(strideExprs[axis]) : 1;
+        guaranteed = std::gcd(guaranteed, bytes * divisor);
+        continue;
+      }
+      int64_t scale = (stride % alignment) * bytes;
+      while (alignment > bytes) {
+        int64_t multiple = alignment / std::gcd(alignment, scale);
+        if (multiple == 1 ||
+            alignedExpr(expr, view.getIndices(), map.getNumDims(), multiple, 0))
+          break;
+        alignment /= 2;
+      }
+    }
+  }
+  return {alignment, global ? std::min(alignment, guaranteed) : alignment};
+}
 
 bool canOmitCopyMask(CopyOp copy) {
   if (!copy.getMask()) return false;
@@ -1116,12 +1244,15 @@ static Value pipelineDMACondition(CopyOp copy, affine::AffineForOp loop, OpBuild
   auto type = footprint->rootType;
   unsigned bits = type.getElementTypeBitWidth();
   if ((bits != 8 && bits != 16 && bits != 32) ||
-      failed(type.getStridesAndOffset(strides, offset)) || strides.back() != 1)
+      failed(type.getStridesAndOffset(strides, offset)))
     return {};
+  auto contiguous = llvm::find(strides, 1);
+  if (contiguous == strides.end()) return {};
+  unsigned axis = contiguous - strides.begin();
   int64_t elements = 128 / bits;
   SmallVector<Value> operands;
   AffineExpr origin = b.getAffineConstantExpr(0);
-  for (const auto &term : footprint->origins.back()) {
+  for (const auto &term : footprint->origins[axis]) {
     SmallVector<AffineExpr> args;
     for (unsigned i = 0; i < term.operands.size(); ++i)
       args.push_back(b.getAffineSymbolExpr(operands.size() + i));
@@ -1159,9 +1290,11 @@ static Value pipelineDMACondition(CopyOp copy, affine::AffineForOp loop, OpBuild
     valid = b.create<arith::AndIOp>(loc, valid, condition);
   };
   auto metadata = b.create<memref::ExtractStridedMetadataOp>(loc, footprint->root);
-  aligned(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, footprint->root), 16);
+  if (declaredBaseAlignment(footprint->root) < 16)
+    aligned(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, footprint->root), 16);
   aligned(metadata.getOffset(), elements);
-  for (Value stride : metadata.getStrides().drop_back()) {
+  for (auto [i, stride] : llvm::enumerate(metadata.getStrides())) {
+    if (i == axis) continue;
     aligned(stride, elements);
     Value positive = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, stride, zero);
     valid = b.create<arith::AndIOp>(loc, valid, positive);
@@ -1257,7 +1390,8 @@ static unsigned specializePipelineLoops(func::FuncOp kernel) {
       auto fastCopy = cast<CopyOp>(fastMapping.lookup(copy.getOperation()));
       clearMask(fastCopy);
       if (alignedCopies.contains(copy)) {
-        fastCopy->setAttr("alignment", b.getI64IntegerAttr(16));
+        if (!fastCopy->hasAttr("alignment"))
+          fastCopy->setAttr("alignment", b.getI64IntegerAttr(tileOriginAlignment(fastCopy.getDst()).guaranteed));
         fastCopy->setAttr("weft.dynamic_stride_alignment", b.getI64IntegerAttr(16));
       }
     }

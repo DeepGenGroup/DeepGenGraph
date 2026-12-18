@@ -31,24 +31,24 @@ public:
   ThreadSoftmaxCvtPackPass() = default;
   ThreadSoftmaxCvtPackPass(const ThreadSoftmaxCvtPackPass &other) : PassWrapper(other) {}
   ThreadSoftmaxCvtPackPass(bool enabled, bool native) {
-    mode = enabled ? "rtz" : "off";
+    mode = enabled ? "rtz" : "rne";
     nativeExp2 = native;
   }
-  Option<std::string> mode{*this, "mode", llvm::cl::init("off")};
+  Option<std::string> mode{*this, "mode", llvm::cl::init("rne")};
   Option<bool> nativeExp2{*this, "native-exp2", llvm::cl::init(false)};
-  StringRef getArgument() const final { return "weft-thread-softmax-cvt-pack"; }
+  StringRef getArgument() const final { return "weft-thread-rounding"; }
   StringRef getDescription() const final {
-    return "Select RTZ softmax/PV register conversion in ThreadIR";
+    return "Select softmax/PV rounding in ThreadIR (rne or rtz)";
   }
   void getDependentDialects(DialectRegistry &r) const final {
     r.insert<WeftDialect, arith::ArithDialect, math::MathDialect>();
   }
   void runOnOperation() final {
-    if (mode != "off" && mode != "rtz") {
-      getOperation().emitError("use mode=off|rtz (rtz changes rounding)");
+    if (mode != "rne" && mode != "rtz") {
+      getOperation().emitError("use mode=rne|rtz (default: rne)");
       return signalPassFailure();
     }
-    if (mode == "off" || !nativeExp2) return;
+    if (mode == "rne" || !nativeExp2) return;
     bool conflict = false;
     getOperation().walk([&](func::FuncOp f) {
       if (auto old = f->getAttrOfType<StringAttr>(Marker))
@@ -82,10 +82,10 @@ public:
 } // namespace
 
 bool parseSoftmaxCvtPackOption(llvm::StringRef arg, bool &enabled, bool &consumed) {
-  consumed = arg.starts_with("--softmax-cvt-pack");
+  consumed = arg.starts_with("--rounding");
   if (!consumed) return true;
-  if (!arg.consume_front("--softmax-cvt-pack=")) return false;
-  if (arg != "off" && arg != "rtz") return false;
+  if (!arg.consume_front("--rounding=")) return false;
+  if (arg != "rne" && arg != "rtz") return false;
   enabled = arg == "rtz";
   return true;
 }

@@ -9,8 +9,9 @@ MyTest/TuneAttention: --mask-add-bypass=off|approx (default off)
 
 MyTest runs BlockMaskAddBypass after TileAttention, the second WeftOpFuse and
 optional BlockLazySoftmaxBase, before workgroup remapping and layout planning.
-It requires uniform-masks and either fuse-mask-add or causal-mask=finite,
-preserving the existing fusion switches. The block pass matches adjacent,
+It requires uniform-masks and either fuse-mask-add or finite-score fusion.
+In auto mode with fuse-mask-add disabled, only functions declaring
+weft.finite_scores qualify under math=approx. The block pass matches adjacent,
 single-use MaskOp + AddOp, recognizes scalar select and scalar if masks,
 and proves that tile starts are workgroup-uniform. Only computed tiles and
 vector scores are eligible; physical memref aliases use the fallback.

@@ -181,14 +181,48 @@ if __name__ == '__main__':
         print('PASS both static pipelines and cross-iteration K0 prefetch')
     options = {}
     if build.exists():
-        options = json.loads(build.read_text())['pipeline']['options']
-        expected = {'selective-address-hoist': 1, 'interleave-pv-packs': 1,
-                    'pv-interleave': 4, 'pv-guard-group': -1, 'llvm-opt': 3,
-                    'softmax-fragments': 'fragment', 'softmax-cvt-pack': 'rtz'}
-        if all(options.get(k) == v for k, v in expected.items()):
+        manifest = json.loads(build.read_text())
+        options = manifest['pipeline']['options']
+        arch = manifest.get('target', {}).get('GPU_ARCH', 'gfx936')
+        if (block.exists() and log.exists() and options.get('causal-mask', 'auto') == 'auto' and
+                options.get('ablate') != 'causal-mask'):
+            finite = options.get('math') == 'approx' and 'weft.finite_scores' in block.read_text()
+            mode = 'finite' if finite else 'i32'
+            assert f'Causal mask lowering: mode={mode},' in log.read_text()
+            if finite:
+                assert re.search(r'direct-selects=[1-9]', log.read_text())
+        expected = {'math': 'approx', 'llvm-opt': 3,
+                    'softmax-fragments': 'fragment', 'rounding': 'rtz'}
+        if (all(options.get(k) == v for k, v in expected.items()) and
+                options.get('pv-guard-group', -1) == -1 and options.get('pv-interleave', 4) == 4 and
+                options.get('lazy-softmax-base', 8) not in (0, '0', 'off') and
+                not options.get('ablate') and arch == 'gfx936'):
             check_pv_overlap(text)
-        if options.get('relative-mask-immediates'):
+            if log.exists() and options.get('register-lifetimes', True):
+                assert re.search(r'Attention loop: .*addresses=[1-9]\d* qk-init=16 .*pv-packs=1',
+                                 log.read_text()), 'expected automatic BW1000 loop rewrites'
+                assert text.count('v_mov_b64_e32') == 32
+                schedule = log.read_text()
+                if 'defer-lane-max' not in options and 'uniform-masks' not in options:
+                    assert re.search(r'Attention loop: .*defer-max=[1-9]', schedule)
+                    if options.get('mask-add-bypass', 'approx') == 'approx' and options.get('fuse-mask-add', True):
+                        assert re.search(r'MaskAddBypassBlock: .*: [1-9]\d* groups', schedule)
+                if 'pv-interleave' not in options:
+                    assert re.search(r'width=auto \(2=\d+, 4=[1-9]', schedule)
+                if 'lazy-softmax-base' not in options:
+                    assert 'Block lazy softmax base: scaled-state=' in schedule
+                if 'local-reduce-tree' not in options:
+                    assert re.search(r'Local reduction trees: .*max-tree=[1-9]', schedule)
+        if arch != 'gfx936' or options.get('ablate') == 'acc-init-mov64':
+            assert 'v_mov_b64_e32' not in text
+        if (arch == 'gfx936' and options.get('wmma-layout') == '3.4' and
+                options.get('math') == 'approx' and options.get('llvm-opt') == 3 and
+                options.get('causal-mask', 'auto') != 'off' and
+                options.get('relative-mask-immediates', True) and not options.get('ablate')):
             check_relative_mask(text)
+        if log.exists() and (arch != 'gfx936' or not options.get('relative-mask-immediates', True)
+                             or options.get('ablate') == 'relative-mask-immediates'):
+            assert 'Relative mask immediates:' not in log.read_text()
     auto_rows = (options.get('wmma-layout') == '3.4' and options.get('qk-tile') == 32
                  and options.get('swizzle-q', 'auto') == options.get('swizzle-k', 'auto') == 'auto'
                  and not options.get('shared-copy-constraints') and 'k-dma' not in options)

@@ -31,7 +31,7 @@ def register_chains(chains=2, separated=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tool', type=Path,
-                        default=Path(__file__).resolve().parents[2]/'build/test/ThreadTilingTest')
+                        default=Path(__file__).resolve().parents[3]/'build/src/test/ThreadTilingTest')
     args = parser.parse_args()
     cases = 0
 
@@ -40,6 +40,32 @@ def main():
                                 input=source, text=True, capture_output=True, timeout=120)
         assert (result.returncode == 0) == ok, result.stderr
         return result.stdout if ok else result.stderr
+
+    auto = '--weft-thread-interleave-mma-chains=automatic=true guard-group=0'
+    for chains, width in ((2, 2), (3, 1), (4, 4), (6, 2)):
+        original = run(matrix_fixture(chains=chains))
+        result = run(original, auto + ' operand-source=matrix')
+        assert result_graph(result) == result_graph(original)
+        assert ids(result) == [f'{c}:{k}' for group in range(0, chains, width)
+                               for k in range(3) for c in range(group, group + width)]
+        assert run(result, auto) == result
+        if width == 1:
+            assert result == original
+        cases += 1
+
+    # Four f32x4 accumulators need 16 words. Test both fallback boundaries.
+    body = register_chains(chains=4).splitlines()[3:-3]
+    for retained, width in ((112, 4), (120, 2), (121, 0)):
+        source = '\n'.join([
+            'func.func @test(%a: vector<4xf16>, %b: vector<4xf16>, %seed: vector<4xf32>) {',
+            'affine.for %i = 0 to 8 {', *body,
+            '} {weft.retained_words = ' + str(retained) + ' : i64}', 'return', '}'])
+        result = run(source, auto)
+        if width:
+            assert result.count(f'weft.mma_interleave = {width} : i32') == 12, result
+        else:
+            assert result == run(source)
+        cases += 1
 
     interleave = '--weft-thread-interleave-mma-chains=width=2 guard-group=0'
     original = run(register_chains())

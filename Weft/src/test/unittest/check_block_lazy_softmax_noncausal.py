@@ -22,8 +22,7 @@ LLVM = Path('/data2/xsl/install/bin')
 def run(args, source=None, ok=True):
     p = subprocess.run(list(map(str, args)), input=source, text=True,
                        capture_output=True, timeout=300,
-                       env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
-                            'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
+                       env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async'})
     assert (p.returncode == 0) == ok, p.stderr[-12000:]
     return p
 
@@ -68,8 +67,7 @@ def main():
             with log.open('w') as stream:
                 p = subprocess.run(list(map(str, command)), stdout=stream, stderr=stream,
                                    timeout=300, env={**os.environ,
-                                       'WEFT_GM_TO_SHM_MODE': 'async',
-                                       'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
+                                       'WEFT_GM_TO_SHM_MODE': 'async'})
             diagnostic = log.read_text()
             assert p.returncode == 0, diagnostic[-12000:]
             exports[name] = output.read_text()

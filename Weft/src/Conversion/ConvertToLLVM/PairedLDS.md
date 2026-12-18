@@ -2,8 +2,10 @@
 
 ## FragmentIR read-ahead in the heuristic MyTest pipeline
 
-MyTest now interprets `--k-lds-prefetch=N` and `--k-tail-prefetch=M` as
-FragmentIR read-ahead distances. `weft-prefetch-fragment-lds` runs after
+The driver estimates the read-ahead window from loop-carried state, retained
+fragments and MMA operand widths. Use `--ablate=lds-prefetch` to disable it.
+The internal overrides `--k-lds-prefetch=N` and `--k-tail-prefetch=M` still
+set explicit distances for replaying experiments. `weft-prefetch-fragment-lds` runs after
 invariant fragment retention and before async-copy scheduling. It exposes
 small static MMA fragment loops, folds coordinates and deduplicates reads,
 then advances shared `load_frag` operations before independent `gemm_frag`
@@ -274,12 +276,12 @@ and the full `MyTest` smoke path are in
 
 ## Cross-iteration K0 prefetch with sum lifetime constraints
 
-`--cross-bn-k0=0|1` enables `PrefetchNextKPass` (default 0). It runs last,
-after V double buffering, K DMA layout, paired LDS prefetch, softmax fragment
-scheduling and QK-tail completion in `MyTest` and `LegacyLLVMExportTest`.
-`TuneAttention.py` forwards the option through `--set`/`--sweep` and records
-`cross_bn_k0_reports`. The tested combination keeps `--k-tail-prefetch=4`
-and adds `--cross-bn-k0=1`.
+In `weftc`, `--pipeline-optimize=true` (default) allows the shared-memory
+planner to prefetch the first K slice of the next iteration. LLVM preserves
+the sum anchors for accepted plans. `TuneAttention.py` accepts
+`--sweep 'pipeline-optimize=false;true'` to compare both stream optimizations.
+Only the standalone `LegacyLLVMExportTest` uses `--cross-bn-k0=1` to run
+`PrefetchNextKPass` directly on LLVM IR.
 
 The pass implements the measured `k0_sum_anchor.ll` strategy, not the optional
 address-rematerialization or delayed-issue experiments. The supplied log

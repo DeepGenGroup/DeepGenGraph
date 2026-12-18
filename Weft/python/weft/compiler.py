@@ -211,11 +211,16 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
     _validate_build(timeout, opt_level)
     if stage not in ("block_ir", "llvm"):
         raise ValueError("graphir_to_llvmir stage must be block_ir or llvm")
+    manifest = compiled.directory / "build.json"
+    saved = json.loads(manifest.read_text()) if manifest.exists() else {}
     if pipeline is None:
-        manifest = compiled.directory / "build.json"
-        pipeline = json.loads(manifest.read_text()).get("pipeline") if manifest.exists() else None
+        pipeline = saved.get("pipeline")
     config = PipelineConfig.load(pipeline)
     environment = _environment(env)
+    # Late LLVM passes can emit ISA-specific assembly. Use the target selected
+    # for this build even when lowering resumes in a different environment.
+    target = saved.get("target") or Toolchain.detect(env=env).environment()
+    environment["GPU_ARCH"] = target["GPU_ARCH"]
     environment.update(config.environment)
     compiler = _resolve_compiler(compiler, env=environment)
     if not compiler.is_file():
@@ -227,7 +232,7 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
     compiled.block_ir = compiled.llvm_ir = compiled.hsaco = None
     compiled.completed_stage = "graph_ir"
     compiled.skip_reasons.clear()
-    compiled.save(compiler=str(compiler), pipeline=config.to_dict(), opt_level=opt_level,
+    compiled.save(compiler=str(compiler), pipeline=config.to_dict(), target=target, opt_level=opt_level,
                   backend_flags=config.flags(opt_level))
     block = compiled.directory / "kernel.block.mlir"
     block.unlink(missing_ok=True)
@@ -314,7 +319,10 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
         raise ValueError("llvmir_to_binary requires a completed LLVM stage")
     _check_artifact(compiled.llvm_ir)
     codegen = _resolve_codegen(codegen, env=env)
-    toolchain = toolchain or Toolchain.detect(env=env)
+    if toolchain is None:
+        manifest = compiled.directory / "build.json"
+        saved = json.loads(manifest.read_text()) if manifest.exists() else {}
+        toolchain = Toolchain.detect(gpu_arch=saved.get("target", {}).get("GPU_ARCH"), env=env)
     environment = _environment(env)
     environment.update(toolchain.environment())
     compiled.hsaco, compiled.completed_stage = None, "llvm"

@@ -11,6 +11,8 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "Analysis/HardwareSpecification.h"
+#include "Analysis/SchedulingBudget.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -28,9 +30,14 @@ bool identity(Instruction *i, StringRef constraint) {
 // The producer localizes DMA offset arithmetic by inserting tied identity
 // calls. Keep the last identity for a cheap immediate OR and for the second
 // LDS bank. Let LICM share the more expensive paths, including K read bases.
-unsigned shareAddresses(Loop &loop) {
+unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads) {
   auto *pre = loop.getLoopPreheader();
   if (!pre) return 0;
+  // The late IR no longer has retained_words. Count the actual loop-carried
+  // payloads and distinct invariant MMA inputs still live across the backedge.
+  SmallPtrSet<Value *, 32> persistent;
+  for (auto &phi : loop.getHeader()->phis()) persistent.insert(&phi);
+  const bool dma64 = hw.dataCopyInfo.getDMATransfer(8);
   SmallPtrSet<CallInst *, 32> remove;
   SmallPtrSet<Value *, 32> seen;
   auto visit = [&](auto &self, Value *v) -> void {
@@ -46,7 +53,13 @@ unsigned shareAddresses(Loop &loop) {
   };
   for (auto *bb : loop.blocks()) {
     for (auto &i : *bb) {
-      if (ir::dmaBytesPerLane(&i) == 8) {
+      if (auto *a = ir::getInlineAsm(&i); a &&
+          mlir::weft::isRegisterMMA(a->getAsmString(), a->getConstraintString())) {
+        for (auto &arg : cast<CallInst>(i).args())
+          if (!isa<Constant>(arg.get()) && loop.isLoopInvariant(arg.get()))
+            persistent.insert(arg.get());
+      }
+      if (dma64 && ir::dmaBytesPerLane(&i) == 8) {
         Value *offset = cast<CallInst>(i).getArgOperand(1);
         Value *step;
         if (match(offset, m_Or(m_Value(step), m_ConstantInt()))) {
@@ -54,26 +67,39 @@ unsigned shareAddresses(Loop &loop) {
           if (anchor && identity(anchor, "=v,0,i")) offset = anchor->getArgOperand(0);
         }
         visit(visit, offset);
-      } else if (ir::isCallTo(&i, ir::MatrixReadM32x16)) {
+      } else if (matrixReads && ir::isCallTo(&i, ir::MatrixReadM32x16)) {
         auto *gep = dyn_cast<GetElementPtrInst>(cast<CallInst>(i).getArgOperand(0));
         if (gep && isa<GlobalVariable>(gep->getPointerOperand()) && gep->getNumIndices() == 1)
           visit(visit, gep->getOperand(1));
       }
     }
   }
+  SmallVector<Instruction *> hoist;
+  for (auto &i : *loop.getHeader()) {
+    if (!identity(&i, "=v,0")) continue;
+    auto *id = dyn_cast<Instruction>(cast<CallInst>(i).getArgOperand(0));
+    if (ir::isCallTo(id, "llvm.amdgcn.workitem.id.x") && loop.isLoopInvariant(id))
+      hoist.push_back(&i);
+  }
+  // Charge each unlocked i32 address one additional word before allowing
+  // LICM to share its computation. Keep the original localization as a unit
+  // when the state budget is exhausted.
+  uint64_t count = remove.size() + hoist.size();
+  if (!count) return 0;
+  const auto &layout = pre->getModule()->getDataLayout();
+  uint64_t words = count;
+  for (Value *v : persistent) {
+    if (!v->getType()->isSized()) return 0;
+    auto bits = layout.getTypeSizeInBits(v->getType());
+    if (bits.isScalable()) return 0;
+    words += llvm::divideCeil(bits.getFixedValue(), uint64_t(32));
+    if (words > mlir::weft::scheduling::StateWords) return 0;
+  }
   for (auto *call : remove) {
     call->replaceAllUsesWith(call->getArgOperand(0));
     call->eraseFromParent();
   }
-  unsigned count = remove.size();
-  for (auto &i : make_early_inc_range(*loop.getHeader())) {
-    if (!identity(&i, "=v,0")) continue;
-    auto *id = dyn_cast<Instruction>(cast<CallInst>(i).getArgOperand(0));
-    if (ir::isCallTo(id, "llvm.amdgcn.workitem.id.x") && loop.isLoopInvariant(id)) {
-      i.moveBefore(pre->getTerminator()->getIterator());
-      ++count;
-    }
-  }
+  for (auto *i : hoist) i->moveBefore(pre->getTerminator()->getIterator());
   return count;
 }
 
@@ -205,82 +231,6 @@ bool negInf(Value *v) {
   if (v->getType()->isVectorTy()) c = c->getSplatValue();
   auto *fp = dyn_cast_or_null<ConstantFP>(c);
   return fp && fp->isInfinity() && fp->isNegative();
-}
-
-// Trace the existing reduction through vector views, so the result is
-// independent of the chain count or the permutation of the score fragment.
-struct Row {
-  Value *scores = nullptr;
-  SmallVector<unsigned> indices;
-  unsigned seeds = 0;
-
-  bool collect(Value *v, unsigned lane, unsigned depth = 0) {
-    if (depth > 64 || indices.size() + seeds > 32) return false;
-    if (negInf(v)) { ++seeds; return true; }
-    if (maxnum(v)) {
-      auto *c = cast<CallInst>(v);
-      return collect(c->getArgOperand(0), lane, depth+1) &&
-             collect(c->getArgOperand(1), lane, depth+1);
-    }
-    if (auto *i = dyn_cast<InsertElementInst>(v)) {
-      auto *idx = dyn_cast<ConstantInt>(i->getOperand(2));
-      if (!idx) return false;
-      return idx->equalsInt(lane) ? collect(i->getOperand(1), 0, depth+1)
-                                  : collect(i->getOperand(0), lane, depth+1);
-    }
-    if (auto *e = dyn_cast<ExtractElementInst>(v)) {
-      auto *idx = dyn_cast<ConstantInt>(e->getIndexOperand());
-      return idx && idx->getLimitedValue() < 64 &&
-             collect(e->getVectorOperand(), idx->getZExtValue(), depth+1);
-    }
-    if (auto *s = dyn_cast<ShuffleVectorInst>(v)) {
-      int idx = s->getMaskValue(lane);
-      auto *ty = dyn_cast<FixedVectorType>(s->getOperand(0)->getType());
-      if (!ty || idx < 0) return false;
-      unsigned width = ty->getNumElements();
-      return collect(s->getOperand(idx / width), idx % width, depth+1);
-    }
-    if (v->getType() != FixedVectorType::get(Type::getFloatTy(v->getContext()), 64) ||
-        (scores && scores != v)) return false;
-    scores = v;
-    indices.push_back(lane);
-    return true;
-  }
-
-  Value *build(IRBuilder<> &b) {
-    SmallVector<Value *> level;
-    llvm::sort(indices);
-    for (auto idx : indices)
-      level.push_back(b.CreateExtractElement(scores, b.getInt64(idx)));
-    level.push_back(ConstantFP::getInfinity(b.getFloatTy(), true));
-    auto peak = [&](Value *x, Value *y) {
-      return b.CreateBinaryIntrinsic(Intrinsic::maxnum, x, y);
-    };
-    // 33 -> 11 -> 5 -> 3 -> 1. Keep the original -inf seed for NaNs.
-    while (level.size() > 1) {
-      SmallVector<Value *> next;
-      unsigned k = 0;
-      for (; k+2 < level.size(); k+=3)
-        next.push_back(peak(peak(level[k], level[k+1]), level[k+2]));
-      next.append(level.begin()+k, level.end());
-      level.swap(next);
-    }
-    return level.front();
-  }
-};
-
-bool buildTree(Instruction *local) {
-  Row rows[2];
-  for (unsigned j : {0u, 1u})
-    if (!rows[j].collect(local, j) || rows[j].indices.size() != 32 ||
-        rows[j].seeds != 1) return false;
-  IRBuilder<> b(local);
-  auto *first = b.CreateInsertElement(PoisonValue::get(local->getType()),
-                                      rows[0].build(b), b.getInt64(0));
-  auto *result = b.CreateInsertElement(first, rows[1].build(b), b.getInt64(1), "row.max");
-  local->replaceAllUsesWith(result);
-  RecursivelyDeleteTriviallyDeadInstructions(local);
-  return true;
 }
 
 // Recognize the wave64 butterfly emitted by the lane shuffle lowering.
@@ -574,10 +524,17 @@ bool foldMaskImmediates(ICmpInst &cmp) {
   return true;
 }
 
-bool isWave64Attention(const Function &f) {
+bool isWave64Kernel(const Function &f) {
+  StringRef features = f.getFnAttribute("target-features").getValueAsString();
   return f.getCallingConv() == CallingConv::AMDGPU_KERNEL &&
-         !f.hasFnAttribute(Attribute::StrictFP) && f.hasFnAttribute("weft.softmax_fragments") &&
-         !f.getFnAttribute("target-features").getValueAsString().contains("+wavefrontsize32");
+         !f.hasFnAttribute(Attribute::StrictFP) && !f.hasFnAttribute(Attribute::OptimizeNone) &&
+         !features.contains("+wavefrontsize32") && !features.contains("-wavefrontsize64");
+}
+
+bool matchesTarget(const Function &f, const HWSpecification &hw) {
+  StringRef cpu = f.getFnAttribute("target-cpu").getValueAsString();
+  return hw.getWarpsize() == 64 && !hw.getLLVMArch().empty() &&
+         (cpu.empty() || hw.getLLVMArch() == cpu);
 }
 
 struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
@@ -585,9 +542,18 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
   explicit AttentionLoopPass(AttentionLoopOptions opts) : options(opts) {}
 
   PreservedAnalyses run(Function &f, FunctionAnalysisManager &am) {
-    if (!isWave64Attention(f) || f.hasFnAttribute("weft.attention_loop"))
+    if (!isWave64Kernel(f) || !f.hasFnAttribute("weft.softmax_fragments") ||
+        f.hasFnAttribute("weft.attention_loop"))
       return PreservedAnalyses::all();
-    unsigned addr = 0, init = 0, tree = 0, lazy = 0, pv = 0;
+    using mlir::weft::WeftDType;
+    const auto *hw = options.hardware;
+    if (hw && !matchesTarget(f, *hw)) hw = nullptr;
+    const bool matrixReads = hw && hw->supportsMatrixLoad(32, 16, WeftDType::f16);
+    const bool mma = hw && hw->supportsMMA(16, 16, 16, WeftDType::f16, WeftDType::f32);
+    const bool mov64 = mma && hw->supportsVMovB64() && !options.disableAccInitMov64;
+    const bool interleave = mma && matrixReads && !options.disablePVPackInterleave &&
+        f.getFnAttribute("weft.softmax_fragments").getValueAsString() == "fragment";
+    unsigned addr = 0, init = 0, lazy = 0, pv = 0;
     for (auto *loop : am.getResult<LoopAnalysis>(f).getLoopsInPreorder()) {
       if (!loop->isInnermost()) continue;
       Instruction *local = nullptr, *peak = nullptr;
@@ -603,17 +569,17 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
       // Strip eligible address identities before matching the V read window.
       // With unpermuted V (layout 3.4), these can occur between matrix reads
       // and would otherwise look like unrelated side effects to the scheduler.
-      if (options.selectiveAddressHoist) addr += shareAddresses(*loop);
-      if (options.interleavePVPacks && f.getFnAttribute("weft.softmax_fragments").getValueAsString() == "fragment")
+      if (hw && !options.disableAddressHoist && f.hasFnAttribute(ir::RegisterLifetimesMarker))
+        addr += shareAddresses(*loop, *hw, matrixReads);
+      if (interleave)
         for (auto *bb : loop->blocks()) pv += interleavePVPacks(*bb);
-      if (options.qkInitMov64) init += initializeQK(*loop);
+      if (mov64) init += initializeQK(*loop);
       if (options.deferLaneMax) lazy += delayMax(*loop, local, peak);
-      if (options.localReduceTree == 3) tree += buildTree(local);
     }
     errs() << "Attention loop: " << f.getName() << ": addresses=" << addr
-           << " qk-init=" << init << " max-tree=" << tree
+           << " qk-init=" << init
            << " defer-max=" << lazy << " pv-packs=" << pv << '\n';
-    if (!(addr || init || tree || lazy || pv)) return PreservedAnalyses::all();
+    if (!(addr || init || lazy || pv)) return PreservedAnalyses::all();
     f.addFnAttr("weft.attention_loop", "v1");
     return PreservedAnalyses::none();
   }
@@ -632,10 +598,14 @@ bool mlir::weft::optimizeAttentionLoops(llvm::Module &module, AttentionLoopOptio
   return changed;
 }
 
-bool mlir::weft::foldRelativeMaskImmediates(llvm::Module &module) {
+bool mlir::weft::foldRelativeMaskImmediates(llvm::Module &module,
+                                            const HWSpecification &hardware) {
+  if (!hardware.supportsInlineMaskOffsets()) return false;
   unsigned masks = 0;
   for (auto &f : module) {
-    if (f.isDeclaration() || !isWave64Attention(f)) continue;
+    // The clipped bounds and column map are proven from SSA, independently
+    // of whether the optional softmax fragment scheduler ran.
+    if (f.isDeclaration() || !isWave64Kernel(f) || !matchesTarget(f, hardware)) continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
     for (auto *loop : loops.getLoopsInPreorder()) {

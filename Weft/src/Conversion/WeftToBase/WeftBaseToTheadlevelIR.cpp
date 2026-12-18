@@ -88,6 +88,7 @@
 #include "SharedBufferAliases.h"
 #include "WmmaLayoutConversion.h"
 #include "CausalMaskLowering.h"
+#include "Conversion/MaskAddBypass.h"
 #include "Dialect/Weft/IR/WeftAttributes.h"
 #include "Dialect/Weft/IR/WeftEnums.h"
 #include "Dialect/Weft/Utils/Utils.h"
@@ -2894,7 +2895,11 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
       auto triangle = causal_mask::match(body);
       auto clear = triangle ? triangle->clear.getDefiningOp<arith::ConstantOp>()
                             : arith::ConstantOp{};
-      if (clear) {
+      auto uniform = [](Value v) {
+        return getControlUniformity(v) == ControlUniformity::Workgroup;
+      };
+      if (clear && llvm::all_of(starts, uniform) &&
+          (!triangle->runtimeOffset || uniform(triangle->runtimeOffset))) {
         complete = causal_mask::buildClearTileCondition(
             rewriter, loc, resultTy, starts, *triangle);
         if (complete)
@@ -4698,6 +4703,7 @@ class ConvertWeftBaseToThreadLevelIR
   using Base::uniformMasks;
   using Base::fuseMaskAdd;
   using Base::causalMask;
+  using Base::ignoreMaskSignedZeros;
   using Base::wmmaShuffle;
   using Base::wmmaLayout;
   using Base::getOperation;
@@ -4782,8 +4788,8 @@ public:
     // 函数结束时自动恢复 emitTypedFragments。
     llvm::SaveAndRestore<bool> mode(emitTypedFragments, Typed);
     func::FuncOp kernel = getOperation();
-    if (causalMask != "off" && causalMask != "i32" && causalMask != "finite") {
-      kernel.emitError("causal-mask must be off, i32, or finite");
+    if (causalMask != "auto" && causalMask != "off" && causalMask != "i32" && causalMask != "finite") {
+      kernel.emitError("causal-mask must be auto, off, i32, or finite");
       return signalPassFailure();
     }
     if (!kernel->hasAttr("thread_num"))
@@ -4906,7 +4912,15 @@ public:
     });
     RewritePatternSet patterns(context);
     patterns.add<BlockTileIfTiling, SoftmaxRebaseRequiredTiling>(context);
-    patterns.add<MaskOpTiling>(context, uniformMasks, fuseMaskAdd, causalMask);
+    // Resolve per function before serializing fragments. Approximate arithmetic
+    // alone cannot rule out NaN or +inf in a score hidden by the mask.
+    StringRef maskMode = causalMask.getValue();
+    if (maskMode == "auto") {
+      bool finite = ignoreMaskSignedZeros && kernel->hasAttrOfType<UnitAttr>("weft.finite_scores") &&
+                    !mask_add_bypass::isProtected(kernel);
+      maskMode = finite ? "finite" : "i32";
+    }
+    patterns.add<MaskOpTiling>(context, uniformMasks, fuseMaskAdd, maskMode);
     patterns.add<ReadMatrixFromShmOpTiling, GemmOpTiling, Exp2OpTiling, CastOpTiling, FillOpTiling,
         ZeroOpTiling, AllocBufferOpTiling, CopyOpTiling, CopyToRegOpTiling,
         ReduceOpTiling, BlockOpTiling, ConvertLayoutOpTiling>(context);

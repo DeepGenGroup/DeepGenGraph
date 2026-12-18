@@ -11,8 +11,11 @@ class BlockMaskAddBypassPass
     : public PassWrapper<BlockMaskAddBypassPass, OperationPass<func::FuncOp>> {
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BlockMaskAddBypassPass)
-  BlockMaskAddBypassPass() = default;
-  BlockMaskAddBypassPass(const BlockMaskAddBypassPass &other) : PassWrapper(other) {}
+  explicit BlockMaskAddBypassPass(bool requireFiniteScores = false)
+      : requireFiniteScores(requireFiniteScores) {}
+  BlockMaskAddBypassPass(const BlockMaskAddBypassPass &other)
+      : PassWrapper(other), requireFiniteScores(other.requireFiniteScores) {}
+  bool requireFiniteScores;
   Option<std::string> mode{*this, "mode", llvm::cl::init("approx"),
       llvm::cl::desc("off or approx; permits signed-zero differences in mask additions")};
   StringRef getArgument() const final { return "weft-block-mask-add-bypass"; }
@@ -29,6 +32,7 @@ public:
       return signalPassFailure();
     }
     if (mode == "off" || mask_add_bypass::isProtected(function)) return;
+    if (requireFiniteScores && !function->hasAttrOfType<UnitAttr>("weft.finite_scores")) return;
     SmallVector<MaskOp> masks;
     function.walk([&](MaskOp mask) { masks.push_back(mask); });
     unsigned groups = 0;
@@ -113,7 +117,7 @@ public:
   }
 };
 } // namespace
-std::unique_ptr<Pass> createBlockMaskAddBypassPass() {
-  return std::make_unique<BlockMaskAddBypassPass>();
+std::unique_ptr<Pass> createBlockMaskAddBypassPass(bool requireFiniteScores) {
+  return std::make_unique<BlockMaskAddBypassPass>(requireFiniteScores);
 }
 } // namespace mlir::weft

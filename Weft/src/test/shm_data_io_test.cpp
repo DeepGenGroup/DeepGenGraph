@@ -38,6 +38,21 @@ int main() {
         "hardware queries are keyed by target");
   check(hw == GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, &ctx),
         "hardware descriptor lifetime is stable");
+  check(hw->getLLVMArch() == "gfx936" && hw->supportsVMovB64(),
+        "BW1000 supports v_mov_b64 on gfx936");
+  check(hw->supportsInlineMaskOffsets(), "BW1000 supports inline i32 mask offsets");
+  check(hw->supportsMatrixLoad(32, 16, WeftDType::f16) &&
+        !hw->supportsMatrixLoad(32, 16, WeftDType::f32) &&
+        hw->supportsMMA(16, 16, 16, WeftDType::f16, WeftDType::f32) &&
+        !hw->supportsMMA(16, 16, 16, WeftDType::f32, WeftDType::f32),
+        "BW1000 matrix load and MMA capabilities match the instruction tables");
+  auto *unknown = GetHWSpecification(HW_KIND_DCU, "unknown", &ctx);
+  for (const auto *other : {nv, unknown})
+    check(other->getLLVMArch().empty() && !other->supportsVMovB64() &&
+          !other->supportsInlineMaskOffsets() &&
+          !other->supportsMatrixLoad(32, 16, WeftDType::f16) &&
+          !other->supportsMMA(16, 16, 16, WeftDType::f16, WeftDType::f32),
+          "do not inherit BW1000 instructions on other targets");
   check(hw->dataCopyInfo.bankcount == 32 && hw->dataCopyInfo.supportAsyncCopy,
         "bank count is an integer and DMA is supported");
   check(hw->dataCopyInfo.getDMATransfer(16) &&

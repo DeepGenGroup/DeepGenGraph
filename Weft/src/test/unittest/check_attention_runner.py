@@ -80,11 +80,11 @@ class AttentionRunnerTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         argv = commands[0]
         self.assertEqual(argv[10:13], ["approx", "256", "4,1"])
-        required = ["--pv-interleave=4", "--v-double-buffer=1", "--k-dma=64-swizzle",
+        required = ["--pv-interleave=4", "--pipeline-optimize=1", "--k-dma=64-swizzle",
                     "--retain-fragment-words=32",
                     "--k-lds-prefetch=8", "--softmax-fragments=pv",
-                    "--k-tail-prefetch=4", "--cross-bn-k0=1",
-                    "--lazy-softmax-base=8", "--softmax-cvt-pack=rtz",
+                    "--k-tail-prefetch=4",
+                    "--lazy-softmax-base=8", "--rounding=rtz",
                     "--hoist-lds-bases=1", "--hoist-lane-shuffles=1",
                     "--dump-llvm-passes=1", "--llvm-opt=0",
                     "--workgroup-group-size=32", "--workgroup-reverse=0"]
@@ -94,7 +94,7 @@ class AttentionRunnerTests(unittest.TestCase):
 
     def test_early_wave_sweeps_override_baseline_without_changing_hsaco_o3(self):
         result = self.run_script("TuneAttention.py", "--sweep-base", "early-wave-baseline",
-            "--sweep", "lazy-softmax-base=off;8", "--sweep", "softmax-cvt-pack=off;rtz",
+            "--sweep", "lazy-softmax-base=off;8", "--sweep", "rounding=rne;rtz",
             "--sweep", "llvm-opt=0;3", "--set", "k-lds-prefetch=4",
             "--benchmark", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -104,18 +104,17 @@ class AttentionRunnerTests(unittest.TestCase):
         observed = set()
         for argv in commands:
             flags = dict(arg[2:].split("=", 1) for arg in argv if arg.startswith("--"))
-            observed.add((flags["lazy-softmax-base"], flags["softmax-cvt-pack"], flags["llvm-opt"]))
+            observed.add((flags["lazy-softmax-base"], flags["rounding"], flags["llvm-opt"]))
             self.assertEqual(flags["k-lds-prefetch"], "4")
             self.assertEqual(flags["softmax-fragments"], "pv")
-        self.assertEqual(observed, {("off", "off", "0"), ("off", "off", "3"),
-            ("off", "rtz", "0"), ("off", "rtz", "3"), ("8", "off", "0"),
-            ("8", "off", "3"), ("8", "rtz", "0"), ("8", "rtz", "3")})
+        self.assertEqual(observed, {(base, rounding, opt) for base in ("off", "8")
+                                   for rounding in ("rne", "rtz") for opt in ("0", "3")})
         self.assertEqual(result.stdout.count("GenHsaco.sh kernel.ll 3 kernel.hsaco"), 8)
 
     def test_new_options_validate_values_before_writing_outputs(self):
         for option in ("lazy-softmax-base=0", "lazy-softmax-base=15.01",
                        "lazy-softmax-base=nan", "lazy-softmax-base=inf",
-                       "softmax-fragments=bad", "softmax-cvt-pack=rne", "llvm-opt=1",
+                       "softmax-fragments=bad", "rounding=off", "llvm-opt=1",
                        "hoist-lds-bases=2", "hoist-lane-shuffles=2", "dump-llvm-passes=2"):
             for mode in ("--set", "--sweep"):
                 with self.subTest(option=option, mode=mode):
@@ -274,7 +273,7 @@ class AttentionRunnerTests(unittest.TestCase):
                 assert sys.argv[8:10] == ['256', '4,1']
                 assert '--softmax-fragments=pv' in sys.argv
                 assert '--lazy-softmax-base=8' in sys.argv
-                assert '--softmax-cvt-pack=rtz' in sys.argv
+                assert '--rounding=rtz' in sys.argv
                 assert '--llvm-opt=0' in sys.argv
                 Path(sys.argv[3]).write_text({LLVM!r})
                 """))

@@ -20,6 +20,7 @@ class AttentionExampleTests(unittest.TestCase):
             ('mha_causal_dynshape.py', 32, True, -1, -1),
             ('mha_causal_dynshape_tileD.py', 32, True, -1, -1),
             ('mha_noncausal_dynshape.py', 32, False, -1, -1),
+            ('mha_noncausal_dynshape_tileD.py', 32, False, -1, -1),
             ('gqa_attention_causal_dynshape.py', 8, True, -1, -1),
             ('swa_attention_causal_dynshape.py', 32, True, 511, 0),
         )
@@ -30,7 +31,8 @@ class AttentionExampleTests(unittest.TestCase):
                     extension.touch()
                     example = runpy.run_path(str(EXAMPLES / filename))
                     q, k, v, out, reference = (MagicMock() for _ in range(5))
-                    batch = example['B']
+                    kernel_name = Path(filename).stem.replace('_attention_causal', '')
+                    batch = 3 if stage == 'run' else 1
                     kvlen = 11
                     q.shape = (batch, 32, 129, 128)
                     k.shape = v.shape = (batch, kv_heads, kvlen, 128)
@@ -55,9 +57,9 @@ class AttentionExampleTests(unittest.TestCase):
                             '--compiler', '/external/build/bin/weftc',
                             '--codegen', '/external/tools/GenHsaco.sh']
                     if stage == 'run':
-                        argv += ['--hsaco', str(Path(directory) / 'kernel.hsaco')]
+                        argv += ['--batch', str(batch), '--hsaco', str(Path(directory) / 'kernel.hsaco')]
                     output = io.StringIO()
-                    with patch.dict(example['run'].__globals__, Attn_p2=kernel), \
+                    with patch.dict(example['run'].__globals__, {kernel_name: kernel}), \
                          patch.dict(sys.modules, torch=torch, flash_attn_2_cuda=flash), \
                          patch.dict(os.environ, FA_SO_PATH=str(extension)), \
                          patch.object(sys, 'path', sys.path[:]), redirect_stdout(output):
@@ -73,7 +75,7 @@ class AttentionExampleTests(unittest.TestCase):
                     self.assertEqual(torch.rand.call_args_list[0].args[0], (batch, 32, 129, 128))
                     self.assertEqual(torch.rand.call_args_list[1].args[0], (batch, kv_heads, kvlen, 128))
                     torch.rand_like.assert_called_once_with(k)
-                    invoke.assert_called_once_with(q, k, v, out, 129, kvlen)
+                    invoke.assert_called_once_with(q, k, v, out, 129, kvlen, batch)
                     self.assertEqual(flash.fwd.call_count, 2)
                     for call in flash.fwd.call_args_list:
                         self.assertEqual(call.args[:3], (q, k, v))
@@ -93,6 +95,26 @@ class AttentionExampleTests(unittest.TestCase):
                         self.assertIn(f'window={left + 1}', summary)
                     if 'tileD' in filename:
                         self.assertIn('split_d=4, BD=32', summary)
+
+    def test_invalid_batch_rejected_before_compile(self):
+        for path in (*EXAMPLES.glob('*dynshape*.py'), EXAMPLES / 'flash_decoding_mha_causal.py'):
+            run = runpy.run_path(str(path))['run']
+            for batch in ('0', '-1'):
+                with self.subTest(example=path.name, batch=batch), self.assertRaisesRegex(ValueError, 'batch'):
+                    run(['--stage', 'compile', '--batch', batch])
+
+    def test_flash_decoding_batch_is_shared_by_both_stages(self):
+        from weft.metadata import evaluate
+        example = runpy.run_path(str(EXAMPLES / 'flash_decoding_mha_causal.py'))
+        for name, blocks in (('FlashDecodeSplit', 2), ('FlashDecodeMerge', 1)):
+            metadata = example[name].metadata
+            for batch in (1, 3):
+                with self.subTest(kernel=name, batch=batch):
+                    dims = dict(kvLen=513, cacheCapacity=1024, batch=batch)
+                    self.assertEqual(metadata.launch_config(**dims)['gridDims'], [blocks, 32, batch])
+                    for arg in metadata.arguments:
+                        if arg.abi == 'pointer':
+                            self.assertEqual(evaluate(arg.type.shape[0], dims), batch)
 
     def test_compile_reports_requested_shapes_without_a_gpu(self):
         cases = (

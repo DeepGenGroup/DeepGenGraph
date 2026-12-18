@@ -29,11 +29,6 @@ struct PromoteGlobalToSharedAsyncPass
   PromoteGlobalToSharedAsyncPass() = default;
   PromoteGlobalToSharedAsyncPass(const PromoteGlobalToSharedAsyncPass &other)
       : PassWrapper(other) {}
-  // assumeAlignment：调用方保证的对齐字节数，0 表示按元素类型推断。
-  // 优先级（低到高）：元素大小 < 本选项 < copy 自身的 alignment 属性。
-  Option<int64_t> assumeAlignment{*this, "assume-alignment",
-      llvm::cl::desc("Caller guarantee for both tile origins in bytes; 0 infers element alignment"),
-      llvm::cl::init(0)};
   StringRef getArgument() const final { return "weft-promote-gm-to-shm-async"; }
   StringRef getDescription() const final {
     return "Represent global/shared copies with explicit buffer readiness";
@@ -42,11 +37,6 @@ struct PromoteGlobalToSharedAsyncPass
     registry.insert<weft::WeftDialect>();
   }
   void runOnOperation() final {
-    if (assumeAlignment < 0 ||
-        (assumeAlignment && !llvm::isPowerOf2_64(assumeAlignment))) {
-      getOperation().emitError("assume-alignment must be zero or a positive power of two");
-      return signalPassFailure();
-    }
     // DMA currently has no logical per-axis bounds/zero-fill contract.
     // Keep checked copies synchronous until that contract is implemented.
     if (getOperation()->hasAttr("weft.checked_global_io")) return;
@@ -86,14 +76,6 @@ struct PromoteGlobalToSharedAsyncPass
           !dst.hasStaticShape() || src.getRank() == 0 || dst.getRank() == 0 ||
           src.getElementType() != dst.getElementType())
         continue;
-      // A full validity mask does not imply DMA alignment. Keep an ordinary
-      // copy when even the minimum dword packet lacks a source guarantee.
-      int64_t alignment = std::max<int64_t>(1, src.getElementTypeBitWidth() / 8);
-      if (!llvm::isPowerOf2_64(alignment)) alignment = 1;
-      if (assumeAlignment) alignment = assumeAlignment;
-      if (auto attr = copy->getAttrOfType<IntegerAttr>("alignment"))
-        alignment = attr.getInt();
-      if (alignment < 4) continue;
       OpBuilder b(copy);
       auto loc = copy.getLoc();
       Value source = copy.getSrc(), destination = copy.getDst();
@@ -113,21 +95,33 @@ struct PromoteGlobalToSharedAsyncPass
         return c && c.getValue() == 0;
       });
       // 有切片或偏移时，用 buffer_view 显式表达，异步 op 本身不再携带 offset map。
+      weft::BufferViewOp slice;
       if (!same || (!sentinel && !zero)) {
         auto mapped = sourceSlice ? src : dst;
         if (map.getNumResults() != mapped.getRank() ||
             map.getNumInputs() != copy.getMapOperands().size())
           continue;
-        auto view = b.create<weft::BufferViewOp>(loc,
+        slice = b.create<weft::BufferViewOp>(loc,
             sourceSlice ? source : destination, copy.getMapOperands(), map, shape);
-        if (schedule.count(copy)) schedule[view] = schedule.lookup(copy);
-        if (sourceSlice) source = view.getResult();
-        else destination = view.getResult();
+        if (sourceSlice) source = slice.getResult();
+        else destination = slice.getResult();
       }
-      // Do not invent a stronger alignment than the original element access.
-      // A caller may explicitly guarantee more via the copy's alignment attr.
+      // Explicit copy proofs include both origins. Otherwise the LDS side
+      // limits the packet width. Check GM only above its static guarantee.
+      auto proof = copy->getAttrOfType<IntegerAttr>("alignment");
+      auto gm = proof ? weft::TileAlignment{proof.getInt(), proof.getInt()}
+                      : weft::tileOriginAlignment(source);
+      int64_t alignment = proof ? proof.getInt() :
+          std::min(gm.candidate, weft::tileOriginAlignment(destination).guaranteed);
+      if (alignment < 4) {
+        if (slice) slice.erase();
+        continue;
+      }
+      if (slice && schedule.count(copy)) schedule[slice] = schedule.lookup(copy);
       auto issue = b.create<weft::AsyncCopyGmToShmOp>(loc, source, destination,
                                                      alignment);
+      if (alignment > gm.guaranteed)
+        issue->setAttr("weft.guard_source_alignment", b.getUnitAttr());
       // Full-tile specialization proves dynamic row pitches at runtime. Keep
       // that proof with the transfer even when no loop is software-pipelined.
       if (Attribute strideAlignment = copy->getAttr("weft.dynamic_stride_alignment"))

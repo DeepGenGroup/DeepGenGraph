@@ -43,7 +43,6 @@
     "fuse": "0",
     "reuse": "0",
     "copy": "async",
-    "alignment": "16",
     "dma-pack": "useKPack",
     "dma-export": "asm128",
     "qk-tile": "32",
@@ -70,12 +69,10 @@
     "workgroup-reverse": "1",
     "workgroup-query-axis": "x",
     "workgroup-head-axis": "y",
-    "pv-interleave": "4",
-    "v-double-buffer": "1"
+    "pv-interleave": "4"
   },
   "environment": {
-    "WEFT_GM_TO_SHM_MODE": "async",
-    "WEFT_GM_TO_SHM_ALIGNMENT": "16"
+    "WEFT_GM_TO_SHM_MODE": "async"
   },
   "mytest_sha256": "a01901f5717d796af468f0a48ccab697f4f6de2c56c4f7b34954fe7d62074fbb",
   "mytest_arguments_after_output": [
@@ -113,14 +110,13 @@
     "--workgroup-reverse=1",
     "--workgroup-query-axis=x",
     "--workgroup-head-axis=y",
-    "--pv-interleave=4",
-    "--v-double-buffer=1"
+    "--pv-interleave=4"
   ],
   "fingerprint": "e83f7f99f3131a8ec18cd2801535a989744d4e590f05f3effdb50f7d17cdbc7c",
   "base_sha256": "6b18026e6692934857603273672934dd30ff3a2a02de59dc58c8433acb03df0d",
   "identity_replay_exact": true,
   "final_llvm_identity_replay_exact": true,
-  "note": "schedule.json records the current compiler's original Base order with this config. Historical winners include later fragment/LLVM transformations and are not reproduced solely by this Base schedule. No new GPU timing is claimed. IR names and fingerprints were migrated to Weft; compiler and measurement hashes retain their historical values.",
+  "note": "schedule.json records the current compiler's original Base order with this config. Historical winners include later fragment/LLVM transformations and are not reproduced solely by this Base schedule. No new GPU timing is claimed. IR names and fingerprints were migrated to Weft; compiler and measurement hashes retain their historical values. Obsolete alignment and stream-planning flags were omitted from the recorded arguments during migration. CP-SAT owns scheduling.",
   "historical_late_schedule": {
     "v_read_mmac_ordinals": [
       128,

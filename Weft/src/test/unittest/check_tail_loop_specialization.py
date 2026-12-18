@@ -209,7 +209,7 @@ def main():
     source = re.sub(r'(gpu.block_id x \{range = )32', r'\g<1>3', source)
     options = ['--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true', PEEL,
                '--weft-specialize-block-io=bypass-zero-score-add=true',
-               '--weft-promote-gm-to-shm-async=assume-alignment=16', '--weft-prepare-pipeline']
+               '--weft-promote-gm-to-shm-async', '--weft-prepare-pipeline']
     prepared, _ = run(source, *options)
     hoisted, log = run(prepared, HOIST)
     assert '4 guarded tiles retained' in log, log
@@ -231,11 +231,11 @@ def integration(source):
                '--wmma-layout=3.3', '--math=approx', '--threads=256', '--block-warps=4,1',
                '--register-lifetimes=1', '--uniform-masks=1', '--prefetch-packets=1', '--fuse-mask-add=0',
                '--dma-pack=useKPack', '--dma-export=asm128', '--qk-tile=32', '--vo-tile=32',
-               '--retain-fragment-words=32', '--pv-interleave=4', '--v-double-buffer=1',
+               '--retain-fragment-words=32', '--pv-interleave=4', '--pipeline-optimize=1',
                '--k-dma=64-swizzle', '--k-dma-arg=1', '--k-lds-prefetch=8', '--k-tail-prefetch=4',
-               '--cross-bn-k0=1', '--lazy-softmax-base=8', '--softmax-fragments=pv',
+               '--lazy-softmax-base=8', '--softmax-fragments=pv',
                '--mask-add-bypass=approx', '--defer-lane-sum=approx', '--local-reduce=approx',
-               '--swizzle-q=off', '--swizzle-k=8:6', '--swizzle-v=off', '--softmax-cvt-pack=rtz',
+               '--swizzle-q=off', '--swizzle-k=8:6', '--swizzle-v=off', '--rounding=rtz',
                '--workgroup-group-size=32', '--workgroup-query-axis=x', '--workgroup-head-axis=y',
                '--llvm-opt=3']
     with tempfile.TemporaryDirectory(prefix='tail-loop-numerics-') as tmp:
@@ -245,7 +245,7 @@ def integration(source):
         with log.open('w') as stream:
             result = subprocess.run([str(ROOT / 'Weft/build/bin/weftc'), f'--input={inp}',
                 f'--output={out}', *options], stdout=stream, stderr=subprocess.STDOUT, timeout=300,
-                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async', 'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
+                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async'})
         diagnostic = log.read_text()
         assert result.returncode == 0, diagnostic[-12000:]
         for marker in ['Masked loop tails: 1 iterations peeled', 'Invariant block inputs: 4 guarded tiles retained',

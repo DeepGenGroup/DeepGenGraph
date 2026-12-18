@@ -238,7 +238,7 @@ The current scheduler supports 2 slots and 2–32 slices with one eligible
 async GEMM right operand per slice. It checks source, wait, reader and LDS
 lifetimes for each group. Unsupported streams keep ordinary scheduling.
 Omit the hint to use the existing automatic stream selection. The backend
-option `v-double-buffer` controls stream planning. The outer KV loop in
+option `pipeline-optimize` enables stream planning by default. The outer KV loop in
 this example carries `acc`, `l` and `m` and omits `num_stages`, so it can
 prefetch the next K0 without duplicating every K and V allocation.
 
@@ -457,16 +457,7 @@ It lists backend options and two `WEFT_*` environment settings. For a minimal
 configuration using legacy copies, start with the following JSON.
 
 ```json
-{
-  "options": {
-    "pipeline": 0,
-    "reorder": 1,
-    "pack-shared": 1,
-    "wmma-layout": "3.3",
-    "math": "approx"
-  },
-  "environment": {"WEFT_GM_TO_SHM_MODE": "legacy"}
-}
+{"options": {"math": "approx"}}
 ```
 
 Pass `--pipeline /path/to/pipeline.json` to override it. `options` maps backend
@@ -477,14 +468,53 @@ variables; target/toolchain settings have separate arguments. The generic
 compiler defaults to strict math, while this attention preset uses approximate
 math. A supplied options object overlays compiler defaults.
 
+With `math="approx"`, Python sets omitted `mask-add-bypass`, `local-reduce`
+and `defer-lane-sum` modes to `"approx"`. Explicit values take priority.
+Use `"off"` to disable any of them individually. Direct invocations of
+`weftc` still default all three to `"off"`. For switches, JSON `true` and
+`false` become `1` and `0` on the command line. Numeric budgets and widths
+remain integers. The causal preset takes both tile sizes from the DSL's
+`attention_tiles=(32, 32)`.
+
+The causal examples declare `@kernel_global(finite_scores=True)`. This emits
+the unit attribute `weft.finite_scores` and promises that scores before causal
+mask addition are finite, including masked positions. Leave it unset if NaNs
+or infinities are possible. With `math="approx"`, the tiling pass may use
+this contract to select the score or negative infinity directly. Otherwise
+automatic lowering retains the addition and only narrows proven coordinates.
+The contract does not enable global fast-math flags.
+
 ### Full attention pipeline options
 
 The inventory follows `src/main.cpp`, its delegated option parsers in
 `src/Conversion/ConvertToLLVM`, and the workgroup/swizzle pass definitions.
 These are the CLI options exposed by **weftc**, not every internal MLIR pass
-option. Most added entries explicitly preserve the compiler's defaults or
-leave optional optimizations disabled. The workgroup axes use `x` for query
-and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
+option. The causal preset omits most defaults. The compiler infers the query and head
+axes from the Q tile origins, tensor shape and launch grid. It skips workgroup
+reordering if it cannot establish a consistent mapping. Existing explicit
+axis overrides still take precedence.
+
+The scheduler chooses a two- or four-way interleave for independent MMA
+chains with ready matrix operands when the register budget permits it.
+With `math="approx"`, the compiler can delay rebasing a fully matched online
+normalization recurrence. At LLVM O3 it independently rebuilds long, seeded
+FP32 min/max reductions over vector elements. Explicit CP-SAT schedules
+disable these automatic rewrites.
+
+For triangular masks, the compiler tests whether the whole workgroup can
+skip elementwise comparisons on a clear tile. Strict math retains the
+floating-point addition. With approximate math and LLVM O3, the compiler
+also tries to move the cross-lane maximum into the rebase branch when
+local maxima yield the same wave vote and empty-row state.
+
+For approximate attention with LLVM O3, the late LLVM pass
+uses the selected GPU architecture and loop dataflow to choose address reuse,
+64-bit accumulator initialization, overlap of P packing with PV operations,
+and relative mask comparisons with inline constants. The last transformation
+checks the clipped row bounds and column mapping independently of the
+`softmax-fragments` schedule.
+The current hardware model enables these candidates on BW1000 (`gfx936`).
+The target recorded in `build.json` also applies when resuming compilation.
 
 | Options | Values / meaning |
 | --- | --- |
@@ -493,8 +523,8 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `wmma-layout` | `3.1/shared`, `3.2/shuffle`, `3.3/b-permute`, `3.4/inner-inst-b-permute`. |
 | `math` | `strict`, `mmac`, `mmac-exp2`, `mmac-recip`, `approx`. |
 | `qk-tile`, `vo-tile` | Nonnegative; `0` uses automatic selection, including DSL attention tile hints. Hardware/lowering restrictions still apply. |
-| `register-lifetimes`, `uniform-masks`, `prefetch-packets`, `fuse-mask-add` | `0/1`: lifetime optimization, full-tile mask simplification, packet prefetching, and mask/add fusion. |
-| `lds-reuse-words`, `retain-fragment-words` | Nonnegative word budgets; `0` disables the corresponding reuse/retention optimization. |
+| `register-lifetimes`, `fuse-mask-add` | `0/1` for lifetime optimization and mask/add fusion. |
+| `lds-reuse-words` | Nonnegative word budget for LDS reuse. Zero disables this optimization. |
 | `dma-pack` | `legacy`, `useKPack`, `noKPack`; non-legacy modes require async copies. |
 | `dma-export` | `split32`, `hcu128`, `asm128`; target/toolchain support differs. |
 | `shared-copy-constraints` | Empty disables; otherwise `arg:bytes[:src:dst],...`. |
@@ -503,16 +533,16 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `swizzle-q-arg`, `swizzle-k-arg`, `swizzle-v-arg` | `-1` uses DSL role metadata; nonnegative values explicitly select the buffer argument. |
 | `auto-pipeline-slots` | Nonnegative; `0` uses loop annotations. |
 | `auto-pipeline-distance` | `-1` uses hints; `0` only versions buffers; positive values specify distance. |
-| `v-double-buffer`, `cross-bn-k0` | `0/1`: V double buffering and cross-iteration K prefetch preparation. |
-| `k-lds-prefetch`, `k-tail-prefetch` | `0..8`: shared-memory prefetch distances. |
-| `qk-interleave`, `pv-interleave` | `0/1/2/4`: disabled, guarded serial, or interleaved MMA chains. |
+| `pipeline-optimize` | Defaults to `true`. Try matrix-copy double buffering and cross-iteration prefetch independently. Use `false` to disable both while retaining dynamic loop hints. |
+| `ablate` | Disable one automatic optimization with `global-prefetch`, `fragment-retention`, `lds-prefetch`, `address-hoist`, `acc-init-mov64`, `pv-pack-interleave`, `causal-mask` or `relative-mask-immediates`. These are independent of `pipeline-optimize`. |
+| `qk-interleave` | `0/1/2/4`: disabled, guarded serial, or interleaved MMA chains. |
 | `qk-guard-group`, `pv-guard-group` | `-1..32`; defaults are `2` and `-1`. |
 | `qk-prefetch-words` | Nonnegative per-thread budget; default `32`. |
-| `causal-mask` | `off/i32/finite`; `finite` assumes finite scores and ignores signed-zero distinctions. |
+| `causal-mask` | Defaults to `auto`. Compatibility overrides are `off/i32/finite`. Explicit `finite` assumes finite scores and ignores signed-zero distinctions. |
+| `relative-mask-immediates` | Automatic on supported targets. Legacy `0` disables the transform and `1` keeps the target and IR checks. |
 | `mask-add-bypass` | `off/approx`; `approx` requires `math=approx`. |
 | `softmax-fragments` | `off/fragment/pv`. |
-| `lazy-softmax-base` | `off` or a threshold in `(0,15]`; encode fractional thresholds as strings, e.g. `"8.0"`. |
-| `softmax-cvt-pack` | `off/rtz`; `rtz` changes rounding. |
+| `rounding` | `rne` (default) rounds to nearest, ties to even. With `math=approx` or `math=mmac-exp2`, `rtz` rounds eligible FP32 softmax weights toward zero when packing them into FP16. |
 | `local-reduce` | `off/legal/approx`; `approx` requires `math=approx`. |
 | `local-reduce-chains`, `local-reduce-min-inputs` | Chains `2..16`; minimum inputs must be at least twice the chains and at most `2048`. |
 | `local-reduce-ops` | `all` or a comma-separated subset of `add,mul,and,or,xor,min,max`. |
@@ -520,7 +550,7 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `defer-lane-sum-wave-size` | `0` leaves the contract to the driver; enabled weftc lowering requires wave64, so an explicit value must be `64`. |
 | `workgroup-group-size` | `0` disables; positive values group query tiles by head. |
 | `workgroup-reverse` | String `"false"/"true"`; reverses query order when grouping is enabled. |
-| `workgroup-query-axis`, `workgroup-head-axis` | Distinct `x/y/z`; this example uses `x/y`. |
+| `workgroup-flatten-batch` | Group batch and head together for a query/head/batch grid in `x/y/z` order. Defaults to false. |
 | `hoist-lds-bases`, `hoist-lane-shuffles` | Both default to `1`. Set either to `0` to disable that hoist. |
 | `simplify-loop-control` | `0/1`; default `1`. Local duplicate waits and barriers are always coalesced. |
 | `llvm-cleanup` | `both/early/late/none`; strict math skips cleanup. |
@@ -532,7 +562,10 @@ and `y` for head to match this Python DSL (the backend defaults are `y`/`x`).
 | `dump-weft-passes` | Set to `1` to log MLIR after each Weft pass in `block-to-llvm.log`. Defaults to `0`. |
 | `analyze-register-pressure`, `dump-llvm-passes` | `0/1` diagnostic switches. Both default to `0`. |
 | `WEFT_GM_TO_SHM_MODE` | Environment string: `legacy/async/sync/hybrid`. |
-| `WEFT_GM_TO_SHM_ALIGNMENT` | Environment string: `"0"` infers element alignment, or a positive power of two representing a caller alignment guarantee. |
+
+The compiler infers DMA alignment per tile from shared allocation alignment,
+strides and view offsets. For external pointers without a proof, the kernel
+checks the tile address and falls back to ordinary copies on misalignment.
 
 ThreadIR always simplifies affine divisions and remainders proven by loop
 bounds. Outside CP-SAT, the thread-compute group removes a trailing barrier
@@ -745,9 +778,14 @@ Kernel source must be available in a Python file for `inspect.getsourcelines`.
 
 ## Types and binding
 
-- `fr.global_mem(shape, dtype, strides=..., role=...)` and `fr.shm[shape, dtype]`
+- `fr.global_mem(shape, dtype, strides=..., role=..., alignment=...)` and `fr.shm[shape, dtype]`
   describe buffers, represented by space-1/3 strided memrefs. Rank is at least
   two; shapes may contain named `fr.dim("N")` symbols and integer expressions.
+- Optional `alignment` promises the byte alignment of the actual argument
+  pointer. Use a positive power of two. The Python launcher checks
+  `tensor.data_ptr()`, including the storage offset, and rejects a mismatch.
+  Direct HSACO callers must honor the same contract. Omitting the argument
+  keeps automatic checks. Shared allocations use `alloc_buffer(..., alignment=...)`.
 - Each named dimension binds to a same-named `fr.index` parameter. It remains
   runtime data, not a specialization constant. Symbolic stride formulas are
   retained in `weftgraph.buffer_bindings`; `weftgraph.dim_args` records their
@@ -761,6 +799,12 @@ Kernel source must be available in a Python file for `inspect.getsourcelines`.
 - `launch_config` evaluates grid expressions and checks positive runtime sizes.
   It is not a runtime launcher and does not inspect actual allocations or
   enforce physical strides against device buffers.
+
+For example, `A = fr.global_mem((M, K), fr.f16, strides=(K, 1), alignment=16)`
+lets the dynamic GEMM skip the check on A's pointer. Each FP16 row spans
+`2 * K` bytes, so the 16-byte DMA path still checks that K is divisible by 8.
+B's pointer and N stride are independent. Copy offsets, tile bounds and
+tails retain their own checks.
 
 ## Supported syntax and operations
 

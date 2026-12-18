@@ -5,6 +5,13 @@
 
 namespace mlir::weft {
 class CopyOp;
+// The GM candidate may require a runtime pointer check. LDS must always
+// provide an unconditional guarantee from its allocation and view offsets.
+struct TileAlignment {
+  int64_t candidate;
+  int64_t guaranteed;
+};
+TileAlignment tileOriginAlignment(Value tile);
 // Prove both logical validity and physical global bounds for a complete tile,
 // for reads or writes (including copy offsets and nested buffer views).
 // Unknown/partial masks must retain synchronous checked-copy lowering.

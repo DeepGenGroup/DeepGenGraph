@@ -15,8 +15,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def check(tool, directory):
-    env = {**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
-           "WEFT_GM_TO_SHM_ALIGNMENT": "16", "OPENBLAS_NUM_THREADS": "1"}
+    env = {**os.environ, "WEFT_GM_TO_SHM_MODE": "async", "OPENBLAS_NUM_THREADS": "1"}
     for layout, mode in (("3.2", "legacy"), ("3.2", "useKPack"),
                          ("3.2", "noKPack"), ("3.3", "useKPack")):
         name = f"layout-{layout}-{mode}"

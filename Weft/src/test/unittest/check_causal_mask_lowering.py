@@ -14,11 +14,15 @@ SOURCE = re.sub(r'%25 = scf.if %24 -> \(f32\) \{.*?\} else \{.*?\n        \}',
                 '%25 = arith.select %24, %cst_0, %cst : f32',SOURCE,flags=re.S)
 
 
-def run(source, mode, typed=False):
+def run(source, mode, typed=False, *, ignore_signed_zeros=False):
     with tempfile.TemporaryDirectory(prefix='causal-mask-') as tmp:
         src, out = Path(tmp)/'in.mlir',Path(tmp)/'out.mlir'
         src.write_text(source)
-        options = f'causal-mask={mode} fuse-mask-add=false uniform-masks=false'
+        options = 'fuse-mask-add=false uniform-masks=false'
+        if mode is not None:
+            options += f' causal-mask={mode}'
+        if ignore_signed_zeros:
+            options += ' ignore-mask-signed-zeros=true'
         cmd = [TOOL,src,'--convert-weftbase-to-'+('fragment' if typed else 'thread')+'='+options]
         if typed:
             cmd += ['--convert-fragment-to-thread']
@@ -89,6 +93,22 @@ def check_relative_semantics(lowered):
 
 def main():
     for typed in (False,True):
+        for mode, attrs, approx, expect_select in (
+            (None, '', False, False),
+            ('auto', '', True, False),
+            (None, 'weft.finite_scores', False, False),
+            (None, 'weft.finite_scores', True, True),
+            ('auto', 'weft.finite_scores, llvm.strictfp', True, False),
+            ('auto', 'weft.finite_scores = false', True, False),
+            ('i32', 'weft.finite_scores', True, False),
+        ):
+            source = SOURCE.replace('attributes {thread_num', 'attributes {' + attrs + ', thread_num') if attrs else SOURCE
+            out, log = run(source, mode, typed, ignore_signed_zeros=approx)
+            assert 'weft.causal_mask_i32' in out, log
+            assert ('weft.causal_mask_select' in out) == expect_select, log
+            if not expect_select:
+                assert 'weft.add' in out
+        print('PASS automatic mode and per-function FP contract', typed, flush=True)
         for mode in ('off','i32','finite'):
             out,log=run(SOURCE,mode,typed)
             assert ('weft.causal_mask_i32' in out)==(mode!='off'),(typed,mode,log)

@@ -183,8 +183,14 @@ class Compiler:
             affine = AffineExpr.variable(name) if typ == ty.index else None
             self.env[argument.name] = Value(name, typ, affine)
             self.arguments[argument.name] = self.env[argument.name]
-            role = f" {{weft.shared_role = {quote(typ.role)}}}" if isinstance(typ, ty.BufferType) and typ.role else ""
-            declarations.append(f"{name}: {typ}{role}")
+            attrs = []
+            if isinstance(typ, ty.BufferType):
+                if typ.role:
+                    attrs.append(f"weft.shared_role = {quote(typ.role)}")
+                if typ.alignment is not None:
+                    attrs.append(f"weft.base_alignment = {typ.alignment} : i64")
+            suffix = " {" + ", ".join(attrs) + "}" if attrs else ""
+            declarations.append(f"{name}: {typ}{suffix}")
         attributes, metadata, symbols = self.function_metadata()
         return declarations, attributes, metadata, symbols
 
@@ -233,6 +239,11 @@ class Compiler:
                         type(x) is not int or x <= 0 for x in value):
                     self.error(f"{key} must contain two positive integers", self.tree)
                 attrs.append(f"weft.{key} = array<i64: {value[0]}, {value[1]}>")
+        finite_scores = options.get("finite_scores", False)
+        if type(finite_scores) is not bool:
+            self.error("finite_scores must be a boolean", self.tree)
+        if finite_scores:
+            attrs.append("weft.finite_scores")
         budget = options.get("shm_max_budget")
         if budget is not None:
             if type(budget) is not int or not 0 <= budget < 2**63:

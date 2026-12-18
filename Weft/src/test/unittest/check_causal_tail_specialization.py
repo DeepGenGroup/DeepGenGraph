@@ -22,16 +22,16 @@ def options():
         '--register-lifetimes=1', '--uniform-masks=1', '--prefetch-packets=1',
         '--fuse-mask-add=1', '--lds-reuse-words=0', '--dma-pack=useKPack',
         '--dma-export=asm128', '--qk-tile=32', '--vo-tile=32', '--llvm-opt=3',
-        '--retain-fragment-words=32', '--pv-interleave=4', '--v-double-buffer=1',
+        '--retain-fragment-words=32', '--pv-interleave=4',
         '--k-dma=64-swizzle', '--k-dma-arg=1', '--k-lds-prefetch=8',
         '--simplify-loop-control=1', '--mask-add-bypass=approx',
         '--defer-lane-sum=approx', '--local-reduce=approx', '--local-reduce-chains=4',
         '--local-reduce-min-inputs=16', '--local-reduce-ops=all', '--swizzle-q=off',
         '--swizzle-k=8:6', '--swizzle-v=off', '--workgroup-group-size=4',
         '--workgroup-reverse=1', '--workgroup-query-axis=x', '--workgroup-head-axis=y',
-        '--softmax-fragments=pv', '--k-tail-prefetch=4', '--cross-bn-k0=1',
+        '--softmax-fragments=pv', '--k-tail-prefetch=4',
         '--hoist-lds-bases=1', '--hoist-lane-shuffles=1',
-        '--lazy-softmax-base=8', '--softmax-cvt-pack=rtz',
+        '--lazy-softmax-base=8', '--rounding=rtz',
         '--causal-mask=finite',
     ]
 
@@ -158,8 +158,7 @@ def main():
             proc = subprocess.run([str(ROOT / 'Weft/build/bin/weftc'), *options(),
                 f'--input={inp}', f'--output={out}'], cwd=work, stdout=stream,
                 stderr=subprocess.STDOUT, timeout=600,
-                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
-                     'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
+                env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async'})
         diagnostic = log.read_text()
         assert proc.returncode == 0, diagnostic[-12000:]
         for marker in ('Masked loop tails: 1 iterations peeled',

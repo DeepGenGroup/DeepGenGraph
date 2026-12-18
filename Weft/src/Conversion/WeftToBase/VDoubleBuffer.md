@@ -1,6 +1,7 @@
 # Shared-memory execution planning
 
-`MyTest --v-double-buffer=1` enables logical stream planning in
+`weftc` enables logical stream planning by default. Use `--pipeline-optimize=false`
+to disable both double buffering and cross-iteration prefetch. Planning starts in
 `weft-prepare-pipeline`, then independent
 `weft-multiversion-buffer=double-buffer=true` and
 `weft-auto-pipeline=double-buffer=true`, followed by physical validation and
@@ -124,7 +125,7 @@ attention. This compares the before/after kernels in both run orders.
 
 ## Cross-iteration first-copy prefetch
 
-`MyTest --cross-bn-k0=1` enables `cross-iteration=true` in MultiVersionBuffer,
+`weftc --pipeline-optimize=true` also enables `cross-iteration=true` in MultiVersionBuffer,
 AutoPipeline and lower-weft-fragments, after PreparePipeline normalization.
 MultiVersionBuffer declares `weft.cross_iteration_buffer = array<i64: 1, 0>`
 on the opening DMA: reuse one slot after its previous readers finish.

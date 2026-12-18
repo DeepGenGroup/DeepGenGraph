@@ -135,10 +135,11 @@ fragment 访存和循环累加。non-causal 完整导出与调优命令位于
 
 ## Fragment 层提前优化（2026-11-03）
 
-`MyTest --lazy-softmax-base=T` 现在在 `weft-tile-attention` 和第二次
-`weft-op-fuse` 之后、异步搬运/流水调度之前运行 `weft-block-lazy-softmax-base`。
-CP-SAT 路径不启用此入口，strict 模式不执行变换。独立的 fragment/thread
-lazy-softmax pass 保留作兼容和对照，MyTest 不再调用它们。
+`weftc` 在 `math=approx` 时自动尝试 `weft-block-lazy-softmax-base`，默认阈值为 8。
+该 Pass 在 `weft-tile-attention` 和第二次 `weft-op-fuse` 之后、异步搬运和流水调度之前运行。
+调优时仍可用 `--lazy-softmax-base=off` 或 `0` 关闭，或在非 strict 模式指定
+`0 < T <= 15` 的阈值。CP-SAT 和 strict 模式跳过变换。LLVM 局部归约树和
+主循环优化各自匹配数据流，关闭延迟重缩放不会强制关闭这些优化。
 
 输入生成器 `generate_attention_ir.py` 为 online-softmax 的 MAX、score shift、
 alpha 和 L/O 缩放等节点添加 `weft.online_softmax = "exp2-v1"` 与
@@ -397,7 +398,7 @@ matrix read 仍使用已经单独通过设备验证的 HCU DS intrinsic。可在
 生成包含 matrix read 的 attention IR：
 
 ```bash
-WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
+WEFT_GM_TO_SHM_MODE=async \
   3rd/build/test/MyTest \
   3rd/test/test_input_shared_d.mlir 0 /tmp/matrix-attention-asm.ll \
   1 1 3.2 approx 256 4,1 1 1 1 0 0 useKPack asm128 \

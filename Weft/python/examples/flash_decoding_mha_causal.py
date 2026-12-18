@@ -34,12 +34,12 @@ OType = wl.global_mem((B, H, 1, D), wl.f16)
 PartialType = wl.global_mem((B, H, P, D), wl.f16)
 StatType = wl.global_mem((B, H, 1, P), wl.f32)
 
-# grid.x 表示 KV 分块，关闭按 Q 块重排及 prefill 掩码优化。
+# grid.x 表示 KV 分块，关闭按 Q 块重排。这里只需要 KV 尾部掩码。
 # 每个分块都要写出完整的行最大值和指数和，供下一阶段重新缩放。
 SPLIT_PIPELINE = PipelineConfig.load(Path(__file__).with_name("attention.causal.pipeline.json"))
 SPLIT_PIPELINE.options.update({
-    "dma-pack": "legacy", "workgroup-group-size": 0, "causal-mask": "off",
-    "lazy-softmax-base": "off", "defer-lane-sum": "off",
+    "dma-pack": "legacy", "workgroup-group-size": 0,
+    "defer-lane-sum": "off",
 })
 
 
@@ -90,7 +90,10 @@ def FlashDecodeSplit(Q: QType, K: KType, V: VType,
 
 @kernel_global(
     grid=(1, H, B), block=(64, 1, 1), block_warps=(1, 1),
-    pipeline=PipelineConfig({"math": "approx"}), outputs=("O",),
+    pipeline=PipelineConfig({
+        "math": "approx", "mask-add-bypass": "off",
+        "local-reduce": "off", "defer-lane-sum": "off",
+    }), outputs=("O",),
 )
 def FlashDecodeMerge(Partial: PartialType, Sum: StatType, Max: StatType, O: OType,
                      kvLen: wl.index, cacheCapacity: wl.index, batch: wl.index):

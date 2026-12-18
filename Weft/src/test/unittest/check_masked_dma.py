@@ -6,7 +6,7 @@ import numpy as np
 
 
 def check(source, expected):
-    promoted = run(source, '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    promoted = run(source, '--weft-promote-gm-to-shm-async')
     count = promoted.count('weft.async_copy_gm_to_shm')
     assert count == expected, promoted
     assert promoted.count('weft.wait_buffer_ready') == expected, promoted
@@ -73,8 +73,32 @@ def runtime_loop_fixture():
 def main():
     # The nonzero fallback is irrelevant only if every lane is proven valid.
     full = fixture(limit=8).replace('memref<1x5xf16, 1>', 'memref<1x8xf16, 1>')
-    check(full, 1)
-    assert 'weft.async_copy_gm_to_shm' not in run(full, '--weft-promote-gm-to-shm-async')
+    assert 'weft.guard_source_alignment' in check(full, 1)
+    # A static offset limits the candidate width even when the parent
+    # allocation can use 16B. A dynamic pointer still needs a runtime guard.
+    for shift, width in ((0, 16), (4, 8), (2, 4), (1, 2)):
+        view = fixture(shift=shift, limit=16).replace('1x5xf16', '1x16xf16')
+        result = check(view, int(width >= 4))
+        if width >= 4:
+            issue = next(line for line in result.splitlines() if 'weft.async_copy_gm_to_shm' in line)
+            assert 'weft.guard_source_alignment' in issue
+            # The async op omits its default 4-byte alignment when printed.
+            assert ('alignment = ' not in issue if width == 4 else f'alignment = {width} : i64' in issue)
+    # The contract belongs to a specific argument, before all view offsets.
+    def declare(source, name, width):
+        original = f'%{name}: memref<1x16xf16, 1>'
+        assert original in source
+        return source.replace(original, original + f' {{weft.base_alignment = {width} : i64}}', 1)
+
+    view = fixture(limit=16).replace('1x5xf16', '1x16xf16')
+    assert 'weft.guard_source_alignment' in check(declare(view, 'q', 16), 1)
+    assert 'weft.guard_source_alignment' in check(declare(view, 'k', 8), 1)
+    assert 'weft.guard_source_alignment' not in check(declare(view, 'k', 16), 1)
+    shifted = fixture(shift=1, limit=16).replace('1x5xf16', '1x16xf16')
+    check(declare(shifted, 'k', 16), 0)
+    check(full.replace('alignment = 16', 'alignment = 2'), 0)
+    proven = full.replace('other %other', 'other %other {alignment = 8 : i64}')
+    assert 'weft.guard_source_alignment' not in check(proven, 1)
     check(fixture(limit=8), 0)  # True logical mask but physical capacity is 5.
     check(full.replace('constant 8 : index', 'constant 7 : index'), 0)
     check(full.replace('constant 0 : index\n        %base_limit',
@@ -110,6 +134,24 @@ def main():
     # marker is enough to remove a mask. Negative cases protect head bounds.
     runtime = runtime_loop_fixture()
     check(runtime, 1)
+    # K's logical sequence axis has stride 8. Its unit-stride axis is D.
+    # The full loop can check this layout once and reuse the resulting proof.
+    k_type = 'memref<1x1x8x?xf16, strided<[?, ?, 1, 8]>, 1>'
+    transposed = runtime.replace('memref<1x1x8x?xf16, 1>', k_type).replace(
+        '%v[0, 0, %iv, 0]', '%k[0, 0, 0, %iv]').replace(
+        ': memref<1x1x?x8xf16, 1> ->', f': {k_type} ->').replace(
+        '(%iv, %zero, %kvLen, %eight)', '(%zero, %iv, %eight, %kvLen)').replace(
+        '        }\n        return', '        } {weft.pipeline_hint = 2 : i64}\n        return')
+    special = run(transposed, '--weft-specialize-block-io', '--weft-promote-gm-to-shm-async')
+    assert 'weft.full_tile_pipeline' in special
+    fast = next(line for line in special.splitlines() if 'weft.dynamic_stride_alignment' in line)
+    assert 'alignment = 16 : i64,' in fast and 'weft.guard_source_alignment' not in fast
+    assert 'memref.extract_aligned_pointer_as_index' in special
+    for n in (8, 16):
+        declared = transposed.replace(f'%k: {k_type}', f'%k: {k_type} {{weft.base_alignment = {n} : i64}}')
+        branch = run(declared, '--weft-specialize-block-io')
+        assert ('memref.extract_aligned_pointer_as_index' in branch) == (n < 16)
+        assert 'memref.extract_strided_metadata' in branch and 'weft.full_tile_pipeline' in branch
     # GQA's DSL computes KV heads with signed floor division. Prove the
     # nonnegative head range before dropping masks or enabling full-tile DMA.
     grouped = runtime.replace('1x1x?x8', '1x8x?x8').replace(
@@ -140,24 +182,25 @@ def main():
         '        %limit = arith.addi %huge, %block : index')
     check(overflow, 0)
 
-    causal = (ROOT / 'blockIR_causal.mlir').read_text()
+    # The repository's historical BlockIR fixtures use the old dialect name.
+    causal = (ROOT / 'blockIR_causal.mlir').read_text().replace('frisk.', 'weft.')
     check(causal, 3)
     causal_tiled = run(causal,
         '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
         '--weft-reorder-workgroups=group-size=4 reverse=true query-axis=x head-axis=y',
         '--weft-specialize-block-io',
-        '--weft-promote-gm-to-shm-async=assume-alignment=16')
+        '--weft-promote-gm-to-shm-async')
     assert causal_tiled.count('weft.async_copy_gm_to_shm') == 6, causal_tiled
     assert ' mask %' not in causal_tiled and 'weft.full_tile_io' not in causal_tiled
     assert 'weft.mask starts' in causal_tiled  # Preserve the causal score mask.
 
-    source = (ROOT / 'blockIR_noncausal.mlir').read_text()
+    source = (ROOT / 'blockIR_noncausal.mlir').read_text().replace('frisk.', 'weft.')
     promoted = check(source, 3)
     assert 'mask %' in promoted  # Output stores retain their own predicate.
     tiled = run(source,
         '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
         '--weft-reorder-workgroups=group-size=32 query-axis=x head-axis=y',
-        '--weft-promote-gm-to-shm-async=assume-alignment=16')
+        '--weft-promote-gm-to-shm-async')
     assert tiled.count('weft.async_copy_gm_to_shm') == 6, tiled
     specialized = run(source, '--weft-specialize-block-io')
     assert 'weft.mem_mask' not in specialized and ' mask %' not in specialized
@@ -186,7 +229,7 @@ def main():
     assert split.count('weft.tail_copy') == 1, split
     again = run(split, '--weft-specialize-block-io')
     assert again.count('weft.full_tile_io') == 1
-    promoted = run(split, '--weft-promote-gm-to-shm-async=assume-alignment=16')
+    promoted = run(split, '--weft-promote-gm-to-shm-async')
     assert promoted.count('weft.async_copy_gm_to_shm') == 1
     assert promoted.count('weft.tail_copy') == 1
     # Execute both arms, preserving the nonzero fill and independent raw load.

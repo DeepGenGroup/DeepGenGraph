@@ -83,8 +83,7 @@ def main():
                    "1", "1", "1", "0", "0", packing, "asm128", str(bk), "32"]
             with logpath.open("w") as log:
                 proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                      env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
-                                           "WEFT_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
+                                      env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async"}, timeout=180)
             log = logpath.read_text()
             assert proc.returncode == 0 and "error:" not in log, log[-8000:]
             scheduled = module_after(log, "---------- after weft-auto-pipeline ---------")

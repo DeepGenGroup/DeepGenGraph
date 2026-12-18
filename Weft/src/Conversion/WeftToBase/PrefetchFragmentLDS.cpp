@@ -5,6 +5,7 @@
 #include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
 #include "Conversion/VectorCanonicalization.h"
 #include "Analysis/ScheduleAttrs.h"
+#include "Analysis/SchedulingBudget.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
@@ -144,18 +145,13 @@ bool groupSharedB(SmallVectorImpl<Operation *> &region, Stats &stats) {
     DenseMap<Value, unsigned> remaining;
     for (auto &entry : consumers) remaining[entry.first] = entry.second.size();
     uint64_t live = 0, peak = 0;
-    auto words = [](Value value) {
-      auto type = cast<FragmentType>(value.getType()).getRegisterType();
-      return llvm::divideCeil(uint64_t(type.getNumElements()) *
-          type.getElementTypeBitWidth(), uint64_t(32));
-    };
     for (Operation *op : order) {
-      if (packets.contains(op)) live += words(op->getResult(0));
+      if (packets.contains(op)) live += scheduling::payloadWords(op->getResult(0).getType());
       peak = std::max(peak, live);
       if (isa<GemmFragOp>(op)) {
         Value b = op->getOperand(1);
         auto it = remaining.find(b);
-        if (it != remaining.end() && --it->second == 0) live -= words(b);
+        if (it != remaining.end() && --it->second == 0) live -= scheduling::payloadWords(b.getType());
       }
     }
     return peak;
@@ -237,6 +233,25 @@ void schedule(ArrayRef<Operation *> window, unsigned distance, Stats &stats,
   }
 }
 
+// The wave64 latency-hiding target is eight independent MMAs. Estimate one
+// new LDS operand per MMA (the other is often retained or shared). Use the
+// tightest tile loop so the function-wide schedule also fits its busiest loop.
+unsigned automaticDistance(func::FuncOp f) {
+  unsigned distance = 8;
+  bool found = false;
+  f.walk([&](GemmFragOp mma) {
+    found = true;
+    unsigned free = scheduling::windowBudget(mma);
+    unsigned words = free > scheduling::GlobalWords
+        ? std::min(scheduling::LDSWords, free - scheduling::GlobalWords) : 0;
+    for (Value operand : mma->getOperands().take_front(2)) {
+      uint64_t width = scheduling::payloadWords(operand.getType());
+      if (width) distance = std::min(distance, unsigned(words / width));
+    }
+  });
+  return found ? distance : 0;
+}
+
 class PrefetchFragmentLDSPass
     : public PassWrapper<PrefetchFragmentLDSPass, OperationPass<func::FuncOp>> {
 public:
@@ -255,12 +270,18 @@ public:
   }
   void runOnOperation() final {
     auto f = getOperation();
-    if (distance > 8 || reductionDistance > 8) {
+    if (f.isExternal() || (!distance && !reductionDistance) || authored(f)) return;
+    const bool automatic = distance == scheduling::Automatic;
+    unsigned lead = automatic ? automaticDistance(f) : unsigned(distance);
+    // Reductions need extra live inputs. Keep half the read-ahead window
+    // across their dependency boundary, then clamp to the actual consumer.
+    unsigned tail = automatic ? lead / 2 : unsigned(reductionDistance);
+    if (lead > 8 || tail > 8) {
       f.emitError("fragment LDS prefetch distances must be 0..8");
       return signalPassFailure();
     }
-    if (f.isExternal() || (!distance && !reductionDistance) || authored(f)) return;
-    std::string config = std::to_string(distance) + ":" + std::to_string(reductionDistance);
+    if (!lead && !tail) return;
+    std::string config = std::to_string(lead) + ":" + std::to_string(tail);
     if (auto old = f->getAttrOfType<StringAttr>(FragmentLDSSchedule)) {
       if (old.getValue() != config) {
         f.emitError("conflicting fragment LDS prefetch distances"); signalPassFailure();
@@ -317,12 +338,12 @@ public:
           // in ThreadIR. Reserve its shorter read-ahead window now; a second
           // scheduling sweep cannot undo reads already hoisted by distance.
           if (auto reduce = dyn_cast_or_null<ReduceFragOp>(boundary);
-              reduce && reductionDistance && hasMMAProducer(
+              reduce && (automatic || tail) && hasMMAProducer(
                   reduce->getOperand(0), block, [&](Operation *mma) {
                     return llvm::is_contained(region, mma);
                   }))
-            effective = std::min(effective, unsigned(reductionDistance));
-          if (!reductions || hasReduction) schedule(region, effective, stats, groupReuse);
+            effective = std::min(effective, tail);
+          if (effective && (!reductions || hasReduction)) schedule(region, effective, stats, groupReuse);
           region.clear(); hasReduction = false;
         };
         for (Operation &op : *block) {
@@ -336,11 +357,11 @@ public:
         flush();
       });
     };
-    runWindow(distance, false);
-    runWindow(reductionDistance, true);
+    runWindow(lead, false);
+    runWindow(tail, true);
     f->setAttr(FragmentLDSSchedule, StringAttr::get(f.getContext(), config));
-    llvm::errs() << "Fragment LDS prefetch: distance=" << distance
-                 << ", reduction-distance=" << reductionDistance
+    llvm::errs() << "Fragment LDS prefetch: distance=" << lead
+                 << ", reduction-distance=" << tail
                  << ", unrolled=" << stats.unrolled << ", moved=" << stats.moved
                  << ", shared-b-regions=" << stats.reuseRegions
                  << ", anchors=" << stats.anchors << ", function=" << f.getName() << '\n';

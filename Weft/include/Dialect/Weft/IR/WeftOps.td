@@ -608,7 +608,9 @@ def Weft_AsyncCopyGmToShmOp : Weft_Op<"async_copy_gm_to_shm", [
     This is a semantic operation: lowering may use asynchronous DMA or a
     synchronous copy when disabled by the user or unsupported by the layout.
     A 4-byte-aligned source and destination permit the gfx936 dword DMA path;
-    the alignment attribute is a caller guarantee on the tile origins.
+    alignment describes both tile origins. With weft.guard_source_alignment
+    the GM guarantee is conditional on a runtime tile-address check, with
+    ordinary loads and stores on the misaligned path.
     Full-width plans carry weft.dma_bytes selected from HWSpecification and
     optionally weft.copy_threads (whole waves). All block threads still
     execute completion and publication. Unsupported explicit widths fail

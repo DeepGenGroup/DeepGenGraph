@@ -58,6 +58,8 @@ class KernelArgument:
                           shape=[_encode(x) for x in self.type.shape],
                           strides=[_encode(x) for x in self.type.physical_strides],
                           role=self.type.role)
+            if self.type.alignment is not None:
+                result["alignment"] = self.type.alignment
         else:
             result.update(kind="scalar", dtype=self.type.name)
         return result
@@ -67,7 +69,8 @@ class KernelArgument:
         dtype = DType(data["dtype"])
         if data["kind"] == "buffer":
             typ = BufferType(tuple(map(_decode, data["shape"])), dtype, data["space"],
-                             tuple(map(_decode, data["strides"])), data.get("role"))
+                             tuple(map(_decode, data["strides"])), data.get("role"),
+                             data.get("alignment"))
         elif data["kind"] == "scalar" and dtype.name in ("index", "i1", "f16", "bf16", "f32", "f64"):
             typ = dtype
         else:

@@ -7,12 +7,12 @@ import unittest
 
 from check_thread_fragment_schedules import softmax, graph
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT / 'build/test/ThreadTilingTest'
+ROOT = Path(__file__).resolve().parents[3]
+TOOL = ROOT / 'build/src/test/ThreadTilingTest'
 LEGACY = TOOL.with_name('LegacyLLVMExportTest')
-MYTEST = TOOL.with_name('MyTest')
+WEFTC = ROOT / 'build/bin/weftc'
 LLVM = Path('/data2/xsl/install/bin')
-PASS = '--weft-thread-softmax-cvt-pack'
+PASS = '--weft-thread-rounding'
 ON = PASS + '=mode=rtz native-exp2=true'
 
 
@@ -71,10 +71,11 @@ class SoftmaxCvtPackTest(unittest.TestCase):
     def test_explicit_opt_in_and_native_math(self):
         text = source()
         before = run(text)
-        for option in (PASS, PASS + '=mode=off native-exp2=true', PASS + '=mode=rtz'):
+        for option in (PASS, PASS + '=native-exp2=true',
+                       PASS + '=mode=rne native-exp2=true', PASS + '=mode=rtz'):
             self.assertEqual(run(text, option), before)
-        for mode in ('rne', 'RTZ', 'rtz-more'):
-            self.assertIn('mode=off|rtz', run(text, PASS + '=mode=' + mode, ok=False))
+        for mode in ('off', 'RTZ', 'rtz-more'):
+            self.assertIn('mode=rne|rtz', run(text, PASS + '=mode=' + mode, ok=False))
 
     def test_reject_unsafe_edges(self):
         text = source()
@@ -151,15 +152,15 @@ func.func @pack(%w: vector<4xf32>) -> vector<4xf16> {
                 self.assertEqual(optimized.count('asm sideeffect "", "=v,0"'), 2)
 
     def test_legacy_entrypoint_is_retired(self):
-        for mode in ('off', 'rtz'):
-            p = subprocess.run([LEGACY, '--softmax-cvt-pack=' + mode], capture_output=True, text=True)
+        for mode in ('rne', 'rtz'):
+            p = subprocess.run([LEGACY, '--rounding=' + mode], capture_output=True, text=True)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn('moved to ThreadIR', p.stderr)
-        for tool in (LEGACY, MYTEST):
-            for mode in ('', '1', 'rne', 'pk_rtz', 'RTZ', 'rtz-more'):
-                p = subprocess.run([tool, '--softmax-cvt-pack=' + mode], capture_output=True, text=True)
+        for tool in (LEGACY, WEFTC):
+            for mode in ('', '1', 'off', 'pk_rtz', 'RTZ', 'rtz-more'):
+                p = subprocess.run([tool, '--rounding=' + mode], capture_output=True, text=True)
                 self.assertNotEqual(p.returncode, 0)
-                self.assertIn('use --softmax-cvt-pack=off|rtz', p.stderr)
+                self.assertIn('use --rounding=rne|rtz', p.stderr)
 
 
 if __name__ == '__main__':

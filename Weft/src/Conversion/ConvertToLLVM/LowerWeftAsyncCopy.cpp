@@ -262,8 +262,6 @@ struct LowerWeftAsyncCopyPass
       }
       if (dma && destination == op.getDst()) ++directCount;
       if (!dma) ++fallbackCount;
-      int64_t width = dma ? dmaBytes * 8 / srcType.getElementTypeBitWidth() : 1;
-      int64_t packets = srcType.getNumElements() / width;
       Value tid = b.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
       // Disable complete waves, preserving hardware lane IDs within every DMA
       // packet. Completion/publication below remains block collective.
@@ -277,50 +275,76 @@ struct LowerWeftAsyncCopyPass
         participants = b.create<scf::IfOp>(loc, active, false);
         b.setInsertionPointToStart(participants.thenBlock());
       }
-      auto emitPacket = [&](Value linear) {
-        Value flat;
-        if (plannedDestination) {
-          Value round = b.create<arith::DivUIOp>(loc, linear, indexConstant(b, loc, threads));
-          flat = b.create<affine::AffineApplyOp>(loc, plannedDestination.getValue(), ValueRange{tid, round});
+      auto emitCopy = [&](bool direct) {
+        int64_t width = direct ? dmaBytes * 8 / srcType.getElementTypeBitWidth() : 1;
+        int64_t packets = srcType.getNumElements() / width;
+        auto emitPacket = [&](Value linear) {
+          Value flat;
+          if (direct && plannedDestination) {
+            Value round = b.create<arith::DivUIOp>(loc, linear, indexConstant(b, loc, threads));
+            flat = b.create<affine::AffineApplyOp>(loc, plannedDestination.getValue(), ValueRange{tid, round});
+          } else {
+            flat = b.create<arith::MulIOp>(loc, linear, indexConstant(b, loc, width));
+          }
+          SmallVector<Value> srcIndices;
+          if (sourceMap) srcIndices = mappedCoordinates(b, loc, flat, sourceMap);
+          else srcIndices = coordinates(b, loc, flat, srcType.getShape());
+          if (direct) {
+            Value wave = b.create<arith::DivUIOp>(loc, flat,
+                                                 indexConstant(b, loc, 64 * width));
+            Value base = b.create<arith::MulIOp>(loc, wave,
+                                                 indexConstant(b, loc, 64 * width));
+            auto dstIndices = coordinates(b, loc, base, dstType.getShape());
+            auto gather = b.create<amdgpu::GatherToLDSOp>(loc, op.getSrc(), srcIndices,
+                destination, dstIndices, b.getI32Type(), true);
+            gather->setAttr("weft.gfx936_dma", b.getUnitAttr());
+            gather->setAttr("weft.dma_bytes", b.getI64IntegerAttr(dmaBytes));
+          } else {
+            Value value = b.create<memref::LoadOp>(loc, op.getSrc(), srcIndices);
+            b.create<memref::StoreOp>(loc, value, destination,
+                                      coordinates(b, loc, flat, dstType.getShape()));
+          }
+        };
+        // A full, small tile has the same packet count in every lane. Emit
+        // constant rounds so LLVM need not keep a divergent 64-bit induction
+        // variable, loop bound and execution mask alive alongside MMA values.
+        // Keep the bounded loop for large tiles and partial waves.
+        if (direct && packets % threads == 0 && packets / threads <= 16) {
+          for (int64_t round = 0; round < packets; round += threads) {
+            Value linear = b.create<arith::AddIOp>(loc, tid, indexConstant(b, loc, round));
+            emitPacket(linear);
+          }
         } else {
-          flat = b.create<arith::MulIOp>(loc, linear, indexConstant(b, loc, width));
-        }
-        SmallVector<Value> srcIndices;
-        if (sourceMap) srcIndices = mappedCoordinates(b, loc, flat, sourceMap);
-        else srcIndices = coordinates(b, loc, flat, srcType.getShape());
-        if (dma) {
-          Value wave = b.create<arith::DivUIOp>(loc, flat,
-                                               indexConstant(b, loc, 64 * width));
-          Value base = b.create<arith::MulIOp>(loc, wave,
-                                               indexConstant(b, loc, 64 * width));
-          auto dstIndices = coordinates(b, loc, base, dstType.getShape());
-          auto gather = b.create<amdgpu::GatherToLDSOp>(loc, op.getSrc(), srcIndices,
-              destination, dstIndices, b.getI32Type(), true);
-          gather->setAttr("weft.gfx936_dma", b.getUnitAttr());
-          gather->setAttr("weft.dma_bytes", b.getI64IntegerAttr(dmaBytes));
-        } else {
-          Value value = b.create<memref::LoadOp>(loc, op.getSrc(), srcIndices);
-          b.create<memref::StoreOp>(loc, value, op.getDst(),
-                                    coordinates(b, loc, flat, dstType.getShape()));
+          Value end = indexConstant(b, loc, packets);
+          Value step = indexConstant(b, loc, threads);
+          auto loop = b.create<scf::ForOp>(loc, tid, end, step);
+          loop->setAttr("weft.copy_implementation", b.getStringAttr(direct ? "gfx936-dma" : "synchronous"));
+          b.setInsertionPointToStart(loop.getBody());
+          emitPacket(loop.getInductionVar());
+          b.setInsertionPointAfter(loop);
         }
       };
-      // A full, small tile has the same packet count in every lane. Emit
-      // constant rounds so LLVM need not keep a divergent 64-bit induction
-      // variable, loop bound and execution mask alive alongside MMA values.
-      // Keep the bounded loop for large tiles and partial waves.
-      if (dma && packets % threads == 0 && packets / threads <= 16) {
-        for (int64_t round = 0; round < packets; round += threads) {
-          Value linear = b.create<arith::AddIOp>(loc, tid, indexConstant(b, loc, round));
-          emitPacket(linear);
-        }
+      if (dma && op->hasAttr("weft.guard_source_alignment")) {
+        // Check the materialized view, including descriptor offset, once per
+        // collective issue. Packet alignment relative to this origin has
+        // already been proved by selectAsyncDMATransferBytes. Both paths use
+        // the same physical map, staging buffer and publication wait.
+        Value pointer = b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, op.getSrc());
+        Value offset = b.create<memref::ExtractStridedMetadataOp>(loc, op.getSrc()).getOffset();
+        Value bytes = b.create<arith::MulIOp>(loc, offset,
+            indexConstant(b, loc, srcType.getElementTypeBitWidth() / 8));
+        Value address = b.create<arith::AddIOp>(loc, pointer, bytes);
+        Value residue = b.create<arith::AndIOp>(loc, address, indexConstant(b, loc, dmaBytes - 1));
+        Value aligned = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+            residue, indexConstant(b, loc, 0));
+        auto branch = b.create<scf::IfOp>(loc, aligned, true);
+        b.setInsertionPointToStart(branch.thenBlock());
+        emitCopy(true);
+        b.setInsertionPointToStart(branch.elseBlock());
+        emitCopy(false);
+        b.setInsertionPointAfter(branch);
       } else {
-        Value end = indexConstant(b, loc, packets);
-        Value step = indexConstant(b, loc, threads);
-        auto loop = b.create<scf::ForOp>(loc, tid, end, step);
-        loop->setAttr("weft.copy_implementation", b.getStringAttr(dma ? "gfx936-dma" : "synchronous"));
-        b.setInsertionPointToStart(loop.getBody());
-        emitPacket(loop.getInductionVar());
-        b.setInsertionPointAfter(loop);
+        emitCopy(dma);
       }
       if (participants) b.setInsertionPointAfter(participants);
       if (dma) b.create<ROCDL::AsyncmarkOp>(loc);

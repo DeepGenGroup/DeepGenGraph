@@ -41,8 +41,7 @@ def check(work, tool, llvm, existing):
         if not existing:
             with log.open("w") as stream:
                 subprocess.run(command, check=True, stdout=stream, stderr=stream,
-                               env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
-                                    "WEFT_GM_TO_SHM_ALIGNMENT": "16"}, timeout=180)
+                               env={**os.environ, "WEFT_GM_TO_SHM_MODE": "async"}, timeout=180)
         text = out.read_text()
         diagnostic = log.read_text()
         assert "0 staged, 0 fallback" in diagnostic

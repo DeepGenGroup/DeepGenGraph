@@ -18,7 +18,7 @@ def main():
         prepared, _ = run(TOOL, block, '--weft-op-fuse=allow-reassociation=true',
             '--weft-tile-attention=qk-tile=32 vo-tile=32 allow-reassociation=true',
             LAZY, '--weft-peel-masked-loop-tails', SPECIALIZE,
-            '--weft-promote-gm-to-shm-async=assume-alignment=16', '--weft-prepare-pipeline')
+            '--weft-promote-gm-to-shm-async', '--weft-prepare-pipeline')
         optimized, log = run(TOOL, prepared, HOIST)
         assert '4 guarded tiles retained' in log, log
         assert 'Invariant tail inputs: 4 tiles reuse retained values' in log, log

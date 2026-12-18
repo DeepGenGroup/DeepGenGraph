@@ -13,8 +13,8 @@ from unittest.mock import patch
 from weft import compiler, runtime
 
 ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / 'Weft/python/examples/mha_attention_causal_dynshape.py'
-BATCH = runpy.run_path(str(EXAMPLE))['B']
+EXAMPLE = ROOT / 'Weft/python/examples/mha_causal_dynshape.py'
+BATCH = 3
 
 
 class BuildTests(unittest.TestCase):
@@ -39,14 +39,14 @@ class BuildTests(unittest.TestCase):
             tool.touch()
             codegen.touch()
             with patch.object(compiler, '_invoke', side_effect=invoke):
-                compiled = compiler.compile_kernel(self.example['Attn_p2'], stage='hsaco',
+                compiled = compiler.compile_kernel(self.example[EXAMPLE.stem], stage='hsaco',
                     output_dir=directory, compiler=tool, codegen=codegen, opt_level=2,
                     pipeline={},
                     env={'GPU_ARCH': 'gfx936', 'WEFT_GM_TO_SHM_MODE': 'async'})
-                second = compiler.compile_kernel(self.example['Attn_p2'], stage='block_ir',
+                second = compiler.compile_kernel(self.example[EXAMPLE.stem], stage='block_ir',
                     output_dir=directory, compiler=tool)
             self.assertNotEqual(compiled.directory, second.directory)
-            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11)['gridDims'], [2, 32, BATCH])
+            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11, batch=BATCH)['gridDims'], [2, 32, BATCH])
             self.assertIn('--input_ir=weft.graph_ir', commands[0][0])
             self.assertIn('--emit=block-ir', commands[0][0])
             self.assertIn('--input_ir=weft.block_ir', commands[1][0])
@@ -72,7 +72,7 @@ class BuildTests(unittest.TestCase):
 
     def test_example_compile_only_and_argument_validation(self):
         with tempfile.TemporaryDirectory() as directory:
-            built = compiler.ast_to_graphir(compiler.parse_and_get_ast(self.example['Attn_p2']),
+            built = compiler.ast_to_graphir(compiler.parse_and_get_ast(self.example[EXAMPLE.stem]),
                                            output_dir=directory)
             built.llvm_ir = built.directory / 'kernel.ll'
             built.llvm_ir.write_text('artifact')
@@ -84,11 +84,11 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive signed i64'):
             self.example['run'](['--q-len', '0', '--stage', 'compile'])
         with self.assertRaisesRegex(ValueError, 'stage'):
-            compiler.compile_kernel(self.example['Attn_p2'], stage='unknown')
+            compiler.compile_kernel(self.example[EXAMPLE.stem], stage='unknown')
 
     def test_attention_variants_compile_without_gpu_dependencies(self):
         variants = (
-            ('mha_attention_noncausal_dynshape.py', 'attention.noncausal'),
+            ('mha_noncausal_dynshape.py', 'attention.noncausal'),
             ('gqa_attention_causal_dynshape.py', 'gqa'),
             ('swa_attention_causal_dynshape.py', 'attention.swa'),
         )
@@ -96,7 +96,8 @@ class BuildTests(unittest.TestCase):
             with self.subTest(example=filename), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {'torch': None, 'flash_attn_2_cuda': None}):
                 example = runpy.run_path(str(EXAMPLE.with_name(filename)))
-                built = compiler.ast_to_graphir(compiler.parse_and_get_ast(example['Attn_p2']),
+                kernel = example[Path(filename).stem.replace('_attention_causal', '')]
+                built = compiler.ast_to_graphir(compiler.parse_and_get_ast(kernel),
                                                output_dir=directory)
                 built.llvm_ir = built.directory / 'kernel.ll'
                 built.llvm_ir.write_text('artifact')
@@ -107,15 +108,15 @@ class BuildTests(unittest.TestCase):
                                                  '--kv-len', str(kv_len)])
                     self.assertEqual(result, built.llvm_ir)
                     self.assertEqual(compile_.call_args.kwargs['stage'], 'llvm')
-                    self.assertEqual(Path(example['Attn_p2'].options['pipeline']).name,
+                    self.assertEqual(Path(kernel.options['pipeline']).name,
                                      f'{pipeline}.pipeline.json')
-                    self.assertEqual(built.launch_config(qLen=q_len, kvLen=kv_len)['gridDims'],
+                    self.assertEqual(built.launch_config(qLen=q_len, kvLen=kv_len, batch=1)['gridDims'],
                                      [(q_len + 127) // 128, 32, 1])
 
 
 class Tensor:
-    def __init__(self, length=17, ptr=0x100000, device=0, gpu=True):
-        self.shape, self.ndim = (BATCH, 32, length, 128), 4
+    def __init__(self, length=17, ptr=0x100000, device=0, gpu=True, batch=BATCH):
+        self.shape, self.ndim = (batch, 32, length, 128), 4
         self.dtype, self.device, self.is_cuda = 'half', device, gpu
         self.ptr, self.contiguous = ptr, True
 
@@ -202,29 +203,31 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.events[-2:], ['sync', 'unload'])
 
     def test_launch_from_saved_metadata_and_physical_k_layout(self):
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         metadata = compiler.parse_and_get_ast(kernel).metadata
         path = metadata.write(Path(self.directory.name) / 'metadata.json')
         launcher = runtime.build_launcher(path)
         q, k, v, out = self.inputs
-        with launcher.launch_binary(self.hsaco, kvLen=11, O=out, Q=q, V=v, K=k, qLen=17) as launch:
+        with launcher.launch_binary(self.hsaco, kvLen=11, O=out, Q=q, V=v, K=k, qLen=17, batch=BATCH) as launch:
             launch()
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'])
         with self.assertRaisesRegex(ValueError, 'shape/strides'):
-            launcher.bind(q, k, v, out, 17, 12)
+            launcher.bind(q, k, v, out, 17, 12, BATCH)
+        with self.assertRaisesRegex(ValueError, 'shape/strides'):
+            launcher.bind(q, k, v, out, 17, 11, BATCH + 1)
         with self.assertRaisesRegex(ValueError, 'signed i64'):
-            launcher.bind(q, k, v, out, 2**63, 11)
+            launcher.bind(q, k, v, out, 2**63, 11, BATCH)
         with self.assertRaisesRegex(TypeError, 'duplicate'):
             launcher.bind(q, Q=q)
         with self.assertRaisesRegex(TypeError, 'missing'):
             launcher.bind(Q=q)
         k.contiguous = False
         with self.assertRaisesRegex(ValueError, 'shape/strides'):
-            launcher.bind(q, k, v, out, 17, 11)
+            launcher.bind(q, k, v, out, 17, 11, BATCH)
 
     def test_callable_kernel_builds_and_runs_without_metadata_file(self):
         from weft import load_kernel
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         metadata = compiler.parse_and_get_ast(kernel).metadata
         metadata.write(self.hsaco.parent / 'metadata.json')
         compiled = load_kernel(self.hsaco)
@@ -237,7 +240,7 @@ class RuntimeTests(unittest.TestCase):
             Path(output).write_text('artifact')
         with patch.object(compiler, '_invoke', side_effect=invoke):
             result = kernel[dict(stage="compile-run", compiler=self.hsaco, codegen=self.hsaco,
-                                output_dir=self.hsaco.parent)](q, k, v, out, qLen=17, kvLen=11)
+                                output_dir=self.hsaco.parent)](q, k, v, out, qLen=17, kvLen=11, batch=BATCH)
         self.assertIs(result, out)
         built = compiler.CompiledKernel.load(Path(commands[-1][-1]).parent)
         self.assertEqual(len(commands), 3)  # graph -> block -> LLVM -> HSACO
@@ -252,46 +255,46 @@ class RuntimeTests(unittest.TestCase):
              patch.object(compiler, 'ast_to_graphir', side_effect=AssertionError('must not lower')), \
              patch.object(compiler, '_invoke', side_effect=AssertionError('must not invoke tools')):
             offline = kernel[dict(stage='run', hsacopath=self.hsaco)]
-            self.assertIs(offline(q, k, v, out, 17, 11), out)
+            self.assertIs(offline(q, k, v, out, 17, 11, BATCH), out)
             self.assertEqual(kernel.metadata, built.metadata)
-            self.assertIs(offline(q, k, v, out, 17, 11), out)
-            compiled(q, k, v, out, 17, 11)
+            self.assertIs(offline(q, k, v, out, 17, 11, BATCH), out)
+            compiled(q, k, v, out, 17, 11, BATCH)
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'] * 3)
         self.assertFalse((self.hsaco.parent / 'metadata.json').exists())
 
     def test_callable_binary_recomputes_dynamic_grid(self):
         from contextlib import contextmanager
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         invoke = kernel[dict(stage='run', hsacopath=self.hsaco)]
         launches = []
         @contextmanager
         def loaded(binary, name, args, grid, block):
-            yield lambda: launches.append((grid, block, args[-2].value, args[-1].value))
+            yield lambda: launches.append((grid, block, *(arg.value for arg in args[4:])))
         with patch.object(runtime, 'loaded_hsaco', side_effect=loaded):
-            for q_len, kv_len in ((17, 11), (129, 131), (4100, 4097)):
-                q, k, v, out = [Tensor(length=n) for n in (q_len, kv_len, kv_len, q_len)]
-                invoke(q, k, v, out, q_len, kv_len)
-        self.assertEqual(launches, [([1, 32, BATCH], [256, 1, 1], 17, 11),
-                                    ([2, 32, BATCH], [256, 1, 1], 129, 131),
-                                    ([33, 32, BATCH], [256, 1, 1], 4100, 4097)])
+            for q_len, kv_len, batch in ((17, 11, 1), (129, 131, 3), (4100, 4097, 2)):
+                q, k, v, out = [Tensor(length=n, batch=batch) for n in (q_len, kv_len, kv_len, q_len)]
+                invoke(q, k, v, out, q_len, kv_len, batch)
+        self.assertEqual(launches, [([1, 32, 1], [256, 1, 1], 17, 11, 1),
+                                    ([2, 32, 3], [256, 1, 1], 129, 131, 3),
+                                    ([33, 32, 2], [256, 1, 1], 4100, 4097, 2)])
 
     def test_run_ignores_stale_or_invalid_metadata_file(self):
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         path = self.hsaco.parent / 'metadata.json'
         path.write_text('invalid stale JSON')
         with patch('weft.metadata.KernelMetadata.read', side_effect=AssertionError('must not read sidecar')):
-            result = kernel[dict(stage='run', hsacopath=self.hsaco)](*self.inputs, 17, 11)
+            result = kernel[dict(stage='run', hsacopath=self.hsaco)](*self.inputs, 17, 11, BATCH)
         self.assertIs(result, self.inputs[3])
         self.assertEqual(path.read_text(), 'invalid stale JSON')
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'])
 
     def test_invocation_benchmark_reuses_last_arguments_without_compiling(self):
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         invoke = kernel[dict(stage='run', hsacopath=self.hsaco)]
         with self.assertRaisesRegex(RuntimeError, 'successful'):
             invoke.benchmark(lambda: None)
         q, k, v, out = self.inputs
-        self.assertIs(invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=11), out)
+        self.assertIs(invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=11, batch=BATCH), out)
         def benchmark(baseline, launch, warmup, repeat):
             self.assertEqual((warmup, repeat), (0, 2))
             launch()
@@ -304,21 +307,21 @@ class RuntimeTests(unittest.TestCase):
                              ('reference', [2.0, 3.0], [1.0, 1.5]))
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch', 'sync', 'unload'])
         with self.assertRaises(ValueError):
-            invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=12)
+            invoke(Q=q, K=k, V=v, O=out, qLen=17, kvLen=12, batch=BATCH)
         with self.assertRaisesRegex(RuntimeError, 'successful'):
             invoke.benchmark(lambda: None)
 
     def test_outputs_return_none_single_tensor_or_tuple_in_declared_order(self):
         from dataclasses import replace
         from weft import load_kernel, KernelMetadata
-        kernel = runpy.run_path(str(EXAMPLE))['Attn_p2']
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         q, k, v, out = self.inputs
         for outputs, expected in (((), None), (('O',), out), (('O', 'Q'), (out, q))):
             with self.subTest(outputs=outputs):
                 metadata = replace(kernel.metadata, outputs=outputs)
                 metadata = KernelMetadata.from_dict(metadata.to_dict())
                 built = load_kernel(self.hsaco, metadata=metadata)
-                actual = built(q, k, v, O=out, qLen=17, kvLen=11)
+                actual = built(q, k, v, O=out, qLen=17, kvLen=11, batch=BATCH)
                 if isinstance(expected, tuple):
                     self.assertEqual(actual, expected)
                 else:

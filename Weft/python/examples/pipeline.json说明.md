@@ -1,97 +1,41 @@
 # pipeline.json 调优参数说明
 
-本文说明下方示例中的 **64 个 `options` 参数和 2 个环境变量**，依据当前工作区的配置解析和编译器实现核对。示例是一组 Attention 调优配置，不代表编译器默认配置，也不保证对所有形状或算子最优。
+下方示例只列出因果 MHA 需要指定的参数。后面的表格也涵盖已省略的默认值和其他可选优化。
 
 ## 配置格式与默认值
 
-- `options` 的键不带 `--`，例如 `"qk-tile": 32` 会转换为 `--qk-tile=32`。值只支持字符串、整数和布尔值；布尔值会转换为 `0/1`。小数参数应写为字符串，例如 `"lazy-softmax-base": "8.5"`。
-- `environment` 只接受 `WEFT_*` 名称及字符串值，例如对齐值应写成 `"16"`。
-- 下表“默认值”指通过 Python `PipelineConfig` 编译、未显式指定该键时的值。Python 默认补入 `pipeline=0`、`reorder=1`、`pack-shared=1`、`wmma-layout="3.3"`、`math="strict"`，并根据 `opt_level` 选择 `llvm-opt`；其余使用后端默认值。直接调用 `weftc` 时，`wmma-layout` 默认是 `"shuffle"`（`3.2`）。
+- `options` 的键不带 `--`，例如 `"qk-tile": 32` 会转换为 `--qk-tile=32`。值只支持字符串、整数和布尔值；开关建议写成 `true` / `false`，Python 传给 `weftc` 时转换为 `1` / `0`，旧的数字写法仍可用。小数参数应写为字符串。
+- `environment` 只接受 `WEFT_*` 名称及字符串值，例如 `"WEFT_GM_TO_SHM_MODE": "async"`。
+- 下表“默认值”指通过 Python `PipelineConfig` 编译、未显式指定该键时的值。Python 默认补入 `pipeline=0`、`reorder=1`、`pack-shared=1`、`wmma-layout="3.3"`、`math="strict"`，并根据 `opt_level` 选择 `llvm-opt`。其余选项除下面的数学模式联动外，使用后端默认值。直接调用 `weftc` 时，`wmma-layout` 默认是 `"shuffle"`（`3.2`）。
+- `math="approx"` 时，Python 自动将未指定的 `mask-add-bypass`、`local-reduce` 和 `defer-lane-sum` 设为 `"approx"`。可以单独设为 `"off"`，后两项也可设为 `"legal"`。其他数学模式和直接调用 `weftc` 时，这三项默认关闭。
 - 表中的 `0/1` 通常表示关闭/开启；带特殊含义的 `0`、`-1` 和空字符串会单独解释。预算中的 `word` 均为 **32 位字，按每线程计算**，不是整个 block 的字节数。
 - `threads`、`block-warps` 属于 DSL 启动配置，应通过 `@kernel_global(block=..., block_warps=...)` 设置；输入、输出和编译阶段也由 Python 编译器管理，不放入此 JSON。
 
 ## 配置示例
 
-下方示例与 `attention.causal.pipeline.json` 一致，适用于 B8、H32、D128 的动态因果 MHA。
+[`attention.causal.pipeline.json`](attention.causal.pipeline.json) 与 [`mha_causal_dynshape.py`](mha_causal_dynshape.py) 配合使用。
+
+- 因果示例通过 `@kernel_global(finite_scores=True)` 声明掩码相加前的分数有限，包括被遮蔽的位置。若输入可能使分数出现 NaN 或无穷值，应省略该声明。该约定只适用于因果掩码加法。
+- DSL 的 `attention_tiles=(32, 32)` 已给出 QK 和 VO 分块，JSON 只在需要覆盖时写 `qk-tile` 或 `vo-tile`。
+- `WEFT_GM_TO_SHM_MODE="async"` 时，后端默认选用 `dma-export="asm128"`。编译器自动推导每个 tile 的对齐。
+- `llvm-opt=3` 固定 LLVM 导出阶段使用 O3。若希望随命令行 `--opt-level` 变化，可删掉这一项。
 
 ```json
 {
   "options": {
-    "pipeline": 0,
-    "reorder": 1,
-    "pack-shared": 1,
-    "wmma-layout": "3.3",
     "math": "approx",
-    "qk-tile": 32,
-    "vo-tile": 32,
 
-    "register-lifetimes": 1,
-    "uniform-masks": 1,
-    "prefetch-packets": 1,
-    "fuse-mask-add": 1,
-    "lds-reuse-words": 0,
-    "retain-fragment-words": 32,
-
-    "dma-export": "asm128",
-    "shared-copy-constraints": "",
-    "swizzle-v": "off",
-    "swizzle-v-arg": -1,
-
-    "auto-pipeline-slots": 0,
-    "auto-pipeline-distance": -1,
-    "v-double-buffer": 1,
-    "cross-bn-k0": 1,
-    "k-lds-prefetch": 8,
-    "k-tail-prefetch": 4,
-    "qk-interleave": 0,
-    "pv-interleave": 4,
-    "qk-guard-group": 2,
-    "pv-guard-group": -1,
-    "qk-prefetch-words": 32,
-
-    "causal-mask": "finite",
-    "mask-add-bypass": "approx",
     "softmax-fragments": "fragment",
-    "lazy-softmax-base": 8,
-    "softmax-cvt-pack": "rtz",
-    "local-reduce": "approx",
-    "local-reduce-chains": 4,
-    "local-reduce-min-inputs": 16,
-    "local-reduce-ops": "all",
-    "defer-lane-sum": "approx",
-    "defer-lane-sum-wave-size": 0,
+    "rounding": "rtz",
 
-    "selective-address-hoist": 1,
-    "qk-init-mov64": 1,
-    "local-reduce-tree": 3,
-    "defer-lane-max": 1,
-    "interleave-pv-packs": 1,
-    "workgroup-flatten-batch": 1,
-    "workgroup-group-size": 16,
-    "workgroup-reverse": 1,
-    "workgroup-query-axis": "x",
-    "workgroup-head-axis": "y",
-
-    "hoist-lds-bases": 1,
-    "hoist-lane-shuffles": 1,
-    "simplify-loop-control": 1,
-    "llvm-cleanup": "both",
     "llvm-opt": 3,
 
-    "cpsat-export": "",
-    "cpsat-import": "",
-    "cpsat-baseline": "",
-    "cpsat-loop": "",
-    "cpsat-unroll-max-trip-count": 0,
-    "cpsat-unroll-max-expanded-ops": 2048,
-    "cpsat-dump-ir": "",
-    "cpsat-stop-after": 0,
-    "analyze-register-pressure": 0,
-    "dump-llvm-passes": 0
+    "workgroup-flatten-batch": true,
+    "workgroup-group-size": 16,
+    "workgroup-reverse": true
   },
   "environment": {
-    "WEFT_GM_TO_SHM_MODE": "async",
-    "WEFT_GM_TO_SHM_ALIGNMENT": "16"
+    "WEFT_GM_TO_SHM_MODE": "async"
   }
 }
 ```
@@ -114,18 +58,15 @@
 | `"mmac"` | 允许 MMAC 累加融合及相关非严格重结合，不启用下面两类近似函数替换。 |
 | `"mmac-exp2"` | 在 `mmac` 基础上使用 native exp2。 |
 | `"mmac-recip"` | 在 `mmac` 基础上使用倒数乘法实现归一化。 |
-| `"approx"` | 同时允许上述近似数学变换；需要显式授权近似语义的其他参数仍需单独开启。 |
+| `"approx"` | 同时允许上述近似数学变换，并在 Python 入口联动掩码加法和两项归约优化。 |
 
 ## 2. 寄存器存活期、掩码与片段复用
 
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
 | `register-lifetimes` | `1` | `0/1`，优化寄存器值和地址计算的存活期，减少不必要的长生命周期。 |
-| `uniform-masks` | `0` | `0/1`，识别整个 tile 均有效的情况，简化掩码并生成完整 tile 快速路径。 |
-| `prefetch-packets` | `0` | `0/1`，提前读取普通 global-memory packet 到寄存器。与 LDS fragment 预取不同，直接 DMA 路径可能没有匹配对象。 |
 | `fuse-mask-add` | `1` | `0/1`，融合掩码生成与 score 加法，减少中间操作。 |
 | `lds-reuse-words` | `0` | 非负整数，LDS 读取片段的寄存器复用预算，单位 words/thread；`0` 关闭。它不指定 LDS 分配容量。 |
-| `retain-fragment-words` | `0` | 非负整数，跨循环保留不变操作数片段的预算，单位 words/thread；`0` 关闭。按完整片段保留，可减少重复读取，但会增加长期占用的寄存器。 |
 
 ## 3. DMA、共享内存拷贝与 swizzle
 
@@ -158,64 +99,84 @@ Swizzle 位编号基于相对 allocation 的**字节地址**，含义为“目�
 
 ## 4. 自动流水、LDS 预取与 MMA 交错
 
+矩阵读取结果已经就绪时，Thread IR Pass 按独立 MMA 链的数量和每线程寄存器预算选择四路或两路交错。无法整分、预算不足或依赖不允许时保留原顺序。日志 `Thread MMA interleave` 中的 `width=auto (2=..., 4=...)` 分别统计两种宽度的调度区域数。
+
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
 | `auto-pipeline-slots` | `0` | 非负整数，共享缓冲区版本/槽位数量；`0` 使用循环注解，正值覆盖槽位数。是否能流水仍取决于循环提示、存储与依赖证明。 |
 | `auto-pipeline-distance` | `-1` | 整数 `>= -1`。`-1` 使用提示推导距离，通常为提示阶段数减一；`0` 只保留缓冲区版本化，不提前发出后续迭代的拷贝；正值为拷贝提前的循环迭代数，要求已有足够槽位。 |
-| `v-double-buffer` | `0` | `0/1`，为符合条件的矩阵拷贝流规划双缓冲并安排重叠，在 Attention 中用于 V 分片。 |
-| `cross-bn-k0` | `0` | `0/1`，规划跨 key tile 迭代的 opening DMA/K0 预取及依赖，使下一轮加载有机会与当前计算重叠。 |
-| `k-lds-prefetch` | `0` | 整数 `0..8`，FragmentIR 中 LDS 操作数的提前读取距离，以首次消费者之前的 MMA 数量计；`0` 关闭该额外预取。不是提前几个 BN tile。 |
-| `k-tail-prefetch` | `0` | 整数 `0..8`，允许经过 lane-local reduction 的 LDS 预取距离，并约束归约边界前的预取窗口；`0` 关闭对应路径。 |
+| `pipeline-optimize` | `true` | 默认分别尝试矩阵拷贝双缓冲和跨迭代首片预取。在 Attention 中对应 V 分片和下一轮 K0。各自通过依赖、生命周期和 LDS 预算检查后才生效。设为 `false` 同时关闭两项。 |
 | `qk-interleave` | `0` | `0/1/2/4`，QK 独立 MMA 累加链的调度宽度。`0` 关闭，`1` 串行但使用相应预加载/guard 策略，`2/4` 交错相应数量的输出片段。不是 wave 数。 |
-| `pv-interleave` | `0` | `0/1/2/4`，PV 独立 MMA 累加链的调度宽度，各值含义同上。 |
 | `qk-guard-group` | `2` | 整数 `-1..32`，QK 调度 guard 分组：`-1` 在每条 MMA 前后加 guard；`0` 不加；正值 N 在每 N 条 MMA 后加一个，末尾不足 N 条也加。 |
 | `pv-guard-group` | `-1` | 整数 `-1..32`，PV guard 分组，规则与 QK 相同。对应 interleave 关闭时不独立启用调度。 |
 | `qk-prefetch-words` | `32` | 非负整数，QK 交错候选中不同 B 操作数的寄存器占用预算，单位 words/thread；`0` 拒绝所有 QK 交错候选。 |
+
+做消融实验时，在同一份配置的 `options` 中加入 `"pipeline-optimize": false`，其他参数保持不变。省略它与显式设置 `true` 等价。该开关独立于旧的手工流水 `pipeline`，也不关闭动态循环 `num_stages` 请求的通用多版本缓冲和预取。可在 `block-to-llvm.log` 中查找 `V double buffer:` 和 `Cross BN K0 plan: buffer=` 确认物理规划结果。
+
+以下三项由 Pass 自动决定，独立于 `pipeline-optimize`。在 `options` 中加一项即可单独消融，例如 `"ablate": "lds-prefetch"`。直接运行 `weftc` 时可重复传入不同的 `--ablate=...` 组合消融。
+
+| `ablate` 值 | 关闭的优化 | 默认行为 |
+| --- | --- | --- |
+| `global-prefetch` | 全局内存预取 | 在 ThreadIR 中寻找可安全提前到 exp2 前的普通全局读取。直接 DMA 路径可能没有匹配的读取。 |
+| `fragment-retention` | 不变片段常驻 | 同时控制 BlockIR 和 FragmentIR 两个阶段。按循环携带的数据量估算空间，只保留能完整放下的可复用片段。 |
+| `lds-prefetch` | LDS 片段预取 | 根据已常驻的数据量和 MMA 操作数宽度估算提前距离，受首次消费者和依赖边界限制。归约处使用更短的窗口。 |
 
 Guard 是约束编译器指令调度的屏障，不是额外的 GPU 线程同步。预取距离和交错宽度增大通常会增加同时存活的值；数值合法并不意味着一定匹配变换或提升性能。
 
 ## 5. Softmax、因果掩码与归约
 
+编译器默认检查三角掩码的起点和动态偏移能否在整个工作组内保持一致。若可以判定整个 tile 都不需要遮蔽，则生成快速路径。跨越掩码边界或索引可能回绕时仍按元素计算。strict 模式保留原来的浮点加法，只有允许近似计算时才能旁路零掩码加法。显式 CP-SAT 调度默认跳过这项优化。
+
+在 `math="approx"` 且没有 CP-SAT 显式调度时，编译器独立尝试以下优化。
+
+- Block IR Pass 验证 wave64 行归属、在线归一化递推和最终除法后，以 8 为默认阈值延迟更新指数基准。需要输出行最大值或分母的内核保留原递推。日志中可查找 `Block lazy softmax base`。
+- LLVM O3 阶段的局部归约 Pass 对每行至少 16 个输入、带无穷初值的 FP32 `maxnum` / `minnum` 构建三路分组树。它按向量数据流识别归约，不要求 Attention 或特定 shuffle 布局。日志中可查找 `Local reduction trees`。
+
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
-| `causal-mask` | `"off"` | 因果掩码的 lowering 优化：`"off"` 不启用该优化；`"i32"` 使用整数比较路径；`"finite"` 使用有限 score 假设进一步简化并忽略 signed-zero 差异。`off` 不会移除 DSL 已定义的因果掩码，开启也不会将非因果算法改成因果算法。 |
-| `mask-add-bypass` | `"off"` | `"off"` / `"approx"`，使有效位置的零 mask 加法直通；`approx` 要求 `math="approx"`，允许忽略相应加零的零符号差异。当前不接受旧的 `"legal"` 值。 |
+| `causal-mask` | `"auto"` | Pass 在证明坐标范围安全时使用 i32 或 tile 内相对比较。只有 `math="approx"` 且内核声明 `weft.finite_scores`，并且浮点环境允许忽略零的符号时，才自动将匹配的掩码加法改为直接选择分数或 −∞。可用 `"ablate": "causal-mask"` 禁用。旧值 `off/i32/finite` 仍可覆盖自动模式，显式 `finite` 即承诺分数有限且忽略零的符号。因果语义由 DSL 定义。 |
+| `mask-add-bypass` | 随 `math` 选择 | `"off"` / `"approx"`，使有效位置的零 mask 加法直通；`approx` 要求 `math="approx"`，允许忽略相应加零的零符号差异。当前不接受旧的 `"legal"` 值。 |
 | `softmax-fragments` | `"off"` | `"off"` 不调度；`"fragment"` 按片段安排 exp2、转换等生产者；`"pv"` 进一步按实际 PV MMA 使用点安排这些片段。保留原有 FP32 求和 DAG 与内存/MMA 顺序。 |
-| `lazy-softmax-base` | `"off"` | `"off"` 或 `0` 关闭；有限阈值 `0 < T <= 15` 开启，延迟 online softmax 基准更新及重缩放。示例为 `8`；小数写成字符串，如 `"8.5"`。当前主流水仅在非 strict 且未启用 CP-SAT 时尝试此变换。 |
-| `softmax-cvt-pack` | `"off"` | `"off"` / `"rtz"`，后者使用向零舍入的 FP32→FP16 打包转换，改变概率值转换的舍入行为。 |
-| `local-reduce` | `"off"` | `"off"` 关闭；`"legal"` 只进行可证明合法的线程内归约重排；`"approx"` 允许近似浮点重结合，要求 `math="approx"`。将长串行归约拆成多条部分累加链后合并。 |
+| `rounding` | `"rne"` | `"rne"` 舍入到最近值，正好居中时取偶数。`"rtz"` 向零舍入，仅在 `math="approx"` 或 `"mmac-exp2"` 时对匹配的 softmax 权重执行 FP32→FP16 打包转换。 |
+| `local-reduce` | 随 `math` 选择 | `"off"` 关闭；`"legal"` 只进行可证明合法的线程内归约重排；`"approx"` 允许近似浮点重结合，要求 `math="approx"`。将长串行归约拆成多条部分累加链后合并。 |
 | `local-reduce-chains` | `4` | 整数 `2..16`，部分累加链数量；链数越多通常需要更多寄存器。 |
 | `local-reduce-min-inputs` | `16` | 触发局部归约优化的最小输入数，整数，必须满足 `2 * local-reduce-chains <= N <= 2048`。即使 `local-reduce="off"`，该组合仍会被验证。 |
 | `local-reduce-ops` | `"all"` | `"all"` 或 `add,mul,and,or,xor,min,max` 的非空逗号分隔子集，例如 `"add,max"`。不能写成 JSON 数组或带空项的字符串。 |
-| `defer-lane-sum` | `"off"` | `"off"` 关闭；`"legal"` 延后符合条件的整数跨 lane 求和；`"approx"` 允许浮点求和延后到循环外，要求 `math="approx"`。只对可证明符合递推条件的循环生效。 |
+| `defer-lane-sum` | 随 `math` 选择 | `"off"` 关闭；`"legal"` 延后符合条件的整数跨 lane 求和；`"approx"` 允许浮点求和延后到循环外，要求 `math="approx"`。只对可证明符合递推条件的循环生效。 |
 | `defer-lane-sum-wave-size` | `0` | `0` 交由驱动确定；启用 `defer-lane-sum` 时当前编译链要求 wave64，因此显式值应为 `64`，`32` 会报错。该值不是 block 的线程数。 |
 
 ### 5.1 Attention 主循环的 LLVM 优化
 
-以下五项默认关闭。它们要求 `math="approx"`、`llvm-opt=3`、启用 `lazy-softmax-base` 且未使用 CP-SAT 显式调度。Pass 在寄存器存活期处理之后匹配 wave64 的双行 Max 归约。未匹配的结构保持原状。
+这些优化要求 `math="approx"`、`llvm-opt=3` 且未使用 CP-SAT 显式调度。Pass 在寄存器存活期处理后匹配 wave64 的 Attention 主循环。未匹配的结构保持原状。
 
-| 参数 | 默认值 | 含义与可选值 |
+以下优化由 LLVM 后期 Pass 自动选择。编译器通过 `HWSpecification` 查询指令支持，目前仅在 BW1000（`gfx936`）上尝试。可用 `"ablate": "acc-init-mov64"` 等配置单独关闭一项。
+
+| `ablate` 值 | 自动决策 | 日志字段 |
 | --- | --- | --- |
-| `selective-address-hoist` | `0` | `1` 让 LICM 复用 K 读地址、部分 64 位 DMA 偏移和第一组 V 矩阵读地址。保留另一组地址的局部计算以控制寄存器占用。依赖 `register-lifetimes=1` 生成的地址标记。 |
-| `qk-init-mov64` | `0` | `1` 用两条 `v_mov_b64_e32` 初始化每个 QK 累加器的四个元素，保留当前行的动态基准。用于支持该指令的目标，例如 gfx936。 |
-| `local-reduce-tree` | `0` | `3` 将每行 32 个分数和负无穷初值按三路分组构建 Max 归约树。与 `local-reduce-chains` 分开控制。 |
-| `defer-lane-max` | `0` | `1` 先用 lane 局部最大值做 wave 投票，仅在重标定分支执行四次跨 lane 交换。若数值最大值还被其他计算使用，保持原路径。 |
-| `relative-mask-immediates` | `0` | `1` 在 wave64 Attention 主循环中，将两行的因果掩码边界分别减去 lane 的列基址和高半区偏移，再与 0 到 63 的立即数比较。仅在能证明边界范围和列映射时改写。 |
-| `interleave-pv-packs` | `0` | `1` 在前八个 P 片段打包后，交错安排 V 读取、PV 矩阵计算和其余打包。要求 `softmax-fragments="fragment"` 和匹配的读取、同步及数据依赖。 |
+| `address-hoist` | 根据循环携带值、不变 MMA 输入和地址数量估算寄存器开销。预算允许时，选择性地解除带标记的 DMA 和矩阵读地址限制，交给 LICM 复用。 | `addresses` |
+| `acc-init-mov64` | 当目标支持 64 位向量移动及对应的 MMA，且初值来自同一个动态行基准时，用两条 `v_mov_b64_e32` 初始化四个 FP32 元素。 | `qk-init` |
+| `pv-pack-interleave` | 在 `softmax-fragments="fragment"` 下检查矩阵读取、MMA、同步点及数据依赖。匹配后将 V 读取和 PV 计算插入 P 打包的后半段。 | `pv-packs` |
+| `relative-mask-immediates` | 证明边界范围和列映射后，从行边界减去 lane 列基址和高半区偏移，再与 0 到 63 的立即数比较。 | `Relative mask immediates` |
 
-可在 `block-to-llvm.log` 搜索 `Attention loop:`。本例完整命中时输出 `addresses=37 qk-init=16 max-tree=1 defer-max=1 pv-packs=1`。其中 `addresses` 是移动或移除的地址标记数。复测各项时可保持 group16 和 PV 交错不变，单独切换前四项。将五项都设为 0 可关闭整个后期优化。
+相对掩码比较独立于 `softmax-fragments` 的模式。旧配置中的 `relative-mask-immediates=0` 仍可禁用该优化，`1` 仍需通过硬件和 IR 检查。
+
+Pass 还会检查能否用各 lane 的局部最大值完成 wave 投票。只有投票结果和空行状态不变、其他路径不依赖数值最大值时，才把跨 lane 的 Max 归约移到需要重缩放的分支。日志中的 `defer-max` 是成功改写的循环数。
+
+可在 `block-to-llvm.log` 搜索 `Attention loop:`。例如 `addresses=3 qk-init=16 defer-max=1 pv-packs=1` 表示移动或移除了 3 处地址标记，优化了 16 个累加器的初始化，并交错调度了 1 个 PV 窗口。关闭一项优化可能改变后续 Pass 的匹配结果。
 
 ## 6. Workgroup 顺序
 
 | 参数 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
 | `workgroup-group-size` | `0` | 非负整数，每个 head 分组处理的 query tile 数量。`0` 关闭重排；正值开启，支持不足一个完整组的尾组。改变逻辑 block ID 映射，不改变 launch grid。 |
-| `workgroup-flatten-batch` | `false` | 设为 `1` 将 z 轴 batch 与 y 轴 head 一起分组，要求 query=x、head=y 和静态正的 batch 范围。尾组宽度按剩余 query tile 数计算。仅在 `workgroup-group-size>0` 时生效。 |
+| `workgroup-flatten-batch` | `false` | 设为 `1` 将 z 轴 batch 与 y 轴 head 一起分组，要求 query=x、head=y。尾组宽度按剩余 query tile 数计算。仅在 `workgroup-group-size>0` 时生效。 |
 | `workgroup-reverse` | `false` | `0/1`、布尔值 `false/true` 或字符串 `"false"/"true"`。启用分组时反转逻辑 query 顺序；`group-size=0` 时不独立生效。 |
-| `workgroup-query-axis` | `"y"` | `"x"` / `"y"` / `"z"`，query tile 所在的 block 轴。示例设为 `"x"` 以匹配对应 Python DSL。 |
-| `workgroup-head-axis` | `"x"` | `"x"` / `"y"` / `"z"`，head 所在的 block 轴，须与 query 轴不同。示例设为 `"y"`。不接受脚本层的 `"auto"`。 |
 
-重排要求各 workgroup 相互独立。动态 query 轴通过序列长度参数和 query tile 大小得到范围。head 轴和参与分组的 batch 轴需要静态范围。
+DSL 路径下，编译器根据 Q 的分块访问、张量形状和 launch grid 自动推导 query 和 head 轴。无法可靠推导时跳过重排。已有配置中显式指定的轴仍然生效。
+
+重排要求各 workgroup 相互独立。动态 query 轴通过序列长度参数和 query tile 大小得到范围。head 轴需要静态范围，batch 轴可以是静态正整数，也可以直接绑定到 `wl.dim("batch")`。
+
+MHA、GQA、SWA 和 Flash-Decoding 示例都接受 `--batch`，默认值为 `1`。同一份动态 batch 的 HSACO 可以用不同的 batch 大小启动。旧版 MHA、GQA 和 SWA 的 kernel 签名缺少最后一个 `batch` 参数，需重新编译。
 
 ## 7. 地址、循环、同步及 LLVM 清理
 
@@ -255,14 +216,15 @@ CP-SAT 要求 `pipeline=0`，并接管 Fragment 调度，停用多项启发式�
 | 环境变量 | 默认值 | 含义与可选值 |
 | --- | --- | --- |
 | `WEFT_GM_TO_SHM_MODE` | `"legacy"` | `"legacy"`：保留常规拷贝路径；`"async"`：将可处理的 global→shared 拷贝提升为异步任务；`"sync"`：先建模任务，再降回同步拷贝；`"hybrid"`：优先直接异步 DMA，无法使用合法直接包的布局可回退同步。显式 DMA 宽度约束不能靠回退绕过。 |
-| `WEFT_GM_TO_SHM_ALIGNMENT` | `"0"`（未设置） | 字节对齐保证，字符串形式的 `0` 或正的 2 次幂，如 `"4"`、`"8"`、`"16"`。`0` 使用元素对齐或已有拷贝对齐信息；正值是调用者对所有提升后 tile 起始地址的保证，不会自动对齐地址或补 padding。legacy 路径不使用该提升参数。 |
+
+编译器根据共享内存分配、视图偏移和步长逐个推导 DMA 宽度。外部指针缺少对齐证明时，生成的内核检查 tile 起始地址，未对齐时使用普通拷贝。可在 DSL 中用 `wl.global_mem(..., alignment=16)` 单独声明某个参数的基地址对齐，启动器会检查实际地址。该声明不保证行跨度和切片偏移。
 
 Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只有直接调用后端、未设置该环境变量且启用 CP-SAT 时，后端才会默认选择 async；不能假定 Python 入口也自动切换。
 
 ## 常见组合约束
 
 - `dma-pack="useKPack"` 或 `"noKPack"` 必须搭配环境中的 `"async"`，不是 `"hybrid"`。
-- `mask-add-bypass`、`local-reduce`、`defer-lane-sum` 中任意一个设为 `"approx"`，都要求 `math="approx"`。若将本示例改为 strict，应同时调整这些开关及 QK 分块。
+- `mask-add-bypass`、`local-reduce`、`defer-lane-sum` 中任意一个设为 `"approx"`，都要求 `math="approx"`。若将本示例改为 strict，联动会自动取消，还需设 `qk-tile=128` 来保持完整的 QK 归约维度。
 - `qk-tile`、`vo-tile` 是 head dimension 上的分块，不是 DSL 的 BM/BN，也不负责修改输入形状。显式值优先于对应 DSL 提示，`0` 才交由自动选择。
 - `k-dma="64-swizzle"` 与 `swizzle-k="8:6"` 是两项不同约束；示例已移除这两个手动约束，以便优先使用 DMA128。
 - `local-reduce-chains=16` 时，`local-reduce-min-inputs` 至少为 `32`；保留默认 `16` 会报错。
@@ -270,14 +232,14 @@ Python `PipelineConfig.load()` 默认补入 `WEFT_GM_TO_SHM_MODE="legacy"`。只
 
 ## 显式切分 D 的因果 MHA
 
-[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_causal_dynshape_tileD.py`](mha_causal_dynshape_tileD.py) 单独选用。该预设使用 `wmma-layout="3.4"`、自动 Q/K 行内 XOR 和 `relative-mask-immediates=1`。不传 `--pipeline` 时示例仍使用默认的 3.3 配置。
+[`attention.causal.tileD.wmma34.pipeline.json`](attention.causal.tileD.wmma34.pipeline.json) 供 [`mha_causal_dynshape_tileD.py`](mha_causal_dynshape_tileD.py) 单独选用。该预设使用 `wmma-layout="3.4"`、自动 Q/K 行内 XOR 和自动相对掩码比较。不传 `--pipeline` 时示例仍使用默认的 3.3 配置。
 
 在仓库根目录运行以下命令可生成 LLVM IR。
 
 ```bash
 cmake --build Weft/build --target weftc -j8
 PYTHONPATH=Weft/python python3 Weft/python/examples/mha_causal_dynshape_tileD.py \
-  --stage compile --compiler Weft/build/bin/weftc --q-len 4096 --kv-len 4096 \
+  --stage compile --compiler Weft/build/bin/weftc --batch 4 --q-len 4096 --kv-len 4096 \
   --pipeline Weft/python/examples/attention.causal.tileD.wmma34.pipeline.json
 ```
 

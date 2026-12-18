@@ -1189,13 +1189,6 @@ class WeftFragIRReorder : public impl::WeftFragIRReorderBase<WeftFragIRReorder> 
 std::unique_ptr<Pass> createWeftFragIRReorderPass() {
   return std::make_unique<WeftFragIRReorder>();
 }
-bool parseVDoubleBufferOption(llvm::StringRef argument, bool &enabled, bool &consumed) {
-  consumed = argument.starts_with("--v-double-buffer");
-  if (!consumed) return true;
-  if (!argument.consume_front("--v-double-buffer=") || (argument != "0" && argument != "1")) return false;
-  enabled = argument == "1";
-  return true;
-}
 std::unique_ptr<Pass> createLowerWeftFragmentsPass() {
   return std::make_unique<LowerWeftFragments>();
 }

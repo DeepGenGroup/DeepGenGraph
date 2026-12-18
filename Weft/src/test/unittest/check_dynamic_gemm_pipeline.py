@@ -86,6 +86,33 @@ def check(artifacts):
         print(f'PASS GEMM {m}x{n}x{k}, block=({x},{y}), MMAC={model.mmac_count}, DMA={model.dma_count}', flush=True)
 
 
+def check_scheduling_budget(artifacts):
+    # The 64x64 accumulator costs 16 words per lane. Model varying amounts of
+    # already retained input on the same loop without changing the GEMM DAG.
+    source = (artifacts / 'kernel.block.mlir').read_text()
+    assert source.count('weft.pipeline_hint =') == 1
+    driver = Path(os.environ.get('WEFT_EXE_PATH', ROOT / 'Weft/build/bin/weftc')).resolve()
+    env = dict(os.environ, WEFT_GM_TO_SHM_MODE='async')
+    for retained, expected, flags in [
+            (0, (8, 4), []), (96, (4, 2), []), (112, None, []),
+            (0, None, ['--ablate=lds-prefetch']),
+            (96, (8, 0), ['--k-lds-prefetch=8']),
+            (0, None, ['--k-lds-prefetch=8', '--ablate=lds-prefetch'])]:
+        (artifacts / 'pressure.mlir').write_text(source.replace(
+            'weft.pipeline_hint =', f'weft.retained_words = {retained} : i32, weft.pipeline_hint ='))
+        result = subprocess.run(
+            [driver, '--input_ir=weft.block_ir', '--input=pressure.mlir', '--output=pressure.ll',
+             '--math=approx', '--wmma-layout=3.3', '--uniform-masks=1', '--llvm-opt=0', *flags],
+            cwd=artifacts, env=env, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stderr[-2000:]
+        match = re.search(r'Fragment LDS prefetch: distance=(\d+), reduction-distance=(\d+)',
+                          result.stderr)
+        actual = tuple(map(int, match.groups())) if match else None
+        assert actual == expected, (retained, flags, actual, expected)
+        assert 'PrefetchGlobalPackets:' in result.stderr
+    print('PASS GEMM adaptive LDS distances, debug override and independent ablation')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts', type=Path, help='Reuse an existing DSL compile directory')
@@ -104,7 +131,9 @@ def main():
         subprocess.run(['python3', str(ROOT / 'Weft/python/examples/gemm_dyn_shape.py'),
                         '--stage', 'compile', '--output-dir', directory, '--pipeline', str(pipeline)],
                        env=env, check=True, capture_output=True, text=True, timeout=240)
-        check(next(Path(directory).glob('Gemm-*')))
+        artifacts = next(Path(directory).glob('Gemm-*'))
+        check(artifacts)
+        check_scheduling_budget(artifacts)
 
 
 if __name__ == '__main__':

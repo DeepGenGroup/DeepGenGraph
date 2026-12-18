@@ -23,7 +23,7 @@ class StagedCompilerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.example = runpy.run_path(str(EXAMPLE))
-        cls.kernel = cls.example['Attn_p2']
+        cls.kernel = cls.example[EXAMPLE.stem]
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -47,9 +47,9 @@ class StagedCompilerTests(unittest.TestCase):
         broken._ast = self.kernel.ast
         broken._ast.body = ast.parse('unsupported_python_call()').body
         parsed = parse_and_get_ast(broken)
-        self.assertEqual(parsed.metadata.name, 'Attn_p2')
+        self.assertEqual(parsed.metadata.name, EXAMPLE.stem)
         self.assertEqual([a.abi for a in parsed.metadata.arguments],
-                         ['pointer'] * 4 + ['i64', 'i64'])
+                         ['pointer'] * 4 + ['i64'] * 3)
         with self.assertRaises(ValueError):
             ast_to_graphir(parsed, output_dir=self.directory)
         parsed.ast.body = [ast.copy_location(ast.Pass(), parsed.ast.body[0])]
@@ -58,8 +58,8 @@ class StagedCompilerTests(unittest.TestCase):
         reopened = CompiledKernel.load(compiled.directory)
         self.assertIsNone(reopened.module)
         self.assertEqual(reopened.metadata, compiled.metadata)
-        self.assertEqual(reopened.launch_config(qLen=129, kvLen=11)['gridDims'],
-                         [2, self.example['H'], self.example['B']])
+        self.assertEqual(reopened.launch_config(qLen=129, kvLen=11, batch=3)['gridDims'],
+                         [2, self.example['H'], 3])
         self.assertTrue((compiled.directory / 'kernel.ast.txt').is_file())
 
     def test_pipeline_json_and_rebuild_failure_invalidates_artifacts(self):
@@ -73,6 +73,8 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertIn('--qk-tile=64', flags)
         self.assertIn('--math=approx', flags)
         self.assertNotIn('--math=strict', flags)
+        for key in ('mask-add-bypass', 'local-reduce', 'defer-lane-sum'):
+            self.assertIn(f'--{key}=approx', flags)
         self.assertEqual(env['WEFT_GM_TO_SHM_MODE'], 'async')
         with patch.object(compiler, '_invoke', side_effect=compiler.KernelBuildError('failed')):
             with self.assertRaises(compiler.KernelBuildError):
@@ -81,6 +83,95 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertEqual(reopened.completed_stage, 'graph_ir')
         self.assertIsNone(reopened.llvm_ir)
         self.assertIsNone(reopened.hsaco)
+
+    def test_pipeline_math_defaults_and_boolean_flags(self):
+        config = PipelineConfig.load({'options': {
+            'math': 'approx', 'local-reduce': 'legal', 'defer-lane-sum': 'off',
+            'uniform-masks': True, 'fuse-mask-add': False,
+        }})
+        flags = config.flags(3)
+        self.assertIn('--mask-add-bypass=approx', flags)
+        self.assertIn('--local-reduce=legal', flags)
+        self.assertIn('--defer-lane-sum=off', flags)
+        self.assertNotIn('--local-reduce=approx', flags)
+        self.assertNotIn('--defer-lane-sum=approx', flags)
+        self.assertIn('--uniform-masks=1', flags)
+        self.assertIn('--fuse-mask-add=0', flags)
+        self.assertNotIn('mask-add-bypass', config.options)
+        for mode in ('strict', 'mmac', 'mmac-exp2', 'mmac-recip'):
+            flags = PipelineConfig({'math': mode}).flags(3)
+            self.assertFalse(any(flag.endswith('=approx') for flag in flags))
+
+    def test_pass_managed_scheduling(self):
+        internal = {'prefetch-packets', 'retain-fragment-words',
+                    'pv-interleave', 'lazy-softmax-base', 'local-reduce-tree',
+                    'uniform-masks', 'defer-lane-max',
+                    'workgroup-query-axis', 'workgroup-head-axis',
+                    'k-lds-prefetch', 'k-tail-prefetch', 'selective-address-hoist',
+                    'qk-init-mov64', 'interleave-pv-packs',
+                    'relative-mask-immediates', 'causal-mask'}
+        for path in EXAMPLE.parent.rglob('*.json'):
+            self.assertFalse(internal & json.loads(path.read_text()).get('options', {}).keys(), path)
+        for path in EXAMPLE.parent.glob('*.pipeline*.json'):
+            flags = PipelineConfig.load(path).flags(3)
+            self.assertFalse(internal & {flag[2:].split('=')[0] for flag in flags}, path)
+        for group in ('global-prefetch', 'fragment-retention', 'lds-prefetch',
+                      'address-hoist', 'acc-init-mov64', 'pv-pack-interleave',
+                      'relative-mask-immediates', 'causal-mask'):
+            config = PipelineConfig({'ablate': group, 'pipeline-optimize': False})
+            self.assertIn(f'--ablate={group}', config.flags(3))
+            self.assertIn('--pipeline-optimize=0', config.flags(3))
+
+    def test_workgroup_axes_survive_io_specialization(self):
+        weftc = EXAMPLE.parents[2] / 'build/bin/weftc'
+        if not weftc.is_file():
+            self.skipTest('requires weftc')
+        # Stop at FragmentIR to check the early reorder path without GPU codegen.
+        built = compiler.compile_kernel(self.kernel, stage='block_ir', compiler=weftc,
+                                        output_dir=self.directory, gpu_arch='gfx936')
+        config = PipelineConfig.load(self.kernel.options['pipeline'])
+        dump = self.directory / 'fragment.mlir'
+        result = subprocess.run(
+            [weftc, '--input_ir=weft.block_ir', f'--input={built.block_ir}',
+             '--output=kernel.ll', *config.flags(3), '--cpsat-export=problem.json',
+             f'--cpsat-dump-ir={dump}', '--cpsat-stop-after=1'],
+            cwd=self.directory, text=True, capture_output=True, timeout=60,
+            env={**os.environ, 'GPU_ARCH': 'gfx936', **config.environment})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group = config.options['workgroup-group-size']
+        self.assertTrue(f'weft.workgroup_order = array<i64: {group}, 0, 1,' in dump.read_text(),
+                        'expected query=x and head=y after IO specialization')
+
+    def test_target_arch_reaches_llvm_passes_and_resumed_codegen(self):
+        with patch.object(compiler, '_invoke', side_effect=self.invoke):
+            compiled = compiler.compile_kernel(self.kernel, stage='llvm', gpu_arch='gfx942',
+                                               compiler=self.tool, output_dir=self.directory,
+                                               env={'GPU_ARCH': 'gfx936'})
+            self.assertEqual(self.commands[-1][1]['GPU_ARCH'], 'gfx942')
+            reopened = CompiledKernel.load(compiled.directory)
+            with patch.dict(os.environ, {'GPU_ARCH': 'gfx936'}):
+                compiler.graphir_to_llvmir(reopened, compiler=self.tool)
+                self.assertEqual(self.commands[-1][1]['GPU_ARCH'], 'gfx942')
+                compiler.llvmir_to_binary(reopened, codegen=self.tool)
+                self.assertEqual(self.commands[-1][1]['GPU_ARCH'], 'gfx942')
+
+    def test_standalone_lowering_records_arch_for_codegen(self):
+        compiled = self.graph()
+        with patch.object(compiler, '_invoke', side_effect=self.invoke):
+            compiler.graphir_to_llvmir(compiled, compiler=self.tool, env={'GPU_ARCH': 'gfx942'})
+            self.assertEqual(self.commands[-1][1]['GPU_ARCH'], 'gfx942')
+            compiler.llvmir_to_binary(compiled, codegen=self.tool)
+            self.assertEqual(self.commands[-1][1]['GPU_ARCH'], 'gfx942')
+
+    def test_pipeline_optimize_ablation(self):
+        preset = PipelineConfig.load(self.kernel.options['pipeline'])
+        self.assertFalse({'pipeline-optimize', 'v-double-buffer', 'cross-bn-k0'}
+                         & preset.options.keys())
+        space = {'options': {'pipeline-optimize': [True, False]}}
+        configs = autotune(space)(copy(self.kernel)).autotune.configs(preset)
+        enabled, disabled = (cfg.flags(3) for cfg in configs)
+        self.assertCountEqual(enabled, [*preset.flags(3), '--pipeline-optimize=1'])
+        self.assertCountEqual(disabled, [*preset.flags(3), '--pipeline-optimize=0'])
 
     def test_direct_compile_and_relocated_bundle_resume_without_frontend(self):
         with patch.object(compiler, '_invoke', side_effect=self.invoke), \

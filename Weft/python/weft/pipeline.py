@@ -50,6 +50,10 @@ class PipelineConfig:
         options = {"pipeline": 0, "reorder": 1, "pack-shared": 1,
                    "wmma-layout": "3.3", "math": "strict",
                    "llvm-opt": 3 if opt_level == 3 else 0, **self.options}
+        # Resolve after tuning overrides so changing math never leaves stale modes.
+        if options["math"] == "approx":
+            for key in ("mask-add-bypass", "local-reduce", "defer-lane-sum"):
+                options.setdefault(key, "approx")
         return [f"--{key}={int(value) if isinstance(value, bool) else value}"
                 for key, value in options.items()]
 

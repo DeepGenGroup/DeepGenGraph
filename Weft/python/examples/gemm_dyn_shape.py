@@ -12,7 +12,7 @@ compile 返回 LLVM IR 路径；执行模式返回 C；metadata 自动从 DSL �
 不预设动态步长对齐，由 Pass 生成运行时检查。
 MODE=async 独立开启 copy 到 async_copy 的转换；循环属性只控制流水线调度。
 --pipeline 可指定其他配置，直接使用其内容；实际配置保存在 build.json 中。
-M/N/K 是运行期参数，不参与编译特化；静态 tile 为 128x128x32，尾块使用 mask。
+M/N/K 是运行期参数，不参与编译特化；静态 tile 为 64x64x32，尾块使用 mask。
 Pass 自动剥离 K 尾块；M/N 完整且地址对齐时主循环使用 A/B 双缓冲预取。
 GPU 上与 torch.mm 对比，输出正确性、计时及 TFLOPS。
 """
@@ -26,11 +26,13 @@ from weft.language import _BlockIdx
 
 M, N, K = wl.dim("m"), wl.dim("n"), wl.dim("k")
 BM, BN, BK = 64, 64, 32
+# 可为 A、B 分别传 alignment=16，保证 data_ptr() 按 16 字节对齐。
+# 示例省略该参数，保留对任意合法 FP16 指针的支持。动态 K/N 行跨度仍单独检查。
 AType = wl.global_mem((M, K), wl.f16, strides=(K, 1))
 BType = wl.global_mem((K, N), wl.f16, strides=(N, 1))
 CType = wl.global_mem((M, N), wl.f16, strides=(N, 1))
 
-# [BM,BK] = 8KiB [BN,BK] = 8KiB, 共 16KiB
+# A 和 B 各占 4 KiB，双缓冲共 16 KiB。
 
 
 @kernel_global(

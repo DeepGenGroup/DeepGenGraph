@@ -1,6 +1,7 @@
 // Hoist a bounded batch of ordinary global reads across exp2 in late ThreadIR.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "ThreadSchedulePlan.h"
+#include "Analysis/SchedulingBudget.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -134,13 +135,21 @@ private:
     if (auto module = function->getParentOfType<ModuleOp>())
       if (auto triple = module->getAttrOfType<StringAttr>("llvm.target_triple"))
         if (!triple.getValue().empty() && !llvm::Triple(triple.getValue()).isAMDGPU()) return;
+    unsigned budget = maxWords;
+    if (budget == scheduling::Automatic) {
+      budget = scheduling::GlobalWords;
+      function.walk([&](math::Exp2Op exp) {
+        budget = std::min(budget, scheduling::windowBudget(exp));
+      });
+    }
     unsigned packets = 0;
-    function.walk([&](Block *block) { packets += prefetch(*block, maxWords); });
+    if (budget)
+      function.walk([&](Block *block) { packets += prefetch(*block, budget); });
     // Replaying must not move another maxWords past the same exp2. Also keep
     // the legacy LLVM entry point from applying a second prefetch budget.
-    markFunction(function, Marker, std::to_string(maxWords));
+    markFunction(function, Marker, std::to_string(budget));
     llvm::errs() << "PrefetchGlobalPackets: " << packets << " packets, at most "
-                 << maxWords << " register words per block phase (ThreadIR)\n";
+                 << budget << " register words per block phase (ThreadIR)\n";
   }
 };
 } // namespace

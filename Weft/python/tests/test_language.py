@@ -64,10 +64,11 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(ns["calls"], [])
 
     def test_dynamic_attention_end_to_end(self):
-        example = runpy.run_path(str(ROOT / "Weft/python/examples/mha_attention_causal_dynshape.py"))
-        kernel = example["Attn_p2"]
+        example = runpy.run_path(str(ROOT / "Weft/python/examples/mha_causal_dynshape.py"))
+        kernel = example["mha_causal_dynshape"]
         module = fr.compile(kernel, verify=TOOL.is_file())
         text = module.text
+        self.assertIn("weft.finite_scores", text)
         for op, count in (("weftgraph.load ", 3), ("weftgraph.store ", 1),
                           ("weftgraph.gemm ", 2), ("weftgraph.online_softmax ", 1),
                           ("affine.for ", 1), ("scf.if ", 1)):
@@ -75,15 +76,15 @@ class LanguageTests(unittest.TestCase):
         self.assertNotIn("vector<", text)
         self.assertNotIn("alloc_shm", text)
         self.assertIn("strided<[?, ?, 1, 128]>", text)
-        self.assertIn("weft.seq_len_args = array<i64: 4, 5, 5, 4>", text)
+        self.assertIn("weftgraph.dim_args = {batch = 6 : i64, kvLen = 5 : i64, qLen = 4 : i64}", text)
         self.assertIn("weftgraph.buffer_bindings", text)
         self.assertIn("0xFF800000 : f32", text)
-        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097)["gridDims"], [33, 32, example["B"]])
-        self.assertEqual(module.launch_config(qLen=1, kvLen=1)["gridDims"], [1, 32, example["B"]])
+        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097, batch=3)["gridDims"], [33, 32, 3])
+        self.assertEqual(module.launch_config(qLen=1, kvLen=1, batch=1)["gridDims"], [1, 32, 1])
         with self.assertRaisesRegex(ValueError, "missing runtime"):
-            module.launch_config(qLen=32)
+            module.launch_config(qLen=32, kvLen=32)
         with self.assertRaisesRegex(ValueError, "positive integer"):
-            module.launch_config(qLen=0, kvLen=32)
+            module.launch_config(qLen=0, kvLen=32, batch=1)
         self.assertEqual(fr.compile(kernel, verify=False).text, text)
         self.assertNotIn(" loc(", fr.compile(kernel, verify=False, locations=False).text)
         path = Path(self.directory.name) / "attention.mlir"
@@ -96,8 +97,9 @@ class LanguageTests(unittest.TestCase):
             self.assertIn("weftgraph.online_softmax", optimized.stdout)
 
     def test_noncausal_attention_full_kv_loop_and_score_tail_mask(self):
-        kernel = runpy.run_path(str(ROOT / "Weft/python/examples/mha_attention_noncausal_dynshape.py"))["Attn_p2"]
+        kernel = runpy.run_path(str(ROOT / "Weft/python/examples/mha_noncausal_dynshape.py"))["mha_noncausal_dynshape"]
         text = fr.compile(kernel, verify=TOOL.is_file(), locations=False).text
+        self.assertNotIn("weft.finite_scores", text)
         loop = next(line for line in text.splitlines() if "affine.for " in line)
         self.assertIn("to affine_map<(d0) -> (d0)>(%kvLen) step 128", loop)
         self.assertNotIn("%qLen", loop)
@@ -417,7 +419,7 @@ class LanguageTests(unittest.TestCase):
                                input=graph.text, text=True, capture_output=True, timeout=60)
         self.assertEqual(block.returncode, 0, block.stderr)
         result = subprocess.run([str(PIPELINE_TOOL),
-                                 "--weft-promote-gm-to-shm-async=assume-alignment=16",
+                                 "--weft-promote-gm-to-shm-async",
                                  "--weft-multiversion-buffer",
                                  "--weft-auto-pipeline", "--verify-each"],
                                 input=block.stdout, text=True, capture_output=True, timeout=60)
@@ -430,7 +432,7 @@ class LanguageTests(unittest.TestCase):
         # serial loop. The budget survives GraphIR-to-BlockIR lowering.
         self.assertIn("weft.shm_max_budget = 2048 : i64", block.stdout)
         limited = subprocess.run(
-            [str(PIPELINE_TOOL), "--weft-promote-gm-to-shm-async=assume-alignment=16",
+            [str(PIPELINE_TOOL), "--weft-promote-gm-to-shm-async",
              "--weft-multiversion-buffer", "--weft-auto-pipeline", "--verify-each"],
             input=block.stdout.replace("weft.shm_max_budget = 2048", "weft.shm_max_budget = 2047"),
             text=True, capture_output=True, timeout=60)
@@ -439,6 +441,21 @@ class LanguageTests(unittest.TestCase):
         self.assertNotIn("pipeline.scheduled", limited.stdout)
         self.assertNotIn("pipeline.buffer_versioned", limited.stdout)
         self.assertEqual(limited.stdout.count("weft.alloc_buffer"), 2)
+
+    def test_finite_score_contract(self):
+        for value in ('', 'finite_scores=False', 'finite_scores=True'):
+            graph = self.compile(f"""
+                @kernel_global({value})
+                def test():
+                    pass
+            """)
+            self.assertEqual('weft.finite_scores' in graph.text, value == 'finite_scores=True')
+        with self.assertRaisesRegex(fr.CompileError, "finite_scores must be a boolean"):
+            self.compile("""
+                @kernel_global(finite_scores=1)
+                def test():
+                    pass
+            """)
 
     def test_kernel_shared_memory_budget(self):
         for value in (None, 0, 16384, 2**63 - 1):

@@ -2,7 +2,8 @@
 """Compare a B8 group16 compiler export with a same-mapping LLVM reference.
 
 Use the same launch shape for both. To make a reference, leave the grouped
-dispatch enabled and set the five late attention-loop controls to zero.
+dispatch enabled, set --local-reduce-tree=0 and --defer-lane-max=0, and pass
+--ablate=address-hoist --ablate=acc-init-mov64 --ablate=pv-pack-interleave.
 """
 import argparse
 from pathlib import Path

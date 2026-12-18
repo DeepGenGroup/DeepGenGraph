@@ -5,6 +5,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Types.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -336,6 +337,15 @@ public:
     inline const std::string getKind() {return hwKind;}
     inline const std::string getVersion() {return hwVersion;}
     inline int getWarpsize() const {return warpSize;}
+    // Empty for targets without a modeled LLVM processor. Never infer an ISA
+    // instruction solely from the wave size or the device family.
+    llvm::StringRef getLLVMArch() const;
+    bool supportsVMovB64() const;
+    bool supportsInlineMaskOffsets() const;
+    bool supportsMatrixLoad(int m, int n, mlir::weft::WeftDType elementType) const;
+    bool supportsMMA(int m, int n, int k, mlir::weft::WeftDType inputType,
+                     mlir::weft::WeftDType accumulatorType) const;
+
     // nullopt means this target/instruction width has no modeled phase rule.
     // Models ordinary DS b32/b64/b128 accesses, not DMA or matrix/chunk loads.
     std::optional<BankConflictPhases>

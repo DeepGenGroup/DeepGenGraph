@@ -2,19 +2,23 @@
 #define WEFT_CONVERSION_WEFTTOBASE_WEFTTOBASE_PASS_H
 
 #include "mlir/Pass/Pass.h"
+#include <functional>
 #include <string>
+namespace mlir { class ModuleOp; }
 namespace mlir::func { class FuncOp; }
 
 namespace mlir::weft {
 
 std::unique_ptr<mlir::Pass> createConvertWeftToBasePass();
 std::unique_ptr<mlir::Pass> createReorderWorkgroupsPass();
+// Capture DSL axes before lowering erases the logical buffer views.
+std::function<std::unique_ptr<Pass>()> prepareWorkgroupReorder(ModuleOp blockIR);
 std::unique_ptr<mlir::Pass> createTileAttentionPass();
 std::unique_ptr<mlir::Pass> createSpecializeBlockIOPass();
 std::unique_ptr<mlir::Pass> createPeelMaskedLoopTailsPass();
 std::unique_ptr<mlir::Pass> createHoistInvariantBlockInputsPass(unsigned maxWords);
 std::unique_ptr<mlir::Pass> createBlockLazySoftmaxBasePass(float threshold = 8.0f);
-std::unique_ptr<mlir::Pass> createBlockMaskAddBypassPass();
+std::unique_ptr<mlir::Pass> createBlockMaskAddBypassPass(bool requireFiniteScores = false);
 std::unique_ptr<mlir::Pass> createNormalizeAttentionKLayoutPass();
 std::unique_ptr<mlir::Pass> createPlanWmmaLayoutConversionsPass();
 std::unique_ptr<mlir::Pass> createConvertWeftBaseToThreadLevelIRPass();
@@ -29,7 +33,6 @@ std::unique_ptr<mlir::Pass> createPrefetchFragmentLDSPass(unsigned distance = 0,
 std::unique_ptr<mlir::Pass> createRetainInvariantFragmentsPass();
 std::unique_ptr<mlir::Pass> createRetainInvariantFragmentsPass(unsigned maxWords);
 std::unique_ptr<mlir::Pass> createLowerWeftFragmentsPass();
-bool parseVDoubleBufferOption(llvm::StringRef argument, bool &enabled, bool &consumed);
 std::unique_ptr<mlir::Pass> createPackSharedMemoryPass();
 std::unique_ptr<mlir::Pass> createPromoteGlobalToSharedAsyncPass();
 std::unique_ptr<mlir::Pass> createPromoteGemmMatrixLoadsPass(std::string wmmaLayout = "auto");

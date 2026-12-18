@@ -24,7 +24,9 @@ class ExportTests(unittest.TestCase):
         self.output = self.directory / 'run_attention.py'
 
     def metadata(self, name):
-        return parse_and_get_ast(runpy.run_path(str(EXAMPLES / name))['Attn_p2']).metadata
+        kernel_name = {'gqa_attention_causal_dynshape.py': 'gqa_dynshape',
+                       'swa_attention_causal_dynshape.py': 'swa_dynshape'}.get(name, Path(name).stem)
+        return parse_and_get_ast(runpy.run_path(str(EXAMPLES / name))[kernel_name]).metadata
 
     def describe(self, *args):
         # -I -S excludes PYTHONPATH, the checkout, site packages and torch.
@@ -35,23 +37,25 @@ class ExportTests(unittest.TestCase):
 
     def test_four_variants_export_and_describe_without_dependencies(self):
         for name, causal, window, heads in (
-                ('mha_attention_causal_dynshape.py', True, None, 32),
-                ('mha_attention_noncausal_dynshape.py', False, None, 32),
+                ('mha_causal_dynshape.py', True, None, 32),
+                ('mha_noncausal_dynshape.py', False, None, 32),
                 ('gqa_attention_causal_dynshape.py', True, None, 8),
                 ('swa_attention_causal_dynshape.py', True, 512, 32)):
             with self.subTest(name=name):
-                batch = runpy.run_path(str(EXAMPLES / name))['B']
+                batch = 3
                 metadata = self.metadata(name)
                 export_attention_runner(metadata, self.output, causal=causal, window=window,
                                         q_len=4100, kv_len=4097)
-                report = self.describe('--q-len', '129', '--kv-len', '131')
+                report = self.describe('--batch', str(batch), '--q-len', '129', '--kv-len', '131')
                 self.assertEqual(report['shapes']['q'], [batch, 32, 129, 128])
                 self.assertEqual(report['shapes']['k'], [batch, heads, 131, 128])
                 self.assertEqual(report['grid'], [2, 32, batch])
                 self.assertEqual(report['block'], [256, 1, 1])
                 self.assertEqual(report['window'], window)
                 self.assertIs(report['causal'], causal)
-                self.assertEqual(self.describe()['kv_len'], 4097)
+                defaults = self.describe()
+                self.assertEqual(defaults['kv_len'], 4097)
+                self.assertEqual(defaults['grid'][2], 1)
                 for node in ast.walk(ast.parse(self.output.read_text())):
                     if isinstance(node, ast.ImportFrom):
                         self.assertEqual(node.level, 0)
@@ -60,18 +64,21 @@ class ExportTests(unittest.TestCase):
 
     def test_reordered_signature_and_standalone_launcher_binding(self):
         original = self.metadata('gqa_attention_causal_dynshape.py')
-        metadata = KernelMetadata(original.name, tuple(original.arguments[i] for i in (5, 2, 0, 4, 3, 1)),
+        metadata = KernelMetadata(original.name, tuple(original.arguments[i] for i in (5, 2, 0, 4, 3, 1, 6)),
                                   original.grid, original.block)
-        export_attention_runner(metadata.to_dict(), self.output, causal=True, q_len=17, kv_len=11)
+        saved = metadata.to_dict()
+        saved['arguments'][2]['alignment'] = 16
+        export_attention_runner(saved, self.output, causal=True, q_len=17, kv_len=11)
         report = self.describe()
-        self.assertEqual([arg['name'] for arg in report['abi']], ['kvLen', 'V', 'Q', 'qLen', 'O', 'K'])
+        self.assertEqual([arg['name'] for arg in report['abi']], ['kvLen', 'V', 'Q', 'qLen', 'O', 'K', 'batch'])
         ns = runpy.run_path(str(self.output))
         metadata = ns['KernelMetadata'].from_dict(ns['BUNDLE_METADATA'])
-        roles, dimensions, shapes, config = ns['attention_layout'](metadata, 17, 11)
+        roles, dimensions, shapes, config = ns['attention_layout'](metadata, 17, 11, batch=3)
 
         class Tensor:
             dtype, device, is_cuda = 'half', 0, True
             def __init__(self, shape): self.shape = shape
+            def data_ptr(self): return 0x1000
             def stride(self):
                 b, h, s, d = self.shape
                 return (h*s*d, s*d, d, 1)
@@ -102,8 +109,12 @@ class ExportTests(unittest.TestCase):
         self.assertIs(bound[2], tensors['q'])
         self.assertIs(bound[4], tensors['o'])
         self.assertIs(bound[5], tensors['k'])
+        self.assertEqual(bound[6].value, 3)
         self.assertEqual(grid, config['gridDims'])
         self.assertEqual(block, config['blockDims'])
+        tensors['q'].data_ptr = lambda: 0x1002
+        with self.assertRaisesRegex(ValueError, 'Q requires 16-byte pointer alignment'):
+            ns['Launcher'](metadata).bind(**values)
 
     def test_invalid_semantics_and_missing_binary_fail(self):
         metadata = self.metadata('swa_attention_causal_dynshape.py')

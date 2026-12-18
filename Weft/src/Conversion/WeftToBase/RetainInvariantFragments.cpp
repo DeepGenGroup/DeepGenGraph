@@ -23,13 +23,14 @@
 //
 // 选项：
 //   maxWords  每线程可常驻的 32-bit 字数上限，0 表示关闭。不是物理 VGPR 上限。
-//             本 case 为 --retain-fragment-words=32。
+//             自动模式按循环携带的数据量给预取留出空间。
 //
 // 只处理入口层循环：嵌套的保留范围生存期会重叠，预算不能简单相加。
 // ===========================================================================
 #include "Conversion/WeftToBase/Passes.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
+#include "Analysis/SchedulingBudget.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -423,7 +424,7 @@ public:
     // placement currently has the exact distributed budget used below.
     if (!warps || warps.size() != 2 || warps[1] != 1 || threads.getInt() % 64 ||
         warps[0] != threads.getInt() / 64) return;
-    unsigned count = 0, reused = 0;
+    unsigned count = 0, reused = 0, peakBudget = 0;
     SmallVector<RetainedBlockInput> retained;
     for (auto loop : f.front().getOps<Loop>()) {
       // The dynamic main loop can be empty. Its complete-tile/checked-IO
@@ -439,6 +440,12 @@ public:
       bool mayHoist = nonempty(loop) || checkedDynamic;
       if ((!mayHoist && !loop->hasAttr("weft.peeled_tail")) || hasAnyScheduleAttr(loop) || loop->hasAttr("weft.retained_words") ||
           !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;
+      if (maxWords == scheduling::Automatic && loop.hasConstantBounds() &&
+          (__int128)loop.getConstantUpperBound() - loop.getConstantLowerBound() <= loop.getStepAsInt())
+        continue;
+      unsigned budget = maxWords == scheduling::Automatic
+          ? scheduling::retentionBudget(loop, threads.getInt()) : maxWords;
+      peakBudget = std::max(peakBudget, budget);
       unsigned used = 0;
       SmallVector<scf::IfOp> guards;
       for (auto guard : loop.getBody()->getOps<scf::IfOp>())
@@ -497,7 +504,7 @@ public:
           shared = true;
           break;
         }
-        if (shared || !mayHoist || bits % divisor || bits / divisor > maxWords - used) continue;
+        if (shared || !mayHoist || bits % divisor || bits / divisor > budget - used) continue;
         if (!immutableSource(loop, copy.getSrc(), aa)) continue;
         llvm::SmallPtrSet<Operation *, 32> selected, visiting;
         std::function<bool(Operation *)> select = [&](Operation *op) {
@@ -524,7 +531,7 @@ public:
           IntegerType::get(&getContext(), 32), used));
     }
     llvm::errs() << "Invariant block inputs: " << count << " guarded tiles retained; budget "
-                 << maxWords << " words/thread\n";
+                 << peakBudget << " words/thread\n";
     llvm::errs() << "Invariant tail inputs: " << reused << " tiles reuse retained values\n";
   }
 private:
@@ -546,9 +553,12 @@ private:
     SmallVector<Loop> loops;
     for (Operation &op : getOperation().front())
       if (auto loop = dyn_cast<Loop>(op)) loops.push_back(loop);
-    unsigned count = 0;
+    unsigned count = 0, peakBudget = 0;
     for (Loop loop : loops) {
-      if (loop->hasAttr("weft.retained_words") || !nonempty(loop) ||
+      unsigned budget = maxWords == scheduling::Automatic
+          ? scheduling::retentionBudget(loop) : unsigned(maxWords);
+      peakBudget = std::max(peakBudget, budget);
+      if (!budget || loop->hasAttr("weft.retained_words") || !nonempty(loop) ||
           !isInBlockUniformControlFlow(loop.getBody()->getTerminator())) continue;
       // trip count <= 1 时外提没有收益。
       if (loop.hasConstantBounds() &&
@@ -559,21 +569,21 @@ private:
       for (Operation &op : *loop.getBody())
         if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op)) copies.push_back(copy);
       for (auto copy : copies) {
-        if (used == maxWords) break;
+        if (used == budget) break;
         AliasAnalysis aa(getOperation());
         // 能否证明循环执行期间，source 指向的 GM（全局内存）数据不会被修改。
         // 这是把 DMA 外提到循环外的前提：只有源数据不变，才可以只搬运一次，在后续迭代中复用。
         if (!immutableSource(loop, copy.getSrc(), aa)) continue;
         Candidate candidate{loop, copy};
         auto words = candidate.analyze();
-        if (!words || *words > maxWords - used) continue;
+        if (!words || *words > budget - used) continue;
         candidate.apply(); used += *words; ++count;
       }
       if (used) loop->setAttr("weft.retained_words", IntegerAttr::get(
           IntegerType::get(&getContext(), 32), used));
     }
     llvm::errs() << "RetainInvariantFragments: " << count
-                 << " operand tiles retained; budget " << maxWords << " words/thread\n";
+                 << " operand tiles retained; budget " << peakBudget << " words/thread\n";
   }
 };
 } // namespace

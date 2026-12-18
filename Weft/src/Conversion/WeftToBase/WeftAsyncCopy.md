@@ -43,10 +43,11 @@ must remain unchanged and both buffers must remain live until completion.
 Before overwriting a previously consumed shared tile, its readers must also
 finish: readiness is not a release of those readers.
 
-The `alignment` attribute guarantees alignment of **both tile origins**, not
-merely the allocation roots. Its default on explicitly authored async copies
-is 4 bytes. Do not use that default for an unaligned slice; specify its actual
-alignment (1 or 2 are accepted and select the ordinary-copy fallback).
+The `alignment` attribute applies to **both tile origins**, including all
+view offsets. A compiler-generated `weft.guard_source_alignment` marks a
+conditional GM guarantee. Explicitly authored async copies default to 4 bytes.
+For an unaligned slice, specify its actual alignment. Values of 1 or 2 select
+the ordinary-copy fallback.
 
 ## Passes and modes
 
@@ -295,30 +296,24 @@ another width or allocating staging storage. Unplanned copies retain conservativ
 lowering. Buffer-asm export supports both 8B and 16B per lane directly; the old
 LLVM narrowing and swizzle transformation is no longer available.
 
-From the repository root, regenerate the mixed candidate with:
+### Tile alignment
 
-```bash
-WEFT_GM_TO_SHM_MODE=hybrid WEFT_GM_TO_SHM_ALIGNMENT=4 \
-  3rd/build/test/MyTest \
-  "$PWD/3rd/test/test_input_shared_d.mlir" 0 \
-  "$PWD/generated_ir/test_input_spidD_best_k5_hybrid.ll" \
-  1 1 3.3 approx 256 4,1 1 1 1 0 \
-  > generated_ir/test_input_spidD_best_k5_hybrid.log 2>&1
-```
+Promotion uses an explicit `weft.copy` alignment proof when present. Otherwise
+it limits the packet width using the LDS allocation, physical strides and
+affine view origins, including the loop lower bound and step. A width below
+4 bytes keeps the ordinary copy. The planner checks each packet independently.
 
-Promotion infers only element alignment by default, or uses an existing
-`alignment` attribute on `weft.copy`. Thus an unannotated FP16 copy remains a
-synchronous fallback. If the caller can guarantee alignment of **every promoted
-tile origin**, specify it explicitly:
+The optional `global_mem(..., alignment=16)` declaration becomes a per-argument
+`weft.base_alignment` in bytes. Python validates the actual pointer at launch.
+Offsets and row strides remain independent. For example, FP16 GEMM needs
+both K and N divisible by eight for its full-tile 16-byte pipeline.
 
-```bash
-WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=4 \
-  build/test/MyTest test/test_input.mlir 1 /tmp/async.ll
-```
-
-The standalone promotion pass exposes the same guarantee as
-`--weft-promote-gm-to-shm-async='assume-alignment=4'`. These are assumptions, not
-runtime alignment checks. `WEFT_GM_TO_SHM_MODE=legacy` bypasses promotion.
+For an external GM pointer, `weft.guard_source_alignment` makes the selected
+width conditional. After scheduling, the kernel tests the actual tile address
+(pointer plus descriptor offset in bytes) against the selected packet width.
+A misaligned tile uses element loads and stores with the same physical map
+and publication wait. A guarded full-tile loop can already provide a proof
+and avoid this additional test. Legacy mode skips promotion.
 
 ## Validation
 

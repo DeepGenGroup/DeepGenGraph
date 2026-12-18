@@ -317,7 +317,7 @@ mkdir -p /tmp/weft-cpsat-demo
 cd /tmp/weft-cpsat-demo
 
 # 1. 导出到 problem.json，保存原始顺序，停在 Fragment 阶段。
-WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
+WEFT_GM_TO_SHM_MODE=async \
   "$mytest" "$input" 0 unused.ll \
   --cpsat-export=problem.json --cpsat-baseline=baseline.json \
   --cpsat-dump-ir=base.mlir --cpsat-stop-after=1
@@ -327,7 +327,7 @@ python "$repo/python/smt/cpsat_scheduler.py" problem.json -o schedule.json \
   --mode intra --time-limit 15
 
 # 3. 用相同输入、环境和调优参数重跑前半段，导入后继续 lowering。
-WEFT_GM_TO_SHM_MODE=async WEFT_GM_TO_SHM_ALIGNMENT=16 \
+WEFT_GM_TO_SHM_MODE=async \
   "$mytest" "$input" 0 kernel.ll --cpsat-import=schedule.json
 ```
 

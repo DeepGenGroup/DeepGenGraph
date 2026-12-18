@@ -33,7 +33,7 @@ def attention_mask(q_len, kv_len, *, causal, window=None, device=None):
     return mask
 
 
-def attention_layout(metadata, q_len, kv_len):
+def attention_layout(metadata, q_len, kv_len, batch=None):
     """Resolve dense BHSD Q/V/O and logical BHDS K without fixing ABI order."""
     buffers = [arg for arg in metadata.arguments if isinstance(arg.type, BufferType)]
     roles = {arg.type.role: arg for arg in buffers if arg.type.role is not None}
@@ -45,17 +45,24 @@ def attention_layout(metadata, q_len, kv_len):
            for arg in buffers):
         raise ValueError('attention runner requires rank-four global FP16 buffers')
     dimensions = {}
+    batch_dim = roles['q'].type.shape[0]
+    if isinstance(batch_dim, DimExpr):
+        if batch_dim.op != 'symbol':
+            raise ValueError('dynamic batch must bind directly to an index argument')
+        dimensions[batch_dim.args[0]] = 1 if batch is None else batch
+    elif batch is not None and batch != batch_dim:
+        raise ValueError(f'kernel requires batch={batch_dim}')
     for role, axis, length in (('q', 2, q_len), ('k', 3, kv_len)):
         expr = roles[role].type.shape[axis]
         if not isinstance(expr, DimExpr) or expr.op != 'symbol':
             raise ValueError('attention sequence lengths must bind directly to index arguments')
         name = expr.args[0]
         if name in dimensions and dimensions[name] != length:
-            raise ValueError('shared sequence dimension requires equal q_len and kv_len')
+            raise ValueError(f'conflicting values for shared dimension {name}')
         dimensions[name] = length
     scalars = [arg for arg in metadata.arguments if not isinstance(arg.type, BufferType)]
     if {arg.name for arg in scalars} != dimensions.keys() or any(arg.type.name != 'index' for arg in scalars):
-        raise ValueError('attention runner supports only sequence length scalar arguments')
+        raise ValueError('attention runner supports only batch and sequence length index arguments')
     config = metadata.launch_config(**dimensions)
     shapes = {role: tuple(evaluate(x, dimensions) for x in arg.type.shape)
               for role, arg in roles.items()}
@@ -78,6 +85,7 @@ def attention_main(metadata_data, test_spec, argv=None):
     """Load an existing binary, compare SDPA and record GPU event timings."""
     parser = argparse.ArgumentParser(description='Run an existing attention HSACO; no compiler or Weft install needed')
     parser.add_argument('--hsaco', type=Path, default=Path(__file__).with_name('kernel.hsaco'))
+    parser.add_argument('--batch', type=int, help='batch size (default: 1 for dynamic kernels)')
     parser.add_argument('--q-len', type=int, default=test_spec['q_len'])
     parser.add_argument('--kv-len', type=int)
     parser.add_argument('--device', type=int, default=0)
@@ -96,8 +104,8 @@ def attention_main(metadata_data, test_spec, argv=None):
     if any(not math.isfinite(value) or value < 0 for value in (args.atol, args.rtol)):
         parser.error('atol and rtol must be finite and nonnegative')
     metadata = KernelMetadata.from_dict(metadata_data)
-    roles, dimensions, shapes, config = attention_layout(metadata, args.q_len, args.kv_len)
-    report = dict(kernel=metadata.name, q_len=args.q_len, kv_len=args.kv_len,
+    roles, dimensions, shapes, config = attention_layout(metadata, args.q_len, args.kv_len, args.batch)
+    report = dict(kernel=metadata.name, batch=shapes['q'][0], q_len=args.q_len, kv_len=args.kv_len,
                   shapes=shapes, causal=test_spec['causal'], window=test_spec['window'],
                   grid=config['gridDims'], block=config['blockDims'],
                   abi=[{'name': arg.name, 'type': arg.abi} for arg in metadata.arguments])

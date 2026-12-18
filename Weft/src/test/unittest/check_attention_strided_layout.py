@@ -38,7 +38,7 @@ def main():
                        "--fuse-mask-add=0", "--uniform-masks=0"]
             with log.open("w") as stream:
                 result = subprocess.run(command, cwd=directory,
-                    env={**os.environ, "WEFT_GM_TO_SHM_MODE": mode, "WEFT_GM_TO_SHM_ALIGNMENT": "16"},
+                    env={**os.environ, "WEFT_GM_TO_SHM_MODE": mode},
                     stdout=stream, stderr=subprocess.STDOUT, timeout=180)
             diagnostics = log.read_text()
             assert result.returncode == 0, diagnostics[-6000:]

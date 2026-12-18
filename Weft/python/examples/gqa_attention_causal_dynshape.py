@@ -1,8 +1,8 @@
 """动态因果 GQA：用户在 run 中选择模式、准备输入并校验。
 
 CPU 编译：PYTHONPATH=Weft/python python3 本文件 --stage compile
-完整执行：--stage compile-run；仅执行：--stage run --hsacopath kernel.hsaco
-调用形式：Attn_p2[dict(stage=stage)](q, k, v, o, qlen, kvlen)
+完整执行：--stage compile-run --batch 4；仅执行：--stage run --hsacopath kernel.hsaco
+调用形式：gqa_dynshape[dict(stage=stage)](q, k, v, o, qlen, kvlen, batch)
 compile 返回 LLVM IR 路径；执行模式返回 O；metadata 均自动从 DSL 解析生成。
 GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
 causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
@@ -17,11 +17,11 @@ from weft import kernel_global
 from weft.language import _BlockIdx
 
 
-B, H, KV_HEADS, D = 1, 32, 8, 128
+H, KV_HEADS, D = 32, 8, 128
 HEADS_PER_GROUP = H // KV_HEADS
 # 动态长度共用 BM=128；生成器对静态 S=1024 的 BM=64 特化不在此切换。
 BM, BN = 128, 128
-SQ, SK = wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
+B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
 QType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
@@ -40,13 +40,14 @@ OType = wl.global_mem(
     grid=(wl.cdiv(SQ, BM), H, B),
     block=(256, 1, 1),
     query_tile=BM,
+    finite_scores=True,
     attention_tiles=(32, 32),
     block_warps=(4, 1),
     pipeline=Path(__file__).with_name("gqa.pipeline.json"),
     outputs=("O",),
 )
-def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
-            qLen: wl.index, kvLen: wl.index):
+def gqa_dynshape(Q: QType, K: KType, V: VType, O: OType,
+            qLen: wl.index, kvLen: wl.index, batch: wl.index):
     bz = _BlockIdx().z
     by = _BlockIdx().y
     bx = _BlockIdx().x
@@ -129,6 +130,7 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description="Dynamic causal Weft GQA")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
     parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
+    parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--q-len", type=int, default=4100)
     parser.add_argument("--kv-len", type=int, default=2048)
     parser.add_argument("--device", type=int, default=0)
@@ -146,9 +148,9 @@ def run(argv=None):
     parser.add_argument("--opt-level", type=int, choices=range(4), default=3)
     args = parser.parse_args(argv)
     stage = args.stage  # 用户在这里选择模式，或直接改为 "compile" / "run"。
-    qlen, kvlen = args.q_len, args.kv_len
-    if any(not 0 < n < 2**63 for n in (qlen, kvlen)):
-        raise ValueError("q_len and kv_len must be positive signed i64 lengths")
+    batch, qlen, kvlen = args.batch, args.q_len, args.kv_len
+    if any(not 0 < n < 2**63 for n in (batch, qlen, kvlen)):
+        raise ValueError("batch, q_len and kv_len must be positive signed i64 integers")
     if args.device < 0 or args.warmup < 0 or args.repeat <= 0:
         raise ValueError("device/warmup must be nonnegative; repeat must be positive")
     if stage == "run" and args.hsacopath is None:
@@ -163,24 +165,22 @@ def run(argv=None):
             raise ValueError(f"GPU device {args.device} is unavailable")
         with torch.cuda.device(args.device):
             torch.manual_seed(args.seed)
-            q = torch.rand((B, H, qlen, D), device="cuda", dtype=torch.float16)
-            k = torch.rand((B, KV_HEADS, kvlen, D), device="cuda", dtype=torch.float16)
+            q = torch.rand((batch, H, qlen, D), device="cuda", dtype=torch.float16)
+            k = torch.rand((batch, KV_HEADS, kvlen, D), device="cuda", dtype=torch.float16)
             v = torch.rand_like(k)
             o = torch.full_like(q, float("nan"))
 
     # [] 选择模式与编译参数，() 只传 kernel 参数；grid 从 metadata 自动计算。
     # Python 下标不支持 [stage=...]，因此使用 [dict(stage=...)]。
-    invoke = Attn_p2[dict(
+    invoke = gqa_dynshape[dict(
         stage=stage, hsacopath=args.hsacopath,
         compiler=args.compiler, codegen=args.codegen,
         output_dir=args.output_dir, pipeline=args.pipeline, timeout=args.timeout,
         opt_level=args.opt_level, llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc,
         gpu_arch=args.gpu_arch,
     )]
-    result = invoke(q, k, v, o, qlen, kvlen)
-    # llvm_path = Attn_p2[dict(stage="compile")]()
-    # o = Attn_p2[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen)
-    params = (f"op=GQA, B={B}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
+    result = invoke(q, k, v, o, qlen, kvlen, batch)
+    params = (f"op=GQA, B={batch}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}, H_kv={KV_HEADS}")
     if stage == "compile":
         print(params)

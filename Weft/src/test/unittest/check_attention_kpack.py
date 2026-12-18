@@ -22,8 +22,7 @@ def main():
     args = parser.parse_args()
     tool = args.mytest.resolve()
     fixtures = Path(__file__).resolve().parent
-    env = {**os.environ, "WEFT_GM_TO_SHM_MODE": "async",
-           "WEFT_GM_TO_SHM_ALIGNMENT": "16"}
+    env = {**os.environ, "WEFT_GM_TO_SHM_MODE": "async"}
     with tempfile.TemporaryDirectory(prefix="attention-kpack-") as directory:
         work = Path(directory)
 

@@ -34,8 +34,9 @@ this pass, plus verifier results and optional matching launch configurations.
 ## Pipeline
 
 1. `convert-weft-to-base` materializes logical `gpu.block_id` operations.
-2. `weft-reorder-workgroups` optionally permutes these IDs, before async
-   scheduling and thread tiling. Launch dimensions remain unchanged.
+2. `weft-reorder-workgroups` infers DSL axes in BlockIR. The driver may
+   defer the permutation to ThreadIR to preserve bounds for simplification.
+   Launch dimensions remain unchanged.
 3. The thread and fragment tiling passes infer consumer coordinates with
    LowerInfo. The shared planner uses the source unit stride for physical rows.
    It proves the widest supported DMA for those rows before deriving an XOR
@@ -83,8 +84,7 @@ buffers, keep their existing fallback layout.
 --swizzle-v-arg=N
 --workgroup-group-size=N
 --workgroup-reverse=true|false
---workgroup-query-axis=x|y|z
---workgroup-head-axis=x|y|z
+--workgroup-flatten-batch=true|false
 ```
 
 The corresponding MLIR thread-tiling pass options omit `--`; workgroup options
@@ -128,11 +128,16 @@ convert-weftbase-to-thread="dma-pack-mode=useKPack swizzle-k=8:6 swizzle-q-arg=0
 
 ### Workgroup ordering
 
-Requires independent workgroups and consistent positive static `range`
-attributes on both selected `gpu.block_id` axes. Axes must differ; the third
-axis is untouched. No function-name or tensor-shape recognition is used.
+Group size defaults to zero (disabled). Workgroups must be independent.
+For DSL kernels the pass matches the Q view origin against the BHSD shape
+and launch grid before lowering erases the views. Inconsistent or unknown
+mappings disable automatic reordering. The legacy options
+`--workgroup-query-axis` and `--workgroup-head-axis` override inference.
+Inputs without `weftgraph.grid` retain the legacy query/head defaults `y/x`.
 
-Group size defaults to zero (disabled); the default query/head axes are `y/x`.
+The two selected axes must differ. Head requires a positive static range.
+Query can also use a dynamic range derived from `weft.seq_len_args` and
+`weft.query_tile`. The third axis is unchanged unless batch flattening is enabled.
 For physical IDs, flatten the selected pair with the lower-numbered hardware
 axis varying fastest. With query extent `Q`, head extent `H`, and
 `G = min(group_size, Q)`:

@@ -122,6 +122,7 @@ class BufferType:
     space: int = 1
     strides: tuple | None = None
     role: str | None = None
+    alignment: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "shape", tuple(self.shape))
@@ -136,6 +137,12 @@ class BufferType:
         if self.strides is not None and (len(self.strides) != len(self.shape) or any(
                 type(x) is not int and not isinstance(x, DimExpr) for x in self.strides)):
             raise ValueError("strides must have one integer or dimension expression per axis")
+        if self.alignment is not None:
+            if self.space != 1:
+                raise ValueError("alignment on buffer types is only valid for global_mem")
+            if (type(self.alignment) is not int or not 0 < self.alignment < 2**63
+                    or self.alignment & (self.alignment - 1)):
+                raise ValueError("global_mem alignment must be a positive i64 power of two in bytes")
         if self.role not in (None, "q", "k", "v"):
             raise ValueError("buffer role must be q, k, v, or None")
 
@@ -173,9 +180,9 @@ class _BufferFactory:
     def __init__(self, space):
         self.space = space
 
-    def __call__(self, shape, dtype, *, strides=None, role=None):
+    def __call__(self, shape, dtype, *, strides=None, role=None, alignment=None):
         return BufferType(tuple(shape), dtype, self.space,
-                          None if strides is None else tuple(strides), role)
+                          None if strides is None else tuple(strides), role, alignment)
 
     def __getitem__(self, spec):
         shape, dtype = spec

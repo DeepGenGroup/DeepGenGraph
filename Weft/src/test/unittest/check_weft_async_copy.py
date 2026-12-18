@@ -55,7 +55,7 @@ SHIM = r'''
 #include <string.h>
 #include <pthread.h>
 #include <stdlib.h>
-static __thread unsigned tid, pending, errors;
+static __thread unsigned tid, pending, errors, issues;
 static __thread struct { const void *src; void *dst; unsigned size; } queue[1024];
 static int collective;
 static pthread_barrier_t barrier;
@@ -64,6 +64,7 @@ unsigned test_tid(void) { return tid; }
 unsigned test_first(unsigned v) { return v; }
 void test_dma(const void *src, void *base, unsigned size, unsigned offset, unsigned aux) {
   if ((size != 4 && size != 8 && size != 16) || offset || aux || pending == 1024) { ++errors; return; }
+  ++issues;
   queue[pending].src = src;
   queue[pending].size = size;
   queue[pending++].dst = (char *)base + (tid % 64) * size;
@@ -75,6 +76,7 @@ void test_wait(unsigned count) {
   pending = 0;
 }
 void test_barrier(void) { if (collective) pthread_barrier_wait(&barrier); }
+unsigned test_issues(void) { return issues; }
 unsigned test_errors(void) { return errors + pending; }
 struct worker { void (*kernel)(void *, void *); void *src, *dst; unsigned tid, errors; };
 static void *run_worker(void *arg) {
@@ -103,7 +105,7 @@ unsigned test_run(void (*kernel)(void *, void *), void *src, void *dst, unsigned
 
 
 def execute_copy(ir, rows, cols, bits, strides=None, offset=0, threads=128,
-                 destination_index=None):
+                 destination_index=None, source_shift=0, expect_dma=None):
     # AS3 is a 32-bit hardware address. mmap MAP_32BIT preserves that property
     # instead of silently changing the generated LDS pointer arithmetic.
     libc = C.CDLL(None)
@@ -130,7 +132,9 @@ def execute_copy(ir, rows, cols, bits, strides=None, offset=0, threads=128,
         strides = strides or (cols, 1)
         source_elements = offset + (rows - 1) * strides[0] + (cols - 1) * strides[1] + 1
         source = bytes((i * 73 + i // 7 + 19) % 256 for i in range(source_elements * byte_width))
-        src = C.create_string_buffer(source)
+        storage = C.create_string_buffer(len(source) + 16 + source_shift)
+        src = ((C.addressof(storage) + 15) & ~15) + source_shift
+        C.memmove(src, source, len(source))
         C.memset(address, 0xA5, size)
         guard = 32
         expected = bytearray([0xA5] * size)
@@ -172,6 +176,8 @@ def execute_copy(ir, rows, cols, bits, strides=None, offset=0, threads=128,
                     lib.test_set_tid(tid)
                     lib.copy_kernel(src, address + guard)
             assert lib.test_errors() == 0
+            if expect_dma is not None:
+                assert bool(lib.test_issues()) == expect_dma
             assert C.string_at(address, size) == bytes(expected), 'copy or guard mismatch'
             for base, length in staging:
                 assert C.string_at(base, 32) == bytes([0xA5]) * 32
@@ -198,6 +204,15 @@ def main():
     assert 'scf.for' not in full and full.count('rocdl.global.load.async.lds') == 16
     assert full.count('rocdl.asyncmark') == 1
     assert 'scf.for' in lower(fixture('2176'), '--weft-lower-async-copy')
+    # A guarded transfer must test the descriptor offset as well as the
+    # pointer. Shifting the input by one FP16 can break or restore alignment.
+    for offset, shift, expected in ((0, 0, True), (0, 2, False), (1, 0, False), (1, 14, True)):
+        layout = f', strided<[32, 1], offset: {offset}>'
+        guarded = fixture('64x32', 'i16', layout, 16).replace(
+            'alignment = 16 : i64', 'alignment = 16 : i64, weft.guard_source_alignment')
+        execute_copy(llvm_ir(guarded), 64, 32, 16, offset=offset,
+                     source_shift=shift, expect_dma=expected)
+    print('PASS runtime GM tile alignment: external pointer plus descriptor offset')
     # Automatic width follows real packet addresses and origin alignment,
     # without kpack or an explicitly requested DMA width.
     for shape, layout, alignment, expected, rows, cols, strides, offset in (

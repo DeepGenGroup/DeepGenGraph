@@ -57,9 +57,9 @@ def main():
                 '--llvm-opt=0', '--lazy-softmax-base=8', '--defer-lane-sum=approx',
                 '--local-reduce=approx', '--local-reduce-chains=4',
                 '--local-reduce-min-inputs=16', '--local-reduce-ops=all',
-                '--pv-interleave=4', '--v-double-buffer=1', '--cross-bn-k0=1',
+                '--pv-interleave=4', '--pipeline-optimize=1',
                 '--k-dma=64-swizzle', '--k-dma-arg=1', '--k-lds-prefetch=8',
-                '--k-tail-prefetch=4', '--softmax-fragments=pv', '--softmax-cvt-pack=rtz',
+                '--k-tail-prefetch=4', '--softmax-fragments=pv', '--rounding=rtz',
                 '--retain-fragment-words=32', '--prefetch-packets=1',
                 '--swizzle-q=off', '--swizzle-k=8:6', '--swizzle-v=off',
                 '--uniform-masks=1', '--fuse-mask-add=0',
@@ -69,8 +69,7 @@ def main():
         with log.open('w') as stream:
             proc = subprocess.run(list(map(str, args)), stdout=stream, stderr=stream,
                                   cwd=work, timeout=300,
-                                  env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async',
-                                       'WEFT_GM_TO_SHM_ALIGNMENT': '16'})
+                                  env={**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async'})
         text = log.read_text()
         assert proc.returncode == 0, text[-16000:]
         for marker in ('Block lazy softmax base: scaled-state=5',

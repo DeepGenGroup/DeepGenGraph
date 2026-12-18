@@ -1,8 +1,8 @@
 """动态非因果 MHA，沿 D 维显式分片。
 
 CPU 编译：PYTHONPATH=Weft/python python3 本文件 --stage compile
-完整执行：--stage compile-run；仅执行：--stage run --hsacopath kernel.hsaco
-调用形式：Attn_p2[dict(stage=stage)](q, k, v, o, qlen, kvlen)
+完整执行：--stage compile-run --batch 4；仅执行：--stage run --hsacopath kernel.hsaco
+调用形式：mha_noncausal_dynshape_tileD[dict(stage=stage)](q, k, v, o, qlen, kvlen, batch)
 compile 返回 LLVM IR 路径；执行模式返回 O；metadata 均自动从 DSL 解析生成。
 GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
 右下对齐时，qi 对应的 KV 位置为 qi + kvLen - qLen。
@@ -17,11 +17,11 @@ from weft import kernel_global
 from weft.language import _BlockIdx, _ThreadIdx
 
 
-B, H, D = 1, 32, 128
+H, D = 32, 128
 BM, BN = 128, 128
 SPLIT_D = 4
 BD = D // SPLIT_D
-SQ, SK = wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
+B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
 
 QType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
@@ -46,8 +46,8 @@ OType = wl.global_mem(
     outputs=("O",),
     shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
-def Attn_p2(Q: QType, K: KType, V: VType, O: OType,
-            qLen: wl.index, kvLen: wl.index):
+def mha_noncausal_dynshape_tileD(Q: QType, K: KType, V: VType, O: OType,
+            qLen: wl.index, kvLen: wl.index, batch: wl.index):
     # 属性访问按需生成 gpu.block_id / gpu.thread_id，均为 index 类型。
     # 若需要全部六个索引：bx, by, bz = _BlockIdx(); tx, ty, tz = _ThreadIdx()
     bz = _BlockIdx().z
@@ -135,6 +135,7 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description="Dynamic noncausal Weft MHA with tiled D")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
     parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
+    parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--q-len", type=int, default=4100)
     parser.add_argument("--kv-len", type=int, default=2048)
     parser.add_argument("--device", type=int, default=0)
@@ -152,9 +153,9 @@ def run(argv=None):
     parser.add_argument("--opt-level", type=int, choices=range(4), default=3)
     args = parser.parse_args(argv)
     stage = args.stage  # 用户在这里选择模式，或直接改为 "compile" / "run"。
-    qlen, kvlen = args.q_len, args.kv_len
-    if any(not 0 < n < 2**63 for n in (qlen, kvlen)):
-        raise ValueError("q_len and kv_len must be positive signed i64 lengths")
+    batch, qlen, kvlen = args.batch, args.q_len, args.kv_len
+    if any(not 0 < n < 2**63 for n in (batch, qlen, kvlen)):
+        raise ValueError("batch, q_len and kv_len must be positive signed i64 integers")
     if args.device < 0 or args.warmup < 0 or args.repeat <= 0:
         raise ValueError("device/warmup must be nonnegative; repeat must be positive")
     if stage == "run" and args.hsacopath is None:
@@ -169,24 +170,24 @@ def run(argv=None):
             raise ValueError(f"GPU device {args.device} is unavailable")
         with torch.cuda.device(args.device):
             torch.manual_seed(args.seed)
-            q = torch.rand((B, H, qlen, D), device="cuda", dtype=torch.float16)
-            k = torch.rand((B, H, kvlen, D), device="cuda", dtype=torch.float16)
+            q = torch.rand((batch, H, qlen, D), device="cuda", dtype=torch.float16)
+            k = torch.rand((batch, H, kvlen, D), device="cuda", dtype=torch.float16)
             v = torch.rand_like(k)
             o = torch.full_like(q, float("nan"))
 
     # [] 选择模式与编译参数，() 只传 kernel 参数；grid 从 metadata 自动计算。
     # Python 下标不支持 [stage=...]，因此使用 [dict(stage=...)]。
-    invoke = Attn_p2[dict(
+    invoke = mha_noncausal_dynshape_tileD[dict(
         stage=stage, hsacopath=args.hsacopath,
         compiler=args.compiler, codegen=args.codegen,
         output_dir=args.output_dir, pipeline=args.pipeline, timeout=args.timeout,
         opt_level=args.opt_level, llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc,
         gpu_arch=args.gpu_arch,
     )]
-    result = invoke(q, k, v, o, qlen, kvlen)
-    # llvm_path = Attn_p2[dict(stage="compile")]()
-    # o = Attn_p2[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen)
-    params = (f"op=MHA-tileD, B={B}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
+    result = invoke(q, k, v, o, qlen, kvlen, batch)
+    # llvm_path = mha_noncausal_dynshape_tileD[dict(stage="compile")]()
+    # o = mha_noncausal_dynshape_tileD[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen, batch)
+    params = (f"op=MHA-tileD, B={batch}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
               f"dtype=fp16, causal=False, BM={BM}, BN={BN}, split_d={SPLIT_D}, BD={BD}")
     if stage == "compile":
         print(params)

@@ -20,8 +20,8 @@ def ReorderWorkgroups: Pass<"weft-reorder-workgroups", "::mlir::func::FuncOp"> {
   let options = [Option<"groupSize", "group-size", "int64_t", "0", "Query tiles per head group; 0 disables">,
     Option<"reverse", "reverse", "bool", "false", "Reverse logical query order">,
     Option<"flattenBatch", "flatten-batch", "bool", "false", "Group all batch-heads for an x/y/z query/head/batch grid">,
-    Option<"queryAxis", "query-axis", "std::string", "\"y\"", "Logical query block axis: x/y/z">,
-    Option<"headAxis", "head-axis", "std::string", "\"x\"", "Logical head block axis: x/y/z">];
+    Option<"queryAxis", "query-axis", "std::string", "\"auto\"", "Override inferred query block axis (x/y/z, legacy default y)">,
+    Option<"headAxis", "head-axis", "std::string", "\"auto\"", "Override inferred head block axis (x/y/z, legacy default x)">];
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::gpu::GPUDialect"];
 }
 
@@ -87,12 +87,14 @@ def ConvertWeftBaseToThreadLevelIR: Pass<"convert-weftbase-to-thread", "::mlir::
       "LDS XOR byte bits: auto, off, on (8:6), or source:target; preserves 16-byte packets">,
     Option<"swizzleVArg", "swizzle-v-arg", "int", "-1",
       "Function argument identifying V; explicit ABI binding; -1 uses weft.shared_role argument annotation">,
-    Option<"uniformMasks", "uniform-masks", "bool", "false",
+    Option<"uniformMasks", "uniform-masks", "bool", "true",
       "Skip elementwise upper-triangular masks for provably complete tiles">,
     Option<"fuseMaskAdd", "fuse-mask-add", "bool", "true",
       "Generate single-use masks with their adjacent addition inside each fragment">,
-    Option<"causalMask", "causal-mask", "std::string", "\"off\"",
-      "off, i32 (proven bounded triangular coordinates), or finite (also fuse score/-inf selection; assumes finite scores and ignores signed zero)">,
+    Option<"causalMask", "causal-mask", "std::string", "\"auto\"",
+      "auto (use proven coordinates and the kernel score contract), off, i32, or finite">,
+    Option<"ignoreMaskSignedZeros", "ignore-mask-signed-zeros", "bool", "false",
+      "Allow auto to select finite score fusion on kernels declaring weft.finite_scores">,
     Option<"wmmaShuffle", "wmma-shuffle", "bool", "true",
       "Legacy auto-mode switch for contiguous WMMA C and shuffle conversions">,
     Option<"wmmaLayout", "wmma-layout", "std::string", "\"auto\"",

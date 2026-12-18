@@ -4,6 +4,7 @@
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Conversion/ConvertToLLVM/RegisterMMAUtils.h"
 #include "ThreadSchedulePlan.h"
+#include "Analysis/SchedulingBudget.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -120,6 +121,7 @@ Chain getChain(Operation *root, StringRef source) {
 // moves supported ordinary LDS packets inside one memory/synchronization epoch.
 struct Stats {
   unsigned regions = 0, hoisted = 0, guards = 0;
+  unsigned pairs = 0, quads = 0;
   std::map<std::string, unsigned> rejected;
 };
 
@@ -129,7 +131,18 @@ bool schedule(ArrayRef<Chain *> chains, unsigned width, ModuleOp module,
     ++stats.rejected[reason.str()];
     return false;
   };
-  if (chains.size() < 2 || chains.size() > 16 || chains.size() % width) return false;
+  if (chains.size() < 2 || chains.size() > 16) return false;
+  if (width == scheduling::Automatic) {
+    // Budget the concurrent accumulator fragments. Matrix packets must
+    // already be available and no extra prefetch is introduced.
+    Operation *first = chains.front()->mmas.front();
+    uint64_t words = scheduling::payloadWords(first->getResult(0).getType());
+    unsigned budget = scheduling::windowBudget(first);
+    if (chains.size() % 4 == 0 && 4 * words <= budget) width = 4;
+    else if (chains.size() % 2 == 0 && 2 * words <= budget) width = 2;
+    else return reject("no affordable interleave width");
+  }
+  if (chains.size() % width) return false;
   Block *block = chains.front()->mmas.front()->getBlock();
   DenseMap<Operation *, unsigned> positions;
   for (Operation &op : *block) positions[&op] = positions.size();
@@ -232,6 +245,8 @@ bool schedule(ArrayRef<Chain *> chains, unsigned width, ModuleOp module,
     }
     mma->setAttr(Marker, builder.getI32IntegerAttr(width));
   }
+  stats.pairs += width == 2;
+  stats.quads += width == 4;
   stats.hoisted += hoisted;
   ++stats.regions;
   return true;
@@ -416,10 +431,14 @@ public:
   ThreadInterleaveMMAChainsPass() = default;
   ThreadInterleaveMMAChainsPass(const ThreadInterleaveMMAChainsPass &other) : Base(other) {}
   explicit ThreadInterleaveMMAChainsPass(const MMAChainInterleaveOptions &options) {
-    width = options.width; guardGroup = options.guardGroup;
+    automatic = options.width == scheduling::Automatic;
+    width = automatic ? 0 : options.width;
+    guardGroup = options.guardGroup;
     prefetchWords = options.prefetchWords; operandSource = options.operandSource;
     loadMotion = options.loadMotion;
   }
+  Pass::Option<bool> automatic{*this, "automatic", llvm::cl::init(false),
+      llvm::cl::desc("Choose the interleave width per independent group")};
   Pass::Option<unsigned> width{*this, "width", llvm::cl::init(0),
                          llvm::cl::desc("0 disables; 1 serial; 2/4 interleave independent MMA chains")};
   Pass::Option<int> guardGroup{*this, "guard-group", llvm::cl::init(2),
@@ -453,14 +472,16 @@ public:
       this->getOperation().emitError("load-motion must be none or bounded");
       return this->signalPassFailure();
     }
-    if (!width) return;
+    if (!width && !automatic) return;
+    unsigned requested = width ? width.getValue() : scheduling::Automatic;
     ModuleOp module = this->getOperation();
     if (failed(thread_schedule::checkGuard(module))) return this->signalPassFailure();
     module.walk([&](func::FuncOp function) {
-      if (function.isExternal() || thread_schedule::protectedFunction(function)) return;
+      if (function.isExternal() || thread_schedule::protectedFunction(function) ||
+          function->hasAttr("cpsat.preserve_schedule")) return;
       Stats stats;
       auto attempt = [&](ArrayRef<Chain *> group) {
-        return schedule(group, width, module, loadMotion == "bounded", guardGroup, prefetchWords, stats);
+        return schedule(group, requested, module, loadMotion == "bounded", guardGroup, prefetchWords, stats);
       };
       function.walk([&](Block *block) {
         SmallVector<Chain, 0> candidates;
@@ -532,8 +553,10 @@ public:
         }
       });
       llvm::errs() << "Thread MMA interleave: "
-                   << stats.regions << " regions, width=" << width
-                   << ", guard-group=" << guardGroup << ", guards=" << stats.guards
+                   << stats.regions << " regions, width=";
+      if (width) llvm::errs() << width;
+      else llvm::errs() << "auto (2=" << stats.pairs << ", 4=" << stats.quads << ")";
+      llvm::errs() << ", guard-group=" << guardGroup << ", guards=" << stats.guards
                    << ", hoisted-loads=" << stats.hoisted
                    << ", function=" << function.getName() << '\n';
       for (auto &[reason, count] : stats.rejected)

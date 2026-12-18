@@ -42,7 +42,7 @@ static void replaceLegacyExp2(llvm::Module &module) {
 int main(int argc, char **argv) {
   bool crossBNK0 = false, crossBNK0Specified = false;
   bool softmaxCvtPack = false;
-  bool nanGuards = false;
+  bool nanGuards = false, reductionTrees = false;
   llvm::StringRef localReduce;
   mlir::weft::LocalReductionOptions localReductionOptions;
   llvm::StringRef deferLaneSum;
@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     llvm::StringRef option(argv[i]);
     if (option == "--scalarize-nan-guards" || option == "--scalarize-vector-guards") { nanGuards = true; continue; }
+    if (option == "--local-reduction-trees") { reductionTrees = true; continue; }
     bool consumed = false;
     if (option.starts_with("--softmax-fragments") ||
         option.starts_with("--k-lds-prefetch") ||
@@ -71,10 +72,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (!mlir::weft::parseSoftmaxCvtPackOption(option, softmaxCvtPack, consumed)) {
-      llvm::errs() << "use --softmax-cvt-pack=off|rtz (rtz changes rounding)\n"; return 1;
+      llvm::errs() << "use --rounding=rne|rtz (default: rne)\n"; return 1;
     }
     if (consumed) {
-      llvm::errs() << "softmax cvt pack moved to ThreadIR; use MyTest or ThreadTilingTest\n";
+      llvm::errs() << "softmax rounding moved to ThreadIR; use weftc or ThreadTilingTest\n";
       return 1;
     }
     if (option.starts_with("--k-dma")) {
@@ -82,7 +83,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (option.starts_with("--v-double-buffer")) {
-      llvm::errs() << "V double buffering moved to Thread IR; use MyTest --v-double-buffer=1\n";
+      llvm::errs() << "V double buffering is planned by weftc --pipeline-optimize=true (default)\n";
       return 1;
     }
     if (option.starts_with("--pv-interleave")) {
@@ -114,9 +115,9 @@ int main(int argc, char **argv) {
   }
   // Exact standalone A/B path: do not prepare MMA attributes, change LDS
   // descriptors or run unrelated optimizations on an already-exported IR.
-  if (!localReduce.empty() || !deferLaneSum.empty() || crossBNK0Specified || nanGuards) {
+  if (!localReduce.empty() || !deferLaneSum.empty() || crossBNK0Specified || nanGuards || reductionTrees) {
     if (argc != 2) {
-      llvm::errs() << "usage: LegacyLLVMExportTest [--local-reduce=off|legal|approx] [--defer-lane-sum=off|legal|approx] [--defer-lane-sum-wave-size=0|32|64] [--cross-bn-k0=0|1] <input.ll>\n";
+      llvm::errs() << "usage: LegacyLLVMExportTest [--local-reduction-trees] [--local-reduce=off|legal|approx] [--defer-lane-sum=off|legal|approx] [--defer-lane-sum-wave-size=0|32|64] [--cross-bn-k0=0|1] <input.ll>\n";
       return 1;
     }
     llvm::LLVMContext context;
@@ -126,6 +127,8 @@ int main(int argc, char **argv) {
       diagnostic.print(argv[0], llvm::errs());
       return 1;
     }
+    if (reductionTrees)
+      mlir::weft::optimizeLocalReductionTrees(*module, mlir::weft::ReductionTreeMode::Automatic);
     if (!localReduce.empty() && localReduce != "off")
       mlir::weft::optimizeLocalReductions(*module, localReductionOptions);
     if (!deferLaneSum.empty() && deferLaneSum != "off")

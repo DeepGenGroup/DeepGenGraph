@@ -26,7 +26,34 @@ def main():
 
         parsed = 'Failed to parse input MLIR file: ' + missing
         check(['--help'], '--block-warps=VALUE', code=0)
-        for name in ('simplify-bounded-affine', 'elide-backedge-barrier'):
+        check(['--help'], '--pipeline-optimize=true|false|1|0 (default true)', code=0)
+        # Legacy tuning overrides stay available without being required by presets.
+        check([missing, '--workgroup-query-axis=x', '--workgroup-head-axis=y'], parsed)
+        check([missing, '--pv-interleave=4', '--local-reduce-tree=3', '--lazy-softmax-base=8'], parsed)
+        check([missing, '--pv-interleave=0', '--local-reduce-tree=0', '--lazy-softmax-base=off'], parsed)
+        for key in ('uniform-masks', 'defer-lane-max'):
+            for value in ('0', '1'):
+                check([missing, f'--{key}={value}'], parsed)
+            check([missing, f'--{key}=2'], 'must be 0 or 1')
+        for option in ('pv-interleave=3', 'local-reduce-tree=2', 'lazy-softmax-base=16'):
+            check([missing, '--' + option], 'use --' + option.split('=')[0] + '=')
+        groups = ['global-prefetch', 'fragment-retention', 'lds-prefetch',
+                  'address-hoist', 'acc-init-mov64', 'pv-pack-interleave',
+                  'causal-mask', 'relative-mask-immediates']
+        check([missing, *(f'--ablate={group}' for group in groups)], parsed)
+        for mode in ('auto', 'off', 'i32', 'finite'):
+            check([missing, f'--causal-mask={mode}'], parsed)
+        for value in ('0', '1'):
+            check([missing, f'--relative-mask-immediates={value}'], parsed)
+        check([missing, '--causal-mask=invalid'], 'use --causal-mask=')
+        check([missing, '--relative-mask-immediates=2'], 'must be 0 or 1')
+        check([missing, '--ablate=lds-prefetch', '--ablate=lds-prefetch'], 'duplicate option')
+        check([missing, '--ablate=unknown'], 'unknown ablation group')
+        for value in ('true', 'false', '1', '0'):
+            check([missing, f'--pipeline-optimize={value}'], parsed)
+        for name in ('simplify-bounded-affine', 'elide-backedge-barrier',
+                     'v-double-buffer', 'cross-bn-k0', 'selective-address-hoist',
+                     'qk-init-mov64', 'interleave-pv-packs'):
             for value in ('0', '1'):
                 flag = f'--{name}={value}'
                 check([missing, flag], f'unknown option: {flag}')
@@ -59,6 +86,8 @@ def main():
             (['--threads='], 'use --threads=VALUE'),
             (['--threads=256', '--threads=128'], 'duplicate option --threads'),
             (['--pipeline=2'], 'pipeline must be 0 or 1'),
+            (['--pipeline-optimize=2'], 'use --pipeline-optimize='),
+            (['--pipeline-optimize'], 'use --pipeline-optimize='),
             (['--threads=65'], 'threads must be a multiple of 64'),
             (['--qk-tile=-1'], 'QK/VO tile must be nonnegative'),
             (['--vo-tile=abc'], 'QK/VO tile must be nonnegative'),

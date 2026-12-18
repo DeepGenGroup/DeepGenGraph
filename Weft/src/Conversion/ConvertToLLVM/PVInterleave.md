@@ -15,7 +15,7 @@ independent accumulator SSA chains in ordinary GEMM as well as attention;
 chain discovery does not require a matrix-load producer.
 
 ```sh
-build/test/ThreadTilingTest input.mlir \
+build/src/test/ThreadTilingTest input.mlir \
   '--weft-thread-interleave-mma-chains=width=2 guard-group=2 operand-source=any load-motion=none'
 ```
 
@@ -26,22 +26,21 @@ proven memory/synchronization-free window; matrix reads must remain available.
 `prefetch-words` bounds distinct B-packet footprint when bounded motion is
 requested. Packet size comes from its type; this is not a total VGPR limit.
 
-The old PV/QK CLI names are pipeline aliases that map to
-`operand-source=matrix load-motion=none` and
-`operand-source=lds load-motion=bounded`, respectively. MyTest retains its
-existing tuning flags and maps them to the same canonical options. All newly
-scheduled MMAs use `weft.mma_interleave`; old markers are recognized on input.
-Both generic passes share a final local schedule-plan validation before motion.
+The driver runs the chain pass with `automatic=true operand-source=matrix
+load-motion=none`. For each independent group, the pass chooses four chains
+when the group divides evenly and the accumulator fragments fit in the
+remaining scheduling budget. It tries two next and leaves the order intact
+if neither fits. The budget estimates packed register words per thread.
+SSA, readiness and effect checks apply to every candidate. Explicit CP-SAT
+schedules bypass the pass.
 
-`MyTest --pv-interleave=N` runs `weft-thread-interleave-pv` after thread
-unrolling, address canonicalization and lane-sum rewriting, before async/GPU
-lowering. `ThreadInterleaveMMAChains.cpp` owns matching, legality and scheduling.
-The former LLVM `InterleavePVPass` and `interleavePVAccumulators` are removed;
-`LegacyLLVMExportTest` rejects this option and points callers to MyTest.
+The legacy tuning override `weftc --pv-interleave=N` fixes the width for
+matrix operands. The QK alias selects `operand-source=lds load-motion=bounded`.
+Both use `weft.mma_interleave` and recognize the old markers on input.
 
 | N | Behavior |
 |---|---|
-| 0 | Disabled (default). |
+| 0 | Disable matrix-operand chain interleaving. |
 | 1 | Keep serial accumulator chains and add scheduling guards (control). |
 | 2 | Interleave pairs of independent accumulator chains. |
 | 4 | Interleave groups of four independent accumulator chains. |
@@ -54,9 +53,9 @@ Width describes independent output fragments, not waves or workgroups.
 ## QK and guard controls
 
 Both entry points use the same chain validation and topological scheduler.
-The existing PV defaults are unchanged; QK is opt-in.
+The bounded LDS preload strategy remains opt-in.
 
-| MyTest option | Default | Meaning |
+| weftc option | Default | Meaning |
 |---|---|---|
 | `--qk-interleave=0\|1\|2\|4` | `0` | Schedule ordinary LDS-backed B operands; width 1 is serial with the same preloading policy. |
 | `--pv-guard-group=-1\|0..32` | `-1` | PV guard policy, independent of interleave width. |

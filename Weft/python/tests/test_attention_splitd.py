@@ -9,14 +9,14 @@ import unittest
 import weft.language as wl
 
 ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / "Weft/python/examples/mha_attention_causal_dynshape_tileD.py"
+EXAMPLE = ROOT / "Weft/python/examples/mha_causal_dynshape_tileD.py"
 TOOL = ROOT / "Weft/build/src/test/WeftGraphOpt"
 THREAD_TOOL = ROOT / "Weft/build/src/test/ThreadTilingTest"
 
 
 class ExplicitSplitDTests(unittest.TestCase):
     def kernel(self):
-        return runpy.run_path(str(EXAMPLE))["Attn_p2"]
+        return runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
 
     def test_partition_shapes_and_q_load_dominance(self):
         module = wl.compile(self.kernel(), verify=TOOL.is_file(), locations=False)
@@ -44,12 +44,14 @@ class ExplicitSplitDTests(unittest.TestCase):
             if "weftgraph.load " in line:
                 self.assertNotIn("tensor<128x128xf16>", line)
         self.assertIn("weft.disable_attention_tiling", module.text)
+        self.assertIn("weft.finite_scores", module.text)
         self.assertNotIn("weft.attention_tiles =", module.text)
         if TOOL.is_file():
             result = subprocess.run(
                 [str(TOOL), "--lower-weft-graph", "--verify-each"],
                 input=module.text, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("weft.finite_scores", result.stdout)
             self.assertEqual(result.stdout.count("weft.static_pipeline"), 8)
             before = result.stdout.split("affine.for", 1)[0]
             self.assertEqual(before.count("-> vector<128x32xf16>"), 4)

@@ -98,6 +98,9 @@ class Launcher:
             if device is not None and tensor.device != device:
                 raise ValueError("All tensor kernel arguments must be on the same device")
             device = tensor.device
+            # data_ptr includes storage_offset, even for a contiguous slice.
+            if typ.alignment is not None and tensor.data_ptr() % typ.alignment:
+                raise ValueError(f"{arg.name} requires {typ.alignment}-byte pointer alignment")
             shape = tuple(evaluate(x, dimensions) for x in typ.shape)
             strides = tuple(evaluate(x, dimensions) for x in typ.physical_strides)
             if any(x < 0 for x in strides):

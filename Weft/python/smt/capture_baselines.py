@@ -30,7 +30,7 @@ from TuneAttention import masked, prepare_input
 POSITIONAL = ("reorder", "pack", "layout", "math", "threads", "waves",
               "lifetimes", "masks", "prefetch", "fuse", "reuse", "dma-pack", "dma-export",
               "qk-tile", "vo-tile")
-INPUT_ONLY = {"pipeline", "copy", "alignment", "pipeline-stages", "loop-mark", "lds-bytes"}
+INPUT_ONLY = {"pipeline", "copy", "pipeline-stages", "loop-mark", "lds-bytes"}
 
 
 def sha256(path):
@@ -43,8 +43,8 @@ def cases():
     noncausal = dict(causal["parameters"], **{
         "workgroup-group-size": "32", "workgroup-reverse": "0",
         "k-dma": "64-swizzle", "k-dma-arg": "1", "k-lds-prefetch": "8",
-        "softmax-fragments": "pv", "k-tail-prefetch": "4", "cross-bn-k0": "1",
-        "lazy-softmax-base": "8", "softmax-cvt-pack": "rtz",
+        "softmax-fragments": "pv", "k-tail-prefetch": "4",
+        "lazy-softmax-base": "8", "rounding": "rtz",
     })
     return {
         "causal": dict(
@@ -75,7 +75,8 @@ def capture(name, case, output, mytest, verify_lowering):
     dest.mkdir(parents=True, exist_ok=True)
     # Historical configs can contain options removed from the compiler.
     cfg = {key: value for key, value in case["parameters"].items()
-           if key not in ("carrier", "frag-prefetch", "frag-prefetch-words")}
+           if key not in ("alignment", "carrier", "frag-prefetch", "frag-prefetch-words",
+                          "v-double-buffer", "cross-bn-k0")}
     source = ROOT / case["input"]
     artifact = ROOT / case["artifact"]
     historical = masked(source.read_text()).split("deepgengraph.kernel", 1)[1]
@@ -90,8 +91,7 @@ def capture(name, case, output, mytest, verify_lowering):
     options = [str(cfg[k]) for k in POSITIONAL]
     options += [f"--{key}={value}" for key, value in cfg.items()
                 if key not in POSITIONAL and key not in INPUT_ONLY]
-    environment = {"WEFT_GM_TO_SHM_MODE": cfg["copy"],
-                   "WEFT_GM_TO_SHM_ALIGNMENT": cfg["alignment"]}
+    environment = {"WEFT_GM_TO_SHM_MODE": cfg["copy"]}
     env = dict(os.environ, **environment)
     prefix = [str(mytest), str(dest / "input.mlir"), "0"]
     with tempfile.TemporaryDirectory(prefix=f"cpsat-{name}-") as scratch:

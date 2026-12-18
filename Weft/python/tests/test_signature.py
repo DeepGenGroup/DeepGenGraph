@@ -99,6 +99,41 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual([value.value for value in values], [2.5, True, 7, 0x3c00])
         self.assertEqual(config['gridDims'], [1, 1, 1])
 
+    def test_global_pointer_alignment_contract(self):
+        for invalid in (0, -1, 3, True, 16.0, 2**63):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'alignment'):
+                fr.global_mem((8, 8), fr.f16, alignment=invalid)
+        with self.assertRaisesRegex(ValueError, 'global_mem'):
+            fr.shm((8, 8), fr.f16, alignment=16)
+        kernel = self.kernel('''
+            @kernel_global()
+            def test(A: fr.global_mem((8, 8), fr.f16, role="q", alignment=16),
+                     B: fr.global_mem((8, 8), fr.f16)):
+                pass
+        ''')
+        graph = fr.compile(kernel, verify=False)
+        self.assertIn('weft.shared_role = "q", weft.base_alignment = 16 : i64', graph.text)
+        self.assertEqual(graph.text.count('weft.base_alignment'), 1)
+        saved = kernel.metadata.to_dict()
+        self.assertNotIn('alignment', saved['arguments'][1])
+        launcher = build_launcher(saved)
+        self.assertEqual(launcher.metadata.arguments[0].type.alignment, 16)
+
+        class Tensor:
+            dtype, is_cuda, device, shape = 'half', True, 0, (8, 8)
+            def __init__(self, offset): self.offset = offset
+            def data_ptr(self): return 0x1000 + self.offset * 2
+            def stride(self): return (8, 1)
+            def is_contiguous(self): return True
+            def element_size(self): return 2
+            def storage_offset(self): return self.offset
+            def untyped_storage(self): return SimpleNamespace(nbytes=lambda: 256)
+
+        with patch('weft.runtime._torch', return_value=SimpleNamespace(Tensor=Tensor, float16='half')):
+            launcher.bind(Tensor(8), Tensor(1))
+            with self.assertRaisesRegex(ValueError, 'A requires 16-byte pointer alignment'):
+                launcher.bind(Tensor(1), Tensor(0))
+
     def test_launcher_binds_interleaved_buffers_and_runtime_strides(self):
         kernel = self.kernel('''
             N, M = fr.dim("N"), fr.dim("M")

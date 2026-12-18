@@ -44,7 +44,7 @@ def main():
     tool = args.mytest.resolve()
     here = Path(__file__).resolve().parent
     source = generate_ir(TEMPLATE.read_text(), 128, 128, 16, softmax='legacy')[0]
-    env = {**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async', 'WEFT_GM_TO_SHM_ALIGNMENT': '16'}
+    env = {**os.environ, 'WEFT_GM_TO_SHM_MODE': 'async'}
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
     directory = nullcontext(args.output_dir.resolve()) if args.output_dir else tempfile.TemporaryDirectory(prefix='independent-tiles-')

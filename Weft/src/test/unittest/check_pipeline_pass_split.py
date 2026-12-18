@@ -27,11 +27,11 @@ def main():
         scheduled, err = run([TOOL, STORAGE, PASS, '--verify-each'], promoted)
         assert ('pipeline.scheduled' in scheduled) == bool(hint)
         assert 'skipped' not in err, err
-    # Promotion may leave an ineligible FP16 copy synchronous. A hint cannot
-    # bypass the missing alignment proof, even alongside a valid async copy.
+    # Only the second LDS allocation has insufficient alignment. A hint
+    # cannot bypass that constraint, even alongside a valid async copy.
     mixed = fixture(asynchronous=False).replace('f32', 'f16')
-    mixed = mixed.replace('[affine_map<() -> (1)>] :',
-                          '[affine_map<() -> (1)>] {alignment = 16 : i64} :', 1)
+    mixed = mixed.replace('%b = weft.alloc_buffer {scope = "shared", alignment = 16',
+                          '%b = weft.alloc_buffer {scope = "shared", alignment = 2')
     promoted, _ = run([TOOL, PROMOTE], mixed)
     assert promoted.count('weft.async_copy_gm_to_shm') == 1
     assert promoted.count('weft.copy ') == 1

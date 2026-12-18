@@ -118,6 +118,39 @@ const DMATransferInfo *DataCopyInfo::getDMATransfer(unsigned bytesPerLane) const
     return nullptr;
 }
 
+llvm::StringRef HWSpecification::getLLVMArch() const {
+    if (hwKind == HW_KIND_DCU && hwVersion == HW_VERSION_DCU_BW1000)
+        return "gfx936";
+    return {};
+}
+
+bool HWSpecification::supportsVMovB64() const {
+    return hwKind == HW_KIND_DCU && hwVersion == HW_VERSION_DCU_BW1000;
+}
+
+// The relative mask rewrite needs every i32 comparison offset in [0, 63]
+// to be encodable without materializing a column vector.
+bool HWSpecification::supportsInlineMaskOffsets() const {
+    return hwKind == HW_KIND_DCU && hwVersion == HW_VERSION_DCU_BW1000;
+}
+
+bool HWSpecification::supportsMatrixLoad(int m, int n, mlir::weft::WeftDType elementType) const {
+    for (const auto &inst : matrixLoadInsts)
+        if (inst.m == m && inst.n == n && inst.elementType == elementType)
+            return true;
+    return false;
+}
+
+bool HWSpecification::supportsMMA(int m, int n, int k, mlir::weft::WeftDType inputType,
+                                  mlir::weft::WeftDType accumulatorType) const {
+    for (const auto &inst : gemmInfo.validInsts)
+        if (inst.m == m && inst.n == n && inst.k == k &&
+            inst.desc_a.elementType == inputType && inst.desc_b.elementType == inputType &&
+            inst.desc_c.elementType == accumulatorType)
+            return true;
+    return false;
+}
+
 std::optional<BankConflictPhases> HWSpecification::getBankConflictPhases(
     unsigned bytesPerLane, ShmAccessKind kind) const {
     // BW1000's existing 32-bank wave64 address model. Do not extrapolate this

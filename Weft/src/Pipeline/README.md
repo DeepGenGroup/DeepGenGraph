@@ -44,9 +44,26 @@ build/test/ThreadTilingTest input.mlir --weft-prepare-pipeline \
 
 旧的 `weft-auto-pipeline buffer-slots` 选项移至存储 Pass 的 `slots`。
 MyTest 外部参数保持兼容：`--auto-pipeline-slots` 传给存储 Pass，
-`--auto-pipeline-distance` 传给调度 Pass。`--v-double-buffer`、`--cross-bn-k0`
-分别开启两者对应路径；任一开启时先运行 PreparePipeline。
-CP-SAT 路径跳过这三个启发式 Pass。
+`--auto-pipeline-distance` 传给调度 Pass。
+`weftc` 默认启用 `--pipeline-optimize=true`。PreparePipeline 先展开符合条件的内循环，
+随后存储、调度和物理执行阶段分别检查双缓冲和跨轮预取的适用性。
+`--pipeline-optimize=false` 同时关闭这两项优化，保留动态循环 hint 的版本化与调度。
+命令行也接受 `1/0`。CP-SAT 路径跳过这三个启发式 Pass。
+
+## 寄存器常驻与预取
+
+常规编译由各 Pass 查询 [SchedulingBudget.h](../../include/Analysis/SchedulingBudget.h)。
+wave64 的初始启发式为每线程持久状态和预读数据预留 128 个 32 位字。
+BlockIR 将整块向量按线程数分摊，FragmentIR 与 ThreadIR 按每线程向量计。
+模型只估算外层循环携带的数据和 `weft.retained_words`，实际 VGPR 由后端分配。
+
+- 常驻预算最多 32 字，给 LDS 和全局读取分别留出 16 字和 8 字。已有常驻记录的循环不重复保留。
+- LDS 提前距离以 8 条独立 MMA 为目标，按每条新增一个操作数和最宽操作数估算。归约边界窗口减半，最终移动仍需通过依赖检查。
+- 全局预取最多 8 字，在 exp2 处按剩余空间收紧。没有合适的读取时不移动指令。
+
+分别使用 `--ablate=fragment-retention`、`--ablate=lds-prefetch` 和
+`--ablate=global-prefetch` 做消融。可重复指定不同组。CP-SAT 路径不自动插入这些优化。
+为复现历史实验，驱动仍接受旧的显式调试参数。指定任一 LDS 距离时，另一个未指定的距离保持为零。
 
 ## V 流与跨轮存储契约
 
@@ -164,13 +181,13 @@ with fr.affine_for(0, k, step=32, iter_args=(acc_init,),
 
 `SpecializeBlockIO` 对 hinted 循环把可证明与 IV 无关的完整块条件提出循环，
 生成完整块流水分支和 masked 回退分支。动态物理尺寸使用 kernel signature
-中的维度绑定证明，不能仅凭逻辑 mask 猜测。对于连续末轴，还生成指针、offset、
+中的维度绑定证明，不能仅凭逻辑 mask 猜测。对于具有单位步长轴的布局，还生成指针、offset、
 行跨度及起点的 16-byte 对齐检查。仅受检查保护的 copy 获得 DMA 对齐属性；
 动态跨度的 DMA lowering 逐 packet 证明未知跨度轴坐标不变及已知部分连续。
 
 `gemm.pipeline.json` 的 `WEFT_GM_TO_SHM_MODE=async` 先提升符合条件的 copy，
-并保留运行时证明的 `weft.dynamic_stride_alignment`；`ALIGNMENT=0` 不提供
-额外对齐假设。`gemm_dyn_shape.py` 的 `weft.pipeline_hint=2` 再生成 A/B 各两槽、预取距离 1
+并保留运行时证明的 `weft.dynamic_stride_alignment`。
+`gemm_dyn_shape.py` 的 `weft.pipeline_hint=2` 再生成 A/B 各两槽、预取距离 1
 的流水线，K 尾块和 M/N 边缘保持 checked IO。当前该例总 LDS 为 48 KiB
 （双缓冲 32 KiB，加保留的回退存储 16 KiB）；没有据此声称 GPU 性能提升。
 可运行 `python3 Weft/src/test/unittest/check_dynamic_gemm_pipeline.py` 编译并验证

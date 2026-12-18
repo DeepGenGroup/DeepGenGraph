@@ -5,6 +5,10 @@
 #include "llvm/ADT/StringRef.h"
 
 namespace mlir::weft {
+/// Late, approximate floating-point reductions over register vector elements.
+enum class ReductionTreeMode { Off, Automatic, Ternary };
+bool optimizeLocalReductionTrees(llvm::Module &module, ReductionTreeMode mode);
+
 struct LocalReductionOptions {
   bool approximate = false;
   unsigned chains = 4;
