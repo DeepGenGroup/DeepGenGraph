@@ -71,8 +71,8 @@ class SwinV2Tests(unittest.TestCase):
             swin.run(["--stage", "run", "--device", "1", "--hsaco", *paths])
             self.assertEqual(calls, list(zip(kernels, paths)) * 6)
             with patch.object(swin, "_check") as check_named:
-                swin.run(["--stage", "run", "--bwd-kv-hsaco", paths[2],
-                          "--fwd-hsaco", paths[0], "--bwd-q-hsaco", paths[1], "--full"])
+                swin.run(["--stage", "run", "--bwd-hsaco", paths[1],
+                          "--fwd-hsaco", paths[0], "--full"])
                 self.assertEqual(check_named.call_args_list[0].args[:2], (900, 12))
                 self.assertEqual(check_named.call_args_list[2].args[:2], (225, 24))
                 for call in check_named.call_args_list:
@@ -82,9 +82,9 @@ class SwinV2Tests(unittest.TestCase):
         for argv, message in (
             (["--stage", "run"], "requires --hsaco"),
             (["--stage", "run", "--fwd-hsaco", "a"], "requires --hsaco"),
-            (["--stage", "run", "--hsaco", "a", "b", "c", "--fwd-hsaco", "d"], "use either"),
-            (["--stage", "check", "--hsaco", "a", "b", "c"], "require --stage run"),
-            (["--stage", "run", "--hsacopath", __file__, __file__, __file__ + ".missing"], "swinv2_bwd_kv"),
+            (["--stage", "run", "--hsaco", "a", "b", "--fwd-hsaco", "d"], "use either"),
+            (["--stage", "check", "--hsaco", "a", "b"], "require --stage run"),
+            (["--stage", "run", "--hsacopath", __file__, __file__ + ".missing"], "swinv2_bwd_unified"),
         ):
             with self.subTest(argv=argv), redirect_stderr(StringIO()) as err:
                 with self.assertRaises(SystemExit) as raised:
