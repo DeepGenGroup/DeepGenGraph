@@ -193,8 +193,9 @@ class LLVMWorkgroupModel:
                     lanes = slice(wave * 64, (wave + 1) * 64)
                     if not self.active[lanes].any():
                         continue
-                    assert np.all(resource[lanes] == resource[wave * 64])
-                    assert np.all(lds[lanes] == lds[wave * 64])
+                    live = np.flatnonzero(self.active[lanes]) + wave * 64
+                    assert np.all(resource[live] == resource[live[0]])
+                    assert np.all(lds[live] == lds[live[0]])
                 source = resource[:, 0] + (resource[:, 1] << 32) + offset
                 packet = f'<{width // 2} x half>'
                 self.memory(lds + np.arange(self.t) % 64 * width, packet,
@@ -245,6 +246,9 @@ class LLVMWorkgroupModel:
             return np.minimum(args[0], args[1])
         if name.startswith('llvm.smax.'):
             return np.maximum(args[0], args[1])
+        if name == 'llvm.usub.sat.i64':
+            a, b = (x.astype(np.uint64) for x in args)
+            return (a - np.minimum(a, b)).astype(np.int64)
         if name.startswith('llvm.umin.'):
             bits = int(name.rsplit('i', 1)[1])
             a, b = (x.astype(np.uint64) for x in args)
@@ -270,7 +274,14 @@ class LLVMWorkgroupModel:
         if name.endswith('workitem.id.x'):
             return np.arange(self.t, dtype=np.int64)
         if name.startswith('llvm.amdgcn.readfirstlane.'):
-            return args[0][np.arange(self.t) // 64 * 64]
+            # A predicated DMA may have lane zero disabled. The LDS wave
+            # base must still be uniform across all participating lanes.
+            waves = self.active.reshape(-1, 64)
+            first = np.arange(len(waves)) * 64 + waves.argmax(axis=1)
+            result = np.repeat(args[0][first], 64, axis=0)
+            if np.any(waves.any(axis=1) & ~waves.all(axis=1)):
+                assert np.all(result[self.active] == args[0][self.active]), 'nonuniform DMA base'
+            return result
         if name.endswith('mbcnt.lo'):
             return np.arange(self.t, dtype=np.int64) % 32
         if name.endswith('mbcnt.hi'):
@@ -529,7 +540,7 @@ class LLVMWorkgroupModel:
                     if expr == 'ret void':
                         return self.mem[self.output_address]
                     if 'call ' in expr and any(token in expr for token in
-                            ('v_mmac_', 's.barrier', 'ds.bpermute', 'readfirstlane')):
+                            ('v_mmac_', 's.barrier', 'ds.bpermute')):
                         assert np.all(self.active.reshape(-1, 64) ==
                                       self.active.reshape(-1, 64)[:, :1]), 'partial collective wave'
                     value = self.operation(expr)

@@ -1,3 +1,4 @@
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Analysis/LowerInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace mlir::weft {
 unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBytes,
                                      AffineMap sourceMap,
                                      ArrayRef<int64_t> sourceViewStrides) {
-  auto src = cast<MemRefType>(op.getSrc().getType());
+  auto src = dmaTileType(op);
   auto dst = cast<MemRefType>(op.getDst().getType());
   if (!src.hasStaticShape() || !dst.hasStaticShape())
     return 0;

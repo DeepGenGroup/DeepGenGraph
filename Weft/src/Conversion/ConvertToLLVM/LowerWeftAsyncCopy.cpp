@@ -1,3 +1,4 @@
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Conversion/ConvertToLLVM/AsyncDMA.h"
 #include "Analysis/HardwareSpecification.h"
@@ -157,7 +158,7 @@ struct LowerWeftAsyncCopyPass
     for (auto op : copies) {
       OpBuilder b(op);
       auto loc = op.getLoc();
-      auto srcType = cast<MemRefType>(op.getSrc().getType());
+      auto srcType = weft::dmaTileType(op);
       auto dstType = cast<MemRefType>(op.getDst().getType());
       int64_t threads = op->getParentOfType<func::FuncOp>()
                             ->getAttrOfType<IntegerAttr>("thread_num").getInt();
@@ -191,6 +192,32 @@ struct LowerWeftAsyncCopyPass
           op.emitError("published shared copy plan invalidated before DMA emission");
           return signalPassFailure();
         }
+      }
+      // The actual source descriptor is clipped along one logical axis.
+      // Validate packet ownership against the published inverse LDS map,
+      // even when two consecutive rows are physically adjacent in GM.
+      Value valid;
+      unsigned partial = 0;
+      if (op->hasAttr(weft::partialShapeAttr)) {
+        partial = cast<MemRefType>(op.getSrc().getType()).isDynamicDim(0) ? 0 : 1;
+        if (!plannedDestination || dstType.getRank() != 1 || dmaBytes != 16 ||
+            op->hasAttr("weft.guard_source_alignment")) {
+          op.emitError("partial DMA requires a direct, aligned 128-bit plan");
+          return signalPassFailure();
+        }
+        int64_t width = 128 / srcType.getElementTypeBitWidth();
+        for (int64_t i = 0; i < srcType.getNumElements(); i += width) {
+          auto first = sourceMap.compose({i});
+          for (int64_t j = 1; j < width; ++j) {
+            auto next = sourceMap.compose({i + j});
+            if (next[partial] != first[partial] ||
+                next[1 - partial] != first[1 - partial] + j) {
+              op.emitError("DMA packet crosses a masked axis");
+              return signalPassFailure();
+            }
+          }
+        }
+        valid = b.create<memref::DimOp>(loc, op.getSrc(), partial);
       }
       Value destination = op.getDst();
       weft::WaitBufferReadyOp ready;
@@ -289,6 +316,19 @@ struct LowerWeftAsyncCopyPass
           SmallVector<Value> srcIndices;
           if (sourceMap) srcIndices = mappedCoordinates(b, loc, flat, sourceMap);
           else srcIndices = coordinates(b, loc, flat, srcType.getShape());
+          scf::IfOp guard;
+          if (valid) {
+            // flat = waveBase + lane * width. Inactive lanes must explicitly
+            // initialize their own LDS packet before the collective wait.
+            Value inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                                   srcIndices[partial], valid);
+            guard = b.create<scf::IfOp>(loc, inside, true);
+            b.setInsertionPointToStart(guard.elseBlock());
+            auto packet = VectorType::get({width}, dstType.getElementType());
+            Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(packet));
+            b.create<vector::StoreOp>(loc, zero, destination, ValueRange{flat});
+            b.setInsertionPointToStart(guard.thenBlock());
+          }
           if (direct) {
             Value wave = b.create<arith::DivUIOp>(loc, flat,
                                                  indexConstant(b, loc, 64 * width));
@@ -304,6 +344,7 @@ struct LowerWeftAsyncCopyPass
             b.create<memref::StoreOp>(loc, value, destination,
                                       coordinates(b, loc, flat, dstType.getShape()));
           }
+          if (guard) b.setInsertionPointAfter(guard);
         };
         // A full, small tile has the same packet count in every lane. Emit
         // constant rounds so LLVM need not keep a divergent 64-bit induction

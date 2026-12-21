@@ -2707,6 +2707,7 @@ struct MaskTileElement {
   Value sameTile, futureTile, wrappingTile;
   int64_t relativeExtent = 0;
   unsigned relativeCount = 0;
+  Value lastValidKey;
   // 计算 mask 中一个线程拥有的元素；IRMapping 仅用于本次 region 克隆。
   Value emit(ArrayRef<Value> tileIvs, Value initVector) {
     Value scalar = clear;
@@ -2740,6 +2741,10 @@ struct MaskTileElement {
           Value lower = rewriter.create<arith::ConstantIntOp>(loc, -1, 32);
           boundary = rewriter.create<arith::SelectOp>(loc, after, upper, boundary);
           boundary = rewriter.create<arith::SelectOp>(loc, before, lower, boundary);
+          // Both conditions mask an upper suffix of this tile. Combine the
+          // cutoffs once per row, including rows outside the output mask.
+          if (lastValidKey)
+            boundary = rewriter.create<arith::MinSIOp>(loc, boundary, lastValidKey);
           Value c = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), accessIndices[1]);
           auto local = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, c, boundary);
           local->setAttr("weft.causal_mask_relative", rewriter.getUnitAttr());
@@ -2806,7 +2811,7 @@ struct MaskTileElement {
               triangle->runtimeOffset ? arith::CmpIPredicate::slt : arith::CmpIPredicate::ule,
                                                     end, regionArgs[1]);
         }
-        if (triangle->keyLimit) {
+        if (triangle->keyLimit && !(compactPredicate && lastValidKey)) {
           Value padding = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge,
                                                         regionArgs[1], triangle->keyLimit);
           predicate = rewriter.create<arith::OrIOp>(loc, predicate, padding);
@@ -2826,8 +2831,9 @@ struct MaskTileElement {
         mapper.map(oldArg, newArg);
       }
       for (auto &childOp : body->without_terminator()) {
-        if (compactPredicate && &childOp == triangle->predicate.getDefiningOp()) {
-          mapper.map(childOp.getResult(0),compactPredicate);
+        if (compactPredicate && &childOp == (lastValidKey ? triangle->paddedPredicate
+                                                         : triangle->predicate).getDefiningOp()) {
+          mapper.map(childOp.getResult(0), compactPredicate);
           continue;
         }
         auto *cloned = rewriter.clone(childOp, mapper);
@@ -2870,6 +2876,19 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
       if (extent > 0 && extent <= INT32_MAX && llvm::isPowerOf2_64(extent) &&
           causal_mask::alignedOrigin(starts[1], extent))
         element.relativeExtent = extent;
+      if (element.relativeExtent && triangle->keyLimit) {
+        // Aligned power-of-two tiles cannot straddle unsigned wraparound.
+        // count = min(BN, limit - min(start, limit)), so even limit == 0
+        // or a high-bit-set unsigned limit has a well-defined local cutoff.
+        Value limit = triangle->keyLimit;
+        Value first = rewriter.create<arith::MinUIOp>(loc, starts[1], limit);
+        Value count = rewriter.create<arith::SubIOp>(loc, limit, first);
+        count = rewriter.create<arith::MinUIOp>(loc, count,
+            rewriter.create<arith::ConstantIndexOp>(loc, extent));
+        Value valid = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), count);
+        element.lastValidKey = rewriter.create<arith::SubIOp>(loc, valid,
+            rewriter.create<arith::ConstantIntOp>(loc, 1, 32));
+      }
     }
     if (triangle && triangle->diagonal == 1 && resultTy.getRank() == 2 &&
         resultTy.getDimSize(0) == resultTy.getDimSize(1)) {
@@ -4901,6 +4920,7 @@ public:
     if (sharedMemoryPlanning == "analyze") { s_info = nullptr; return; }
     // Select synchronous copies first: hybrid selection needs adjacent pairs.
     // Then delay readiness while logical tile consumers are still explicit.
+    promotePartialTileIO(kernel);
     sinkWaitBufferReady(kernel);
 
     // 未 tiled 的目标 Weft op 必须被转换；其他 op 动态合法。

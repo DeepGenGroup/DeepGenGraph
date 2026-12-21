@@ -1,3 +1,4 @@
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -2504,7 +2505,22 @@ LogicalResult InitBarrierOp::verify() {
 }
 
 LogicalResult AsyncCopyGmToShmOp::verify() {
-  auto src = dyn_cast<MemRefType>(getSrc().getType());
+  auto src = cast<MemRefType>(getSrc().getType());
+  if (auto attr = (*this)->getAttr(partialShapeAttr)) {
+    auto shape = dyn_cast<DenseI64ArrayAttr>(attr);
+    if (!shape || shape.size() != 2 || src.getRank() != 2 ||
+        src.getNumDynamicDims() != 1 || !(*this)->hasAttr("weft.dma_source_map"))
+      return emitOpError("partial DMA requires a planned rank-two prefix subview");
+    unsigned minor = src.isDynamicDim(0) ? 1 : 0;
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (shape[0] <= 0 || shape[1] <= 0 || shape[0] > (1 << 20) / shape[1] ||
+        shape[minor] != src.getDimSize(minor) ||
+        failed(src.getStridesAndOffset(strides, offset)) || strides[minor] != 1 ||
+        strides[1 - minor] < shape[minor])
+      return emitOpError("partial DMA requires a complete contiguous packet axis");
+    src = dmaTileType(*this);
+  }
   auto dst = dyn_cast<MemRefType>(getDst().getType());
   auto sourceMap = (*this)->getAttrOfType<AffineMapAttr>("weft.source_map");
   if (!src || !dst || !src.hasStaticShape() || !dst.hasStaticShape() ||

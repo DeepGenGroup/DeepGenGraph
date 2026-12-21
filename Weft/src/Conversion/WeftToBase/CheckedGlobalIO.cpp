@@ -1,4 +1,5 @@
 #include "CheckedGlobalIO.h"
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "CausalMaskLowering.h"
 #include "Conversion/WeftToBase/Passes.h"
 #include "Conversion/MaskAddBypass.h"
@@ -470,6 +471,11 @@ bool completeLoopTile(Value origin, Value limit, int64_t extent) {
   auto upper = loop.getUpperBoundMap();
   if (upper.getResult(0) != (upper.getNumDims() ? getAffineDimExpr(0, loop.getContext())
                                                : getAffineSymbolExpr(0, loop.getContext()))) return false;
+  // An unpeeled loop with the same bound is also complete when both
+  // bounds are multiples of the step, e.g. for d in [0, D) step BD.
+  if (loop.getUpperBoundOperands()[0] == limit &&
+      llvm::isPowerOf2_64(loop.getStepAsInt()) && alignedIndex(limit, loop.getStepAsInt()))
+    return true;
   auto rounded = loop.getUpperBoundOperands()[0].getDefiningOp<affine::AffineApplyOp>();
   if (!rounded || rounded.getMapOperands().size() != 1) return false;
   auto map = rounded.getAffineMap();
@@ -720,6 +726,25 @@ TileAlignment tileOriginAlignment(Value tile) {
   return {alignment, global ? std::min(alignment, guaranteed) : alignment};
 }
 
+static bool completeMaskAxis(CopyBounds &bounds, Value start, Value limit, int64_t size) {
+  if (coversTile(bounds.value(start), bounds.value(limit), size) ||
+      completeLoopTile(start, limit, size)) return true;
+  // A multiple of the tile size cannot leave a remainder if the origin
+  // is aligned AND strictly inside the range. Divisibility alone is unsafe.
+  auto origin = bounds.value(start), end = bounds.value(limit);
+  return size > 0 && llvm::isPowerOf2_64(size) && origin && end &&
+         origin->low >= 0 && origin->high < end->low &&
+         alignedIndex(start, size) && alignedIndex(limit, size);
+}
+
+static bool completePhysicalAxis(const CopyFootprint &fp, unsigned i,
+                                 MemMaskOp mask, CopyBounds &bounds) {
+  if (fp.rootType.isDynamicDim(i)) return completeDynamicAxis(fp, i, mask);
+  int64_t limit = fp.rootType.getDimSize(i);
+  return coversTile(originBounds(fp.origins[i], bounds), IndexInterval{limit, limit},
+                    fp.extents[i]);
+}
+
 bool canOmitCopyMask(CopyOp copy) {
   if (!copy.getMask()) return false;
   auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
@@ -727,26 +752,109 @@ bool canOmitCopyMask(CopyOp copy) {
   if (!mask || !footprint) return false;
   CopyBounds bounds;
   auto shape = cast<RankedTensorType>(mask.getType()).getShape();
-  for (unsigned axis = 0; axis < 2; ++axis) {
-    auto origin = bounds.value(axis ? mask.getColOrigin() : mask.getRowOrigin());
-    auto limit = bounds.value(axis ? mask.getColLimit() : mask.getRowLimit());
-    if (!coversTile(origin, limit, shape[axis]) &&
-        !completeLoopTile(axis ? mask.getColOrigin() : mask.getRowOrigin(),
-                          axis ? mask.getColLimit() : mask.getRowLimit(), shape[axis])) return false;
-  }
-  // A true logical mask alone is insufficient: the view may still cross the
-  // physical allocation's bounds (or a head/batch boundary). Compose every
-  // view and prove each root coordinate, including leading dimensions.
-  for (unsigned i = 0; i < footprint->origins.size(); ++i) {
-    if (footprint->rootType.isDynamicDim(i)) {
-      if (!completeDynamicAxis(*footprint, i, mask)) return false;
-      continue;
-    }
-    int64_t limit = footprint->rootType.getDimSize(i);
-    if (!coversTile(originBounds(footprint->origins[i], bounds),
-                    IndexInterval{limit, limit}, footprint->extents[i])) return false;
-  }
+  if (!completeMaskAxis(bounds, mask.getRowOrigin(), mask.getRowLimit(), shape[0]) ||
+      !completeMaskAxis(bounds, mask.getColOrigin(), mask.getColLimit(), shape[1])) return false;
+  for (unsigned i = 0; i < footprint->origins.size(); ++i)
+    if (!completePhysicalAxis(*footprint, i, mask, bounds)) return false;
   return true;
+}
+
+// Reuse the full arm's physical plan only after the planner has proved its
+// transfer width and LDS permutation. A clipped subview supplies the actual
+// prefix length as SSA, so no oversized view is formed on the partial path.
+static bool promotePrefix(CopyOp copy) {
+  auto branch = dyn_cast<scf::IfOp>(copy->getParentOp());
+  if (!branch || !branch->hasAttr("weft.full_tile_io") ||
+      copy->getBlock() != branch.elseBlock() || !copy->use_empty() ||
+      !copy.getOther() || (!matchPattern(copy.getOther(), m_PosZeroFloat()) &&
+                           !matchPattern(copy.getOther(), m_Zero()))) return false;
+  auto issue = dyn_cast<AsyncCopyGmToShmOp>(branch.thenBlock()->front());
+  if (!issue || issue.getSrc() != copy.getSrc() || issue.getDst() != copy.getDst() ||
+      !issue->hasAttr("weft.dma_destination_map") ||
+      issue->hasAttr("weft.guard_source_alignment") || issue->hasAttr("weft.force_sync"))
+    return false;
+  auto view = copy.getSrc().getDefiningOp<BufferViewOp>();
+  auto footprint = copyFootprint(copy);
+  auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
+  if (!view || !footprint || !mask || view.getSource() != footprint->root) return false;
+  auto root = footprint->rootType;
+  unsigned rank = root.getRank();
+  auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+  if (rank < 2 || shape != cast<MemRefType>(copy.getSrc().getType()).getShape() ||
+      view.getIndexMap().getNumResults() != rank) return false;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(root.getStridesAndOffset(strides, offset))) return false;
+  unsigned minor = strides[rank - 1] == 1 ? 1 : 0, partial = 1 - minor;
+  unsigned axis = rank - 2 + partial;
+  if (strides[rank - 2 + minor] != 1 || strides[axis] < shape[minor]) return false;
+  auto width = issue->getAttrOfType<IntegerAttr>("weft.dma_bytes");
+  unsigned bits = root.getElementTypeBitWidth();
+  if (!width || width.getInt() != 16 || (bits != 8 && bits != 16 && bits != 32) ||
+      shape[minor] % (128 / bits)) return false;
+  Value starts[] = {mask.getRowOrigin(), mask.getColOrigin()};
+  Value limits[] = {mask.getRowLimit(), mask.getColLimit()};
+  CopyBounds bounds;
+  if (!completeMaskAxis(bounds, starts[minor], limits[minor], shape[minor])) return false;
+  // The remaining mask axis must start at the actual source origin. A
+  // negative start would make a suffix (not a prefix) valid.
+  Value start = starts[partial], limit = limits[partial];
+  auto range = bounds.value(start);
+  if (!range || range->low < 0 || footprint->origins[axis].size() != 1 ||
+      (range->high > INT64_MAX - (shape[partial] - 1) &&
+       !(llvm::isPowerOf2_64(shape[partial]) && alignedIndex(start, shape[partial])))) return false;
+  auto origin = view.getIndexMap().getResult(axis);
+  auto dim = dyn_cast<AffineDimExpr>(origin);
+  if ((!dim || view.getIndices()[dim.getPosition()] != start) &&
+      singleOrigin(footprint->origins[axis]) != start) {
+    auto physical = originBounds(footprint->origins[axis], bounds);
+    if (!physical || physical->low != physical->high ||
+        range->low != physical->low || range->high != physical->high) return false;
+  }
+  for (unsigned i = 0; i < rank; ++i) {
+    if (i == axis) continue;
+    if (!completePhysicalAxis(*footprint, i, mask, bounds)) return false;
+  }
+  OpBuilder b(copy);
+  auto loc = copy.getLoc();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value size = b.create<arith::ConstantIndexOp>(loc, shape[partial]);
+  Value capacity = b.createOrFold<memref::DimOp>(loc, footprint->root, axis);
+  Value end = b.create<arith::MinSIOp>(loc, limit, capacity);
+  Value any = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, start, end);
+  Value remaining = b.create<arith::SubIOp>(loc, end, start);
+  Value count = b.create<arith::MinSIOp>(loc, remaining, size);
+  Value valid = b.create<arith::SelectOp>(loc, any, count, zero);
+  SmallVector<OpFoldResult> offsets(rank);
+  for (unsigned i = 0; i < rank; ++i)
+    if (i != axis)
+      offsets[i] = b.createOrFold<affine::AffineApplyOp>(
+          loc, view.getIndexMap().getSubMap({i}), view.getIndices());
+  offsets[axis] = b.create<arith::SelectOp>(loc, any, start, zero).getResult();
+  SmallVector<OpFoldResult> sizes(rank, b.getIndexAttr(1)), steps(rank, b.getIndexAttr(1));
+  sizes[axis] = valid;
+  sizes[rank - 2 + minor] = b.getIndexAttr(shape[minor]);
+  SmallVector<int64_t> clipped(shape);
+  clipped[partial] = ShapedType::kDynamic;
+  auto type = memref::SubViewOp::inferRankReducedResultType(clipped, root, offsets, sizes, steps);
+  auto prefix = b.create<memref::SubViewOp>(loc, cast<MemRefType>(type), footprint->root,
+                                           offsets, sizes, steps);
+  auto tail = cast<AsyncCopyGmToShmOp>(b.clone(*issue));
+  tail.getSrcMutable().assign(prefix);
+  tail->setAttr(partialShapeAttr, b.getDenseI64ArrayAttr(shape));
+  b.create<WaitBufferReadyOp>(loc, tail.getToken());
+  copy.erase();
+  return true;
+}
+
+void promotePartialTileIO(func::FuncOp kernel) {
+  SmallVector<CopyOp> tails;
+  kernel.walk([&](CopyOp copy) {
+    if (copy.getMask() && copy->hasAttr("weft.tail_copy")) tails.push_back(copy);
+  });
+  unsigned count = 0;
+  for (auto copy : tails) count += promotePrefix(copy);
+  if (count) llvm::errs() << "Partial tile DMA: " << count << " prefix copies\n";
 }
 
 LogicalResult materializeCopyMasks(func::FuncOp kernel) {
@@ -1047,8 +1155,7 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   Value valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   auto test = [&](Value origin, Value limit, int64_t extent) {
-    if (coversTile(bounds.value(origin), bounds.value(limit), extent) ||
-        completeLoopTile(origin, limit, extent)) return;
+    if (completeMaskAxis(bounds, origin, limit, extent)) return;
     Value size = b.create<arith::ConstantIndexOp>(loc, extent);
     // Test limit >= size as well: subtraction then cannot wrap on the true
     // path. No origin+size arithmetic can overflow into a false positive.
@@ -1079,8 +1186,17 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   return valid;
 }
 
-// Share the full-iteration proof with score masking. The padding comparison
-// is redundant only in the rounded main loop, never in its optional epilogue.
+// For nonnegative keys, key >= limit implies key > end if end < limit.
+// Remove padding only from this OR: a separate use may still observe it.
+static bool impliedPadding(Value other, arith::CmpIOp padding, CopyBounds &bounds) {
+  auto causal = other.getDefiningOp<arith::CmpIOp>();
+  if (!causal || causal.getPredicate() != arith::CmpIPredicate::sgt ||
+      causal.getLhs() != padding.getLhs()) return false;
+  auto key = bounds.value(causal.getLhs()), end = bounds.value(causal.getRhs());
+  auto limit = bounds.value(padding.getRhs());
+  return key && key->low >= 0 && end && limit && limit->low >= 0 && end->high < limit->low;
+}
+
 bool foldCompleteScorePadding(MaskOp mask) {
   auto type = dyn_cast<MemRefType>(mask.getType());
   auto &body = mask.getRegion().front();
@@ -1091,22 +1207,31 @@ bool foldCompleteScorePadding(MaskOp mask) {
   // In particular, a sliding window is not a Triangle, but its padding
   // comparison is just as redundant in the peeled main loop. Replace only
   // the proven comparison; preserve all other predicates and computations.
+  CopyBounds bounds;
+  for (auto [i, arg] : llvm::enumerate(body.getArguments()))
+    bounds.bind(arg, combineIntervals(bounds.value(mask.getStarts()[i]),
+        IndexInterval{0, type.getDimSize(i) - 1}));
   bool changed = false;
   for (auto cmp : llvm::make_early_inc_range(body.getOps<arith::CmpIOp>())) {
     if (cmp.getPredicate() != arith::CmpIPredicate::uge ||
-        cmp.getLhs() != body.getArgument(1) ||
-        !completeLoopTile(mask.getStarts()[1], cmp.getRhs(), type.getDimSize(1)))
+        cmp.getLhs() != body.getArgument(1))
       continue;
+    bool full = completeMaskAxis(bounds, mask.getStarts()[1], cmp.getRhs(), type.getDimSize(1));
     DenseSet<Operation *> users(cmp->user_begin(), cmp->user_end());
     for (Operation *user : users) {
       auto either = dyn_cast<arith::OrIOp>(user);
       if (!either) continue;
       Value other = either.getLhs() == cmp.getResult() ? either.getRhs() : either.getLhs();
+      if (!full && !impliedPadding(other, cmp, bounds)) continue;
       either.replaceAllUsesWith(other);
       either.erase();
+      changed = true;
     }
-    OpBuilder b(cmp);
-    cmp.replaceAllUsesWith(b.create<arith::ConstantIntOp>(cmp.getLoc(), 0, 1).getResult());
+    if (!cmp->use_empty()) {
+      if (!full) continue;
+      OpBuilder b(cmp);
+      cmp.replaceAllUsesWith(b.create<arith::ConstantIntOp>(cmp.getLoc(), 0, 1).getResult());
+    }
     cmp.erase();
     changed = true;
   }

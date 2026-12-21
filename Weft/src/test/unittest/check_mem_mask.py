@@ -81,7 +81,8 @@ def main():
     # A second pass may simplify redundant fallback guards, but must not
     # instrument already lowered IO a second time.
     assert again.count('scf.if') <= lowered.count('scf.if')
-    sample = run((ROOT / 'blockIR_noncausal.mlir').read_text(), '--canonicalize', '--cse')
+    sample = run((ROOT / 'blockIR_noncausal.mlir').read_text().replace('frisk.', 'weft.'),
+                 '--canonicalize', '--cse')
     assert sample.count('weft.mem_mask') == 3 and sample.count(' mask %') == 4
     print('PASS SSA mask verification, pure-mask DCE, copy consumers, lowering and sample', flush=True)
 

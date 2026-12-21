@@ -18,6 +18,8 @@ TileAlignment tileOriginAlignment(Value tile);
 bool canOmitCopyMask(CopyOp copy);
 // Convert the frontend's static tail-IO attribute into per-copy SSA masks.
 LogicalResult materializeCopyMasks(func::FuncOp kernel);
+// Reuse published DMA plans for checked, zero-filled prefixes.
+void promotePartialTileIO(func::FuncOp kernel);
 // Apply proven partial-tile conditions after shared-layout planning and tiling,
 // so dead DMA alternatives do not change the checked fallback's layout.
 void foldIncompleteTileIO(func::FuncOp kernel);

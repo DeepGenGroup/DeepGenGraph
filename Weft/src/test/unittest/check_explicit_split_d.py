@@ -76,6 +76,9 @@ def check_pv_overlap(text):
 def check_relative_mask(text):
     comparisons = re.findall(r'icmp (slt|sgt) <64 x i32> [^,]+, <(i32 [^>]+)>', text)
     assert {pred for pred, _ in comparisons} == {'slt', 'sgt'}, 'missing relative mask'
+    if '@llvm.smin.v2i32(' in text:
+        assert len(comparisons) == len(re.findall(r'icmp s[lg]t <64 x i32>', text)), \
+            'partial tile still compares against a column vector'
     for _, rhs in comparisons:
         offsets = [int(x) for x in re.findall(r'i32 (-?\d+)', rhs)]
         assert len(offsets) == 64 and min(offsets) >= 0 and max(offsets) < 64, offsets
@@ -135,6 +138,8 @@ def check(text, k_dma=None, auto_rows=False, defer=None):
              (1, 1, 0, 0), (33, 33, 2, 0), (384, 384, 7, 0),
              (128, 512, 0, 0),
              (4096, 4096, 7, 0)]
+    if dynamic_batch and not noncausal:
+        cases.extend([(1000, 1000, 0, 0), (4100, 4100, 0, 0)])
     if noncausal:
         cases.append((128, 384, 0, 0))
     for qlen, kvlen, head, block in cases:
@@ -165,7 +170,10 @@ def check(text, k_dma=None, auto_rows=False, defer=None):
             # NaN in the first QK partial must survive the accumulation chain
             # and poison its output row even when row-max NaN guards are elided.
             q[:, -1, 0] = np.nan
-        scalars = (qlen, kvlen, 1) if dynamic_batch else (qlen, kvlen)
+        # Workgroup (0, 0, 0) accesses only batch zero. Exercise the true
+        # flattened launch dimensions without allocating seven unused batches.
+        batch = 8 if qlen in (1000, 4100) else 1
+        scalars = (qlen, kvlen, batch) if dynamic_batch else (qlen, kvlen)
         model = Model(text, q, k, v, head=head, block=block, scalar_args=scalars,
                       buffers=[q, k, v, np.full_like(q, np.inf)])
         model.check_banks = auto_rows and qlen == kvlen == 384
@@ -216,6 +224,8 @@ if __name__ == '__main__':
     log = path.with_name('block-to-llvm.log')
     if block.exists() and log.exists() and 'weft.static_pipeline' in block.read_text():
         schedule = log.read_text()
+        if 'Partial tile DMA: 12 prefix copies' in schedule:
+            assert llvm_report(text)['total']['global_loads'] == 0, 'unexpected ordinary tail load'
         for group in (0, 1):
             assert f'Static group {group} double buffer: 4 slices, slot-bytes=8192' in schedule
         assert 'Cross BN K0 plan: buffer=' in schedule

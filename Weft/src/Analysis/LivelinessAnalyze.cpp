@@ -14,6 +14,7 @@
 //   集合循环   边界对所有线程一致的循环（isCollectiveLoop），只有这种循环才能安全地插 barrier。
 //   交接       两块 buffer 共用同一段字节时，后者写之前前者的所有读者都要读完，需要 barrier。
 // ===========================================================================
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -433,7 +434,7 @@ bool fullyOverwrites(Operation *op, const ShmLiveInterval &info,
   Value buffer = allocation.getResult();
   if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op))
     return copy.getDst() == buffer && hasLocalCompletion(copy) &&
-        cast<MemRefType>(copy.getSrc().getType()).getNumElements() ==
+        dmaTileType(copy).getNumElements() ==
             cast<MemRefType>(buffer.getType()).getNumElements();
   if (auto copy = dyn_cast<memref::CopyOp>(op))
     return copy.getTarget() == buffer && copy.getSource() != buffer;

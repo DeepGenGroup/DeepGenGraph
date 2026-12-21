@@ -5,7 +5,12 @@ from check_attention_llvm_numerics import LLVMWorkgroupModel
 
 def main():
     source = np.arange(2048,dtype=np.float16)
-    module = '@shm_0 = addrspace(3) global [4096 x i8] undef\ndefine amdgpu_kernel void @test() {\n4:\n  ret void\n}\n'
+    module = '''@shm_0 = addrspace(3) global [4096 x i8] undef
+define amdgpu_kernel void @test(ptr %0, ptr %1, ptr %2, ptr %3) {
+4:
+  ret void
+}
+'''
     for width in (8,16):
         model = LLVMWorkgroupModel(module,source,source,source,threads=64)
         model.values['%lds'] = np.zeros(64,dtype=np.int64)
@@ -19,6 +24,12 @@ def main():
         except AssertionError as error:assert 'buffer OOB' in str(error)
         else:raise AssertionError('out-of-bounds packet accepted')
         print('PASS DMA writes and packet bounds',width)
+    model.active[:5] = False
+    model.values['%base'] = np.where(model.active, 128, -1)
+    base = model.call('i32 @llvm.amdgcn.readfirstlane.i32(i32 %base)')
+    assert np.all(base[model.active] == 128)
+    model.active[:] = True
+    print('PASS readfirstlane with lane zero masked')
     model.values['%peak'] = np.tile(np.array([7.0,8.0,9.0,np.nan],np.float32),16)
     np.testing.assert_array_equal(model.operation('fcmp ogt float %peak, 8.0'),
                                   np.tile([False,False,True,False],16))
@@ -46,7 +57,7 @@ def main():
     # A partially active load must not touch the five-element source for the
     # other 59 lanes; the reconverged PHI supplies zeros to those lanes.
     guarded = '''@shm_0 = addrspace(3) global [128 x i8] undef
-define amdgpu_kernel void @test() {
+define amdgpu_kernel void @test(ptr %0, ptr %1, ptr %2, ptr %3) {
 4:
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %inside = icmp ult i32 %tid, 5

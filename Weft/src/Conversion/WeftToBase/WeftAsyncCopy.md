@@ -36,12 +36,23 @@ loop-carried tasks use direct DMA or the existing legal fallback. Storage reuse
 remains conservative when a task escapes its local completion scope.
 
 Both operations are block collective: their descriptors and control flow must
-be uniform across the block. The source and destination have identical static
-shapes and element types. Slices use `weft.buffer_view` or memref views; no
-implicit element conversion or out-of-bounds padding is performed. The source
-must remain unchanged and both buffers must remain live until completion.
+be uniform across the block. Ordinary copies have identical static logical
+shapes and element types. Slices use `weft.buffer_view` or memref views.
+The source must remain unchanged and both buffers must remain live until
+completion.
 Before overwriting a previously consumed shared tile, its readers must also
 finish: readiness is not a release of those readers.
+
+For a masked GM read with zero fill, the compiler can reuse a direct 16-byte
+plan from the full-tile branch. It proves that the contiguous axis is complete
+in both the mask and the backing allocation. The other axis must start at the
+same nonnegative index in both. The source subview is clipped to the smaller
+of the physical capacity and mask limit. The internal `weft.partial_shape`
+attribute records the full logical shape for layout and packet planning.
+After checking the inverse LDS map, each lane either issues one complete
+packet or writes a zero vector to the same LDS position. The wait and block
+barrier remain outside the packet predicate. Unproven cases retain the
+checked copy.
 
 The `alignment` attribute applies to **both tile origins**, including all
 view offsets. A compiler-generated `weft.guard_source_alignment` marks a

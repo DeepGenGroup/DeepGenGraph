@@ -537,7 +537,17 @@ bool delayMax(Loop &loop, Instruction *local, Instruction *peak) {
 bool clippedRows(Value *rows) {
   auto *lower = dyn_cast<SelectInst>(rows);
   if (!lower || !match(lower->getTrueValue(), m_AllOnes())) return false;
-  auto *upper = dyn_cast<SelectInst>(lower->getFalseValue());
+  Value *candidate = lower->getFalseValue(), *clipped, *padding;
+  if (match(candidate, m_SMin(m_Value(clipped), m_Value(padding)))) {
+    // The peeled tile also clamps to validKeys - 1. Prove the new lower
+    // bound before creating the NSW subtractions in foldMaskImmediates.
+    auto *last = getSplatValue(padding);
+    Value *count;
+    if (!last || !match(last, m_Add(m_Value(count), m_AllOnes())) ||
+        !computeKnownBits(count, lower->getDataLayout()).isNonNegative()) return false;
+    candidate = clipped;
+  }
+  auto *upper = dyn_cast<SelectInst>(candidate);
   if (!upper || !match(upper->getFalseValue(), m_SpecificInt(127))) return false;
   if (!lower->getCondition()->getType()->isVectorTy() ||
       !upper->getCondition()->getType()->isVectorTy()) return false;
@@ -545,16 +555,35 @@ bool clippedRows(Value *rows) {
   if (!match(upper->getTrueValue(), m_Trunc(m_Sub(m_Value(ends), m_Value(starts)))))
     return false;
   unsigned width = cast<FixedVectorType>(rows->getType())->getNumElements();
+  // SLP can either pack two scalar comparisons or compare the packed
+  // coordinates. Check each lane against the exact bound in both forms.
+  auto signedLess = [](Value *condition, unsigned i, Value *lhs) -> Value * {
+    if (auto *cmp = dyn_cast<ICmpInst>(condition)) {
+      if (cmp->getPredicate() == ICmpInst::ICMP_SLT &&
+          findScalarElement(cmp->getOperand(0), i) == lhs)
+        return findScalarElement(cmp->getOperand(1), i);
+    } else if (auto *cmp = dyn_cast_or_null<ICmpInst>(findScalarElement(condition, i))) {
+      if (cmp->getPredicate() == ICmpInst::ICMP_SLT && cmp->getOperand(0) == lhs)
+        return cmp->getOperand(1);
+    }
+    return nullptr;
+  };
   for (unsigned i = 0; i < width; ++i) {
     auto *end = findScalarElement(ends, i);
     auto *start = findScalarElement(starts, i);
-    auto *lo = dyn_cast_or_null<ICmpInst>(findScalarElement(lower->getCondition(), i));
-    auto *hi = dyn_cast_or_null<ICmpInst>(findScalarElement(upper->getCondition(), i));
-    if (!end || !start || !lo || !hi || lo->getPredicate() != ICmpInst::ICMP_SLT ||
-        hi->getPredicate() != ICmpInst::ICMP_SLT || lo->getOperand(0) != end ||
-        hi->getOperand(0) != end || lo->getOperand(1) != start ||
-        !match(hi->getOperand(1), m_Or(m_Specific(start), m_SpecificInt(127))))
-      return false;
+    if (!end || !start || signedLess(lower->getCondition(), i, end) != start) return false;
+    auto *hi = signedLess(upper->getCondition(), i, end);
+    Value *base;
+    if (!hi || !match(hi, m_Or(m_Value(base), m_SpecificInt(127)))) return false;
+    if (base != start) {
+      // InstCombine drops the rounding AND from (start | 127). Any
+      // additional bits removed by that AND must already be known zero.
+      uint64_t mask;
+      if (!base->getType()->isIntegerTy(64) ||
+          !match(start, m_And(m_Specific(base), m_ConstantInt(mask))) ||
+          (computeKnownBits(base, lower->getDataLayout()).getMaxValue().getZExtValue() &
+           ~(mask | 127ULL))) return false;
+    }
   }
   return true;
 }
@@ -734,14 +763,10 @@ bool mlir::weft::foldRelativeMaskImmediates(llvm::Module &module,
     // The clipped bounds and column map are proven from SSA, independently
     // of whether the optional softmax fragment scheduler ran.
     if (f.isDeclaration() || !isWave64Kernel(f) || !matchesTarget(f, hardware)) continue;
-    DominatorTree dt(f);
-    LoopInfo loops(dt);
-    for (auto *loop : loops.getLoopsInPreorder()) {
-      if (!loop->isInnermost()) continue;
-      for (auto *bb : loop->blocks())
-        for (auto &i : *bb)
-          if (auto *cmp = dyn_cast<ICmpInst>(&i)) masks += foldMaskImmediates(*cmp);
-    }
+    // A peeled partial tile is outside the KV loop after unrolling.
+    for (auto &bb : f)
+      for (auto &i : bb)
+        if (auto *cmp = dyn_cast<ICmpInst>(&i)) masks += foldMaskImmediates(*cmp);
   }
   errs() << "Relative mask immediates: " << masks << " comparisons\n";
   return masks != 0;

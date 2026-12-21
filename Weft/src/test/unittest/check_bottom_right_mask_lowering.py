@@ -24,7 +24,7 @@ def pipe(command, source):
     return result.stdout
 
 
-def execute_predicate(lowered):
+def execute_predicate(lowered, padded=False):
     # SSA names can repeat in disjoint scopes later in the function.
     marker = lowered.index('{weft.causal_mask_relative}')
     lowered = lowered[:lowered.index('\n', marker)]
@@ -32,19 +32,25 @@ def execute_predicate(lowered):
     predicate = next(v for v, expr in definitions.items()
                      if 'weft.causal_mask_relative' in expr)
     local, boundary = re.findall(NAME, definitions[predicate])
+    if padded:
+        assert definitions[boundary].startswith('arith.minsi ')
+        boundary = re.findall(NAME, definitions[boundary])[0]
     before = re.findall(NAME, definitions[boundary])[0]
     end, col = re.findall(NAME, definitions[before])
     row, offset = re.findall(NAME, definitions[end])
     key = re.findall(NAME, definitions[local])[0]
     leaves = (row, col, offset, key)
-    assert len(set(leaves)) == 4
+    if padded:
+        limit = re.search(r'arith.minui ' + col + r', (' + NAME + ')', lowered)[1]
+        leaves += (limit,)
+    assert len(set(leaves)) == len(leaves)
     operations = {}
 
     def visit(value):
         if value in leaves or value in operations:
             return
         expression = definitions[value]
-        assert re.match(r'arith\.(constant|index_cast|cmpi|addi|subi|select)\b', expression), expression
+        assert re.match(r'arith\.(constant|index_cast|cmpi|addi|subi|select|minui|minsi)\b', expression), expression
         for dep in re.findall(NAME, expression):
             visit(dep)
         operations[value] = expression.replace(' {weft.causal_mask_relative}', '')
@@ -61,7 +67,7 @@ def execute_predicate(lowered):
               '-relocation-model=pic', '-o', obj], ir)
         subprocess.run(['cc', '-shared', str(obj), '-o', str(so)], check=True)
         fn = ctypes.CDLL(str(so)).predicate
-        fn.argtypes, fn.restype = [ctypes.c_uint64] * 4, ctypes.c_bool
+        fn.argtypes, fn.restype = [ctypes.c_uint64] * len(leaves), ctypes.c_bool
         mask = (1 << 64) - 1
         def signed(x):
             x &= mask
@@ -75,8 +81,14 @@ def execute_predicate(lowered):
                 for offset in edges:
                     for key in range(32):
                         expected = signed(col + key) > signed(row + offset)
-                        assert fn(row, col, offset, key) == expected, (row, col, offset, key)
-                        count += 1
+                        if padded:
+                            for n in (0, col, col + 1, col + 17, col + 32, mask):
+                                result = fn(row, col, offset, key, n)
+                                assert result == (expected or col + key >= (n & mask)), (row, col, offset, key, n)
+                                count += 1
+                        else:
+                            assert fn(row, col, offset, key) == expected, (row, col, offset, key)
+                            count += 1
         print(f'PASS {count} emitted signed predicates: negative offsets, word/sign boundaries, wraparound', flush=True)
 
 
@@ -97,7 +109,8 @@ def main():
             '%pad = arith.cmpi uge, %arg8, %c64 : index\n'
             '%both = arith.ori %24, %pad : i1\n%25 = arith.select %both,')
         output, _ = legacy.run(padded, 'finite', typed)
-        assert 'weft.causal_mask_select' in output and 'arith.cmpi uge' in output
+        assert 'weft.causal_mask_select' in output and 'arith.cmpi uge' not in output
+        execute_predicate(output, padded=True)
         print('PASS typed=', typed, 'modes, unaligned fallback and padding', flush=True)
 
     # Execute constant-folded block guards; overflowing intervals must never

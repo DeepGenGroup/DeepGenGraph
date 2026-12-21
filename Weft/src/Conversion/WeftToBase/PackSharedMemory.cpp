@@ -21,6 +21,7 @@
 // Physical LDS packing is separate from lane ownership / logical tile layout.
 // A complete owned allocation is permuted together with all its accesses;
 // no global tensor layout or kernel ABI is changed.
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Conversion/WeftToBase/Passes.h"
 #include "Analysis/LowerInfo.h"
 #include "Analysis/SharedMemoryPlan.h"
@@ -108,7 +109,7 @@ static bool collect(const SharedBufferAliases &aliases, SmallVectorImpl<Access> 
     else if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(user)) {
       if (use->getOperandNumber() != 1 ||
           cast<MemRefType>(buffer.getType()).getNumElements() > (1 << 20) ||
-          cast<MemRefType>(copy.getSrc().getType()).getShape() !=
+          dmaTileType(copy).getShape() !=
               cast<MemRefType>(buffer.getType()).getShape() ||
           copy->hasAttr("weft.source_map"))
         return false;

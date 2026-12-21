@@ -139,6 +139,7 @@ struct Triangle {
   // Signed, inclusive bottom-right boundary: key > row + runtimeOffset.
   // Keep this distinct from the legacy unsigned row + diagonal <= key.
   Value runtimeOffset;
+  Value paddedPredicate;
 };
 
 // Only prove alignment from the actual index expression. In particular, a
@@ -248,7 +249,7 @@ inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
                (allowPadding && isa<arith::OrIOp>(op)) ||
                (branch && &op == branch.getOperation());
       })) return {};
-  Value keyLimit;
+  Value keyLimit, paddedPredicate;
   if (allowPadding) {
     if (auto either = condition.getDefiningOp<arith::OrIOp>()) {
       auto padding = either.getRhs().getDefiningOp<arith::CmpIOp>();
@@ -256,6 +257,7 @@ inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
           padding.getLhs() != body->getArgument(1) ||
           padding.getRhs().getParentBlock() == body) return {};
       keyLimit = padding.getRhs();
+      paddedPredicate = condition;
       condition = either.getLhs();
     }
   }
@@ -265,14 +267,14 @@ inline std::optional<Triangle> match(Block *body, bool allowPadding = false) {
     auto shifted = cmp.getRhs().getDefiningOp<arith::AddIOp>();
     if (shifted && shifted.getLhs() == body->getArgument(0) &&
         shifted.getRhs().getParentBlock() != body)
-      return Triangle{0, masked, clear, condition, keyLimit, shifted.getRhs()};
+      return Triangle{0, masked, clear, condition, keyLimit, shifted.getRhs(), paddedPredicate};
   }
   auto add=cmp ? cmp.getLhs().getDefiningOp<arith::AddIOp>() : arith::AddIOp{};
   APInt diagonal;
   if (!cmp || cmp.getPredicate()!=arith::CmpIPredicate::ule || !add ||
       add.getLhs()!=body->getArgument(0) || cmp.getRhs()!=body->getArgument(1) ||
       !matchPattern(add.getRhs(),m_ConstantInt(&diagonal)) || diagonal.isNegative()) return {};
-  return Triangle{diagonal.getSExtValue(),masked,clear,condition,keyLimit,{}};
+  return Triangle{diagonal.getSExtValue(),masked,clear,condition,keyLimit,{},paddedPredicate};
 }
 
 inline bool isNegativeInfinityAndZero(const Triangle &t) {
