@@ -3,14 +3,14 @@
 PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage compile
 PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage check
 PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage compile-run
-PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage run --hsaco fwd.hsaco bwd_q.hsaco bwd_kv.hsaco
+PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage run --hsaco fwd.hsaco bwd.hsaco
 
-run 只加载指定的三个二进制文件，签名和 grid 来自本文件的 DSL 声明。
+run 只加载指定的两个二进制文件，签名和 grid 来自本文件的 DSL 声明。
 默认验证小规模输入，加 --full 验证 High/Core 完整窗口数，--device 指定卡号。
 
 一个 wave 处理 16 行和完整的 64+16 列，最后 8 列不参与 softmax。
 Weft 暂无 rsqrt/log2/RNG，宿主用 PyTorch 计算倒范数、合并 LSE 和生成
-dropout 乘数。反向分两步，按窗口分批复用 dZ 和 P_drop 暂存空间。
+dropout 乘数。反向由单个 Weft kernel 计算 dQ/dK/dV、dScale 和 dRelBias。
 """
 
 from functools import lru_cache
@@ -40,10 +40,8 @@ Mask = wl.global_mem((W, N, N), wl.f32)
 Drop = wl.global_mem((R, N, N), wl.f32)
 Row = wl.global_mem((B, H, N, 1), wl.f32)
 Col = wl.global_mem((B, H, 1, N), wl.f32)
-Scores = wl.global_mem((B, H, N, N), wl.f32)
-Prob = wl.global_mem((B, H, N, N), wl.f16)
-ScoresT = wl.global_mem((B, H, N, N), wl.f32, strides=(H*N*N, N*N, 1, N))
-ProbT = wl.global_mem((B, H, N, N), wl.f16, strides=(H*N*N, N*N, 1, N))
+ScalePart = wl.global_mem((B, H, 1, 1), wl.f32)
+BiasPart = wl.global_mem((B, H, N, N), wl.f32)
 
 
 @kernel_global(grid=GRID, block=(64, 1, 1), block_warps=(1, 1),
@@ -90,100 +88,117 @@ def swinv2_fwd(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask, T: Drop,
     wl.store(O, wl.cast(o, wl.f16), starts=(b, h, i, 0), mask=qm)
 
 
-@kernel_global(grid=GRID, block=(64, 1, 1), block_warps=(1, 1),
-               attention_tiles=False, outputs=("DQ", "DZ", "PD", "DS"))
-def swinv2_bwd_q(Q: QKV, KT: QKVT, VT: QKVT, S: Scale, RB: Bias, A: Mask, T: Drop,
-                 RQ: Row, RK: Col, DO: Output, LSE: Row, Key: QKV, RKey: Row, DQ: QKV, DZ: Scores,
-                 PD: Prob, DS: Row, batch: wl.index, heads: wl.index,
-                 windows: wl.index, drop_rows: wl.index, offset: wl.index):
+@kernel_global(
+    grid=(1, H, B),
+    block=(64, 1, 1),
+    block_warps=(1, 1),
+    attention_tiles=False,
+    outputs=("DQ", "DK", "DV", "DS", "DRB"),
+)
+def swinv2_bwd_unified(
+    Q: QKV,
+    Key: QKV,
+    KT: QKVT,
+    VT: QKVT,
+    S: Scale,
+    RB: Bias,
+    A: Mask,
+    T: Drop,
+    RQ: Row,
+    RK: Row,
+    DO: Output,
+    LSE: Row,
+    DQ: QKV,
+    DK: QKV,
+    DV: QKV,
+    DS: ScalePart,
+    DRB: BiasPart,
+    batch: wl.index,
+    heads: wl.index,
+    windows: wl.index,
+    drop_rows: wl.index,
+    offset: wl.index,
+):
     b = _BlockIdx().z
     h = _BlockIdx().y
-    i = _BlockIdx().x * M
     w = offset + b - (offset + b) // windows * windows
     bh = b * heads + h
     t = bh - bh // drop_rows * drop_rows
-    qm = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(M, D))
-    km = wl.mem_mask(starts=(0, 0), limits=(D, N), shape=(D, K))
-    sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(M, K))
-    rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(M, 1))
-    cm = wl.mem_mask(starts=(0, 0), limits=(1, N), shape=(1, K))
-    q = wl.load(Q, starts=(b, h, i, 0), shape=(M, D), mask=qm, other=0.)
-    k = wl.load(KT, starts=(b, h, 0, 0), shape=(D, K), mask=km, other=0.)
-    rq = wl.load(RQ, starts=(b, h, i, 0), shape=(M, 1), mask=rm, other=0.)
-    rk = wl.load(RK, starts=(b, h, 0, 0), shape=(1, K), mask=cm, other=0.)
-    scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
-    qh = wl.cast(q, wl.f32) * rq
-    kh = wl.cast(wl.cast(k, wl.f32) * rk, wl.f16)
-    cosine = wl.gemm(wl.cast(qh, wl.f16), kh, wl.zeros((M, K), wl.f32))
-    bias = wl.load(RB, starts=(h, i, 0), shape=(M, K), mask=sm, other=float("-inf"))
-    mask = wl.load(A, starts=(w, i, 0), shape=(M, K), mask=sm, other=0.)
-    lse = wl.load(LSE, starts=(b, h, i, 0), shape=(M, 1), mask=rm, other=0.)
-    scores = cosine * (scale * LOG2E) + bias * LOG2E + mask * LOG2E
-    p = wl.exp2(scores - lse)
 
-    do = wl.load(DO, starts=(b, h, i, 0), shape=(M, D), mask=qm, other=0.)
-    vt = wl.load(VT, starts=(b, h, 0, 0), shape=(D, K), mask=km, other=0.)
-    keep = wl.load(T, starts=(t, i, 0), shape=(M, K), mask=sm, other=0.)
-    dp = wl.gemm(do, vt, wl.zeros((M, K), wl.f32)) * keep
-    dz = p * (dp - wl.reduce(p * dp, axis=1, kind="add"))
-    ds = wl.reduce(dz * cosine, axis=1, kind="add")
-    wl.store(DS, ds, starts=(b, h, i, 0), mask=rm)
-    wl.store(DZ, dz, starts=(b, h, i, 0), mask=sm)
-    wl.store(PD, wl.cast(p * keep, wl.f16), starts=(b, h, i, 0), mask=sm)
-
-    # 按行缩放后再转 FP16，避免大梯度溢出或小梯度下溢。
-    peak = wl.max(wl.reduce(wl.max(dz, dz * -1.), axis=1, kind="max"), 1e-12)
-    # 后端不支持计算所得 tile 的 transB，改用同一 K 缓冲区的行主序视图。
-    vm = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
-    nm = wl.mem_mask(starts=(0, 0), limits=(N, 1), shape=(K, 1))
-    key = wl.load(Key, starts=(b, h, 0, 0), shape=(K, D), mask=vm, other=0.)
-    rkey = wl.load(RKey, starts=(b, h, 0, 0), shape=(K, 1), mask=nm, other=0.)
-    kn = wl.cast(wl.cast(key, wl.f32) * rkey, wl.f16)
-    dq = wl.gemm(wl.cast(dz / peak, wl.f16), kn, wl.zeros((M, D), wl.f32))
-    dq = dq * (peak * scale)
-    dq = (dq - qh * wl.reduce(qh * dq, axis=1, kind="add")) * rq
-    wl.store(DQ, wl.cast(dq, wl.f16), starts=(b, h, i, 0), mask=qm)
-
-
-@kernel_global(grid=GRID, block=(64, 1, 1), block_warps=(1, 1),
-               attention_tiles=False, outputs=("DK", "DV"))
-def swinv2_bwd_kv(Q: QKV, Key: QKV, S: Scale, RQ: Row, RK: Row, DO: Output,
-                  DZT: ScoresT, PDT: ProbT, DK: QKV, DV: QKV, batch: wl.index, heads: wl.index):
-    b = _BlockIdx().z
-    h = _BlockIdx().y
-    i = _BlockIdx().x * M
-    qm = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
-    km = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(M, D))
-    sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(M, K))
-    rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(M, 1))
+    km = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
+    ktm = wl.mem_mask(starts=(0, 0), limits=(D, N), shape=(D, K))
     cm = wl.mem_mask(starts=(0, 0), limits=(N, 1), shape=(K, 1))
-    dz = wl.load(DZT, starts=(b, h, i, 0), shape=(M, K), mask=sm, other=0.)
-    peak = wl.max(wl.reduce(wl.max(dz, dz * -1.), axis=1, kind="max"), 1e-12)
-    q = wl.load(Q, starts=(b, h, 0, 0), shape=(K, D), mask=qm, other=0.)
-    rq = wl.load(RQ, starts=(b, h, 0, 0), shape=(K, 1), mask=cm, other=0.)
-    qh = wl.cast(wl.cast(q, wl.f32) * rq, wl.f16)
-    dk = wl.gemm(wl.cast(dz / peak, wl.f16), qh, wl.zeros((M, D), wl.f32))
+    keys = wl.load(Key, starts=(b, h, 0, 0), shape=(K, D), mask=km, other=0.)
+    rk = wl.load(RK, starts=(b, h, 0, 0), shape=(K, 1), mask=cm, other=0.)
+    kh = wl.cast(wl.cast(keys, wl.f32) * rk, wl.f16)
+    kt = wl.load(KT, starts=(b, h, 0, 0), shape=(D, K), mask=ktm, other=0.)
+    vt = wl.load(VT, starts=(b, h, 0, 0), shape=(D, K), mask=ktm, other=0.)
     scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
-    dk = dk * (peak * scale)
-    k = wl.load(Key, starts=(b, h, i, 0), shape=(M, D), mask=km, other=0.)
-    rk = wl.load(RK, starts=(b, h, i, 0), shape=(M, 1), mask=rm, other=0.)
-    kh = wl.cast(wl.cast(wl.cast(k, wl.f32) * rk, wl.f16), wl.f32)
-    dk = (dk - kh * wl.reduce(kh * dk, axis=1, kind="add")) * rk
-    wl.store(DK, wl.cast(dk, wl.f16), starts=(b, h, i, 0), mask=km)
-    pd = wl.load(PDT, starts=(b, h, i, 0), shape=(M, K), mask=sm, other=0.)
-    do = wl.load(DO, starts=(b, h, 0, 0), shape=(K, D), mask=qm, other=0.)
-    dv = wl.gemm(pd, do, wl.zeros((M, D), wl.f32))
-    wl.store(DV, wl.cast(dv, wl.f16), starts=(b, h, i, 0), mask=km)
+    dk_acc = wl.zeros((K, D), wl.f32)
+    dv_acc = wl.zeros((K, D), wl.f32)
+    ds_acc = wl.zeros((1, 1), wl.f32)
+
+    for i in wl.static_range(0, N, M):
+        qm = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(M, D))
+        sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(M, K))
+        rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(M, 1))
+        q = wl.load(Q, starts=(b, h, i, 0), shape=(M, D), mask=qm, other=0.)
+        rq = wl.load(RQ, starts=(b, h, i, 0), shape=(M, 1), mask=rm, other=0.)
+        qhf = wl.cast(q, wl.f32) * rq
+        qh = wl.cast(qhf, wl.f16)
+        cosine = wl.gemm(qh, kt, wl.zeros((M, K), wl.f32))
+        bias = wl.load(RB, starts=(h, i, 0), shape=(M, K), mask=sm, other=float("-inf"))
+        mask = wl.load(A, starts=(w, i, 0), shape=(M, K), mask=sm, other=0.)
+        lse = wl.load(LSE, starts=(b, h, i, 0), shape=(M, 1), mask=rm, other=0.)
+        scores = cosine * (scale * LOG2E) + bias * LOG2E + mask * LOG2E
+        p = wl.exp2(scores - lse)
+
+        do = wl.load(DO, starts=(b, h, i, 0), shape=(M, D), mask=qm, other=0.)
+        dp = wl.gemm(do, vt, wl.zeros((M, K), wl.f32))
+        keep = wl.load(T, starts=(t, i, 0), shape=(M, K), mask=sm, other=0.)
+        dp_drop = dp * keep
+        pd = p * keep
+        dz = p * (dp_drop - wl.reduce(p * dp_drop, axis=1, kind="add"))
+        wl.store(DRB, dz, starts=(b, h, i, 0), mask=sm)
+
+        # A tile-wide rescale keeps the FP16 matrix operands in range.
+        peak = wl.max(
+            wl.reduce(wl.max(dz, dz * -1.), axis=1, kind="max"),
+            1e-12,
+        )
+        peak = wl.max(wl.reduce(peak, axis=0, kind="max"), 1e-12)
+        dz16 = wl.cast(dz / peak, wl.f16)
+        dq = wl.gemm(dz16, kh, wl.zeros((M, D), wl.f32))
+        dq = dq * (peak * scale)
+        dq = (dq - qhf * wl.reduce(qhf * dq, axis=1, kind="add")) * rq
+        wl.store(DQ, wl.cast(dq, wl.f16), starts=(b, h, i, 0), mask=qm)
+
+        dk_tile = wl.gemm(dz16, qh, wl.zeros((K, D), wl.f32), transA=True)
+        dk_acc = dk_acc + dk_tile * (peak * scale)
+        pd16 = wl.cast(pd, wl.f16)
+        dv_acc = dv_acc + wl.gemm(pd16, do, wl.zeros((K, D), wl.f32), transA=True)
+        ds_acc = ds_acc + wl.reduce(
+            wl.reduce(dz * cosine, axis=1, kind="add"),
+            axis=0,
+            kind="add",
+        )
+
+    khf = wl.cast(kh, wl.f32)
+    dk = (dk_acc - khf * wl.reduce(khf * dk_acc, axis=1, kind="add")) * rk
+    wl.store(DK, wl.cast(dk, wl.f16), starts=(b, h, 0, 0), mask=km)
+    wl.store(DV, wl.cast(dv_acc, wl.f16), starts=(b, h, 0, 0), mask=km)
+    wl.store(DS, ds_acc, starts=(b, h, 0, 0))
 
 
-KERNELS = (swinv2_fwd, swinv2_bwd_q, swinv2_bwd_kv)
+KERNELS = (swinv2_fwd, swinv2_bwd_unified)
 
 
 class _CpuTiles:
-    """只解释上面三个 kernel 使用的 Weft 操作，批量执行 grid 的 y/z 维。"""
+    """解释 active Swin kernels 使用的 Weft 操作，批量执行 grid 的 y/z 维。"""
 
     f16, f32 = torch.float16, torch.float32
     exp2 = staticmethod(torch.exp2)
+    static_range = staticmethod(range)
 
     @staticmethod
     def zeros(shape, dtype):
@@ -202,7 +217,11 @@ class _CpuTiles:
         return {"max": torch.amax, "add": torch.sum}[kind](x, dim=axis - 2, keepdim=True)
 
     @staticmethod
-    def gemm(a, b, acc):
+    def gemm(a, b, acc, *, transA=False, transB=False):
+        if transA:
+            a = a.mT
+        if transB:
+            b = b.mT
         return a.float() @ b.float() + acc
 
     @staticmethod
@@ -291,8 +310,8 @@ def _forward_buffers(qkv):
 # 保留原始接口的 torch.compile 边界，使用独立命名空间以便和 Triton 对照。
 @torch.library.custom_op("weft::swinv2_attn", mutates_args=())
 def _forward(qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, mask: torch.Tensor,
-             p: float, seed: torch.Tensor, fwd_hsaco: str, bwd_q_hsaco: str,
-             bwd_kv_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+             p: float, seed: torch.Tensor, fwd_hsaco: str,
+             bwd_unified_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, _, _, heads, _ = qkv.shape
     out, lse, rq, rk = _forward_buffers(qkv)
     o = out.view(batch, N, heads, D).transpose(1, 2)
@@ -307,49 +326,46 @@ def _forward(qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, mask: t
 
 
 @_forward.register_fake
-def _forward_fake(qkv, scale, bias, mask, p, seed, fwd_hsaco, bwd_q_hsaco, bwd_kv_hsaco):
+def _forward_fake(qkv, scale, bias, mask, p, seed, fwd_hsaco, bwd_unified_hsaco):
     return _forward_buffers(qkv)
 
 
 @torch.library.custom_op("weft::swinv2_attn_bwd", mutates_args=())
 def _backward(grad: torch.Tensor, qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor,
               mask: torch.Tensor, seed: torch.Tensor, lse: torch.Tensor, rq: torch.Tensor,
-              rk: torch.Tensor, p: float, bwd_q_hsaco: str,
-              bwd_kv_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+              rk: torch.Tensor, p: float,
+              bwd_unified_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, _, _, heads, _ = qkv.shape
     do = grad.contiguous().view(batch, N, heads, D).transpose(1, 2)
     dqkv = torch.empty_like(qkv)
     dscale, dbias = torch.zeros_like(scale), torch.zeros_like(bias)
     for part, q, k, v, keep in _chunks(qkv, p, seed):
         dq, dk, dv = dqkv[part].permute(2, 0, 3, 1, 4).unbind()
-        dz = bias.new_empty((len(q), heads, N, N))
-        pd = torch.empty_like(dz, dtype=torch.float16)
-        ds = torch.empty_like(lse[part])
-        _launch(swinv2_bwd_q, q, k.mT, v.mT, scale, bias, mask, keep,
-                rq[part], rk[part].mT, do[part], lse[part], k, rk[part],
-                dq, dz, pd, ds, len(q), heads, len(mask), len(keep), part.start, hsaco=bwd_q_hsaco)
-        _launch(swinv2_bwd_kv, q, k, scale, rq[part], rk[part], do[part],
-                dz.mT, pd.mT, dk, dv, len(q), heads, hsaco=bwd_kv_hsaco)
-        dscale.add_(ds.sum((0, 2)).view_as(scale))
-        dbias.add_(dz.sum(0))
+        ds = torch.empty((len(q), heads, 1, 1), dtype=torch.float32, device=qkv.device)
+        drb = torch.empty((len(q), heads, N, N), dtype=torch.float32, device=qkv.device)
+        _launch(swinv2_bwd_unified, q, k, k.mT, v.mT, scale, bias, mask, keep,
+                rq[part], rk[part], do[part], lse[part], dq, dk, dv, ds, drb,
+                len(q), heads, len(mask), len(keep), part.start, hsaco=bwd_unified_hsaco)
+        dscale.add_(ds.sum((0, 2, 3)).view_as(scale))
+        dbias.add_(drb.sum(0))
     return dqkv, dscale, dbias
 
 
 @_backward.register_fake
-def _backward_fake(grad, qkv, scale, bias, mask, seed, lse, rq, rk, p, bwd_q_hsaco, bwd_kv_hsaco):
+def _backward_fake(grad, qkv, scale, bias, mask, seed, lse, rq, rk, p, bwd_unified_hsaco):
     return torch.empty_like(qkv), torch.empty_like(scale), torch.empty_like(bias)
 
 
 def _setup_context(ctx, inputs, output):
     # 每次前向保存自己的反向二进制路径，避免多个模型或延迟反向时串用。
-    qkv, scale, bias, mask, ctx.p, seed, _, ctx.bwd_q_hsaco, ctx.bwd_kv_hsaco = inputs
+    qkv, scale, bias, mask, ctx.p, seed, _, ctx.bwd_unified_hsaco = inputs
     ctx.mark_non_differentiable(*output[1:])
     ctx.save_for_backward(qkv, scale, bias, mask, seed, *output[1:])
 
 
 def _grad(ctx, grad, _dlse, _drq, _drk):
-    grads = _backward(grad, *ctx.saved_tensors, ctx.p, ctx.bwd_q_hsaco, ctx.bwd_kv_hsaco)
-    return (*grads, None, None, None, None, None, None)
+    grads = _backward(grad, *ctx.saved_tensors, ctx.p, ctx.bwd_unified_hsaco)
+    return (*grads, None, None, None, None, None)
 
 
 _forward.register_autograd(_grad, setup_context=_setup_context)
@@ -357,7 +373,7 @@ _forward.register_autograd(_grad, setup_context=_setup_context)
 
 def _hsaco_paths(paths):
     if not isinstance(paths, (tuple, list)) or len(paths) != len(KERNELS):
-        raise ValueError("hsaco_paths requires three files in order: FWD BWD_Q BWD_KV")
+        raise ValueError("hsaco_paths requires two files in order: FWD BWD")
     result = []
     for kernel, path in zip(KERNELS, paths):
         binary = Path(path).expanduser().resolve()
@@ -369,7 +385,7 @@ def _hsaco_paths(paths):
 
 def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0, training=True,
                                *, hsaco_paths=None):
-    """(B_,72,3,H,64) -> (B_,72,H*64)。传入 hsaco_paths=(fwd, bwd_q, bwd_kv) 跳过编译。"""
+    """(B_,72,3,H,64) -> (B_,72,H*64)。传入 hsaco_paths=(fwd, bwd) 跳过编译。"""
     if qkv.ndim != 5 or qkv.shape[1:3] != (N, 3) or qkv.shape[-1] != D:
         raise ValueError(f"expected (B_,72,3,H,64), got {tuple(qkv.shape)}")
     batch, _, _, heads, _ = qkv.shape
@@ -442,22 +458,21 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description="Weft Swin V2 cosine window attention")
     parser.add_argument("--stage", choices=("compile", "check", "compile-run", "run"), default="check",
                         help="compile to LLVM, check DSL on CPU, build and check on HIP, or check existing HSACOs")
-    parser.add_argument("--hsaco", "--hsacopath", nargs=3, metavar=("FWD", "BWD_Q", "BWD_KV"),
-                        help="three precompiled binaries for --stage run, in launch order")
+    parser.add_argument("--hsaco", "--hsacopath", nargs=2, metavar=("FWD", "BWD"),
+                        help="two precompiled binaries for --stage run, in launch order")
     parser.add_argument("--fwd-hsaco", "--hsaco-fwd", help="swinv2_fwd binary")
-    parser.add_argument("--bwd-q-hsaco", "--hsaco-bwd-q", help="swinv2_bwd_q binary")
-    parser.add_argument("--bwd-kv-hsaco", "--hsaco-bwd-kv", help="swinv2_bwd_kv binary")
+    parser.add_argument("--bwd-hsaco", "--hsaco-bwd", help="swinv2_bwd_unified binary")
     parser.add_argument("--device", type=int, default=0, help="HIP device index")
     parser.add_argument("--output-dir", help="LLVM build directory for --stage compile")
     parser.add_argument("--full", action="store_true", help="test 900 High and 225 Core windows")
     args = parser.parse_args(argv)
-    named = (args.fwd_hsaco, args.bwd_q_hsaco, args.bwd_kv_hsaco)
+    named = (args.fwd_hsaco, args.bwd_hsaco)
     paths = None
     if args.stage == "run":
         if args.hsaco and any(named):
-            parser.error("use either --hsaco FWD BWD_Q BWD_KV or the three named HSACO options")
+            parser.error("use either --hsaco FWD BWD or the two named HSACO options")
         if not args.hsaco and not all(named):
-            parser.error("--stage run requires --hsaco FWD BWD_Q BWD_KV or all three named HSACO options")
+            parser.error("--stage run requires --hsaco FWD BWD or both named HSACO options")
         try:
             paths = _hsaco_paths(args.hsaco or named)
         except (ValueError, OSError) as exc:
