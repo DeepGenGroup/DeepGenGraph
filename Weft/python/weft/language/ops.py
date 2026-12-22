@@ -40,6 +40,24 @@ def div(lhs, rhs): pass
 @Intrinsic
 def max(lhs, rhs): pass
 @Intrinsic
+def min(lhs, rhs): pass
+@Intrinsic
+def umin(lhs, rhs):
+    """Unsigned index minimum (arith.minui)."""
+    pass
+@Intrinsic
+def udiv(lhs, rhs):
+    """Unsigned index division (arith.divui)."""
+    pass
+@Intrinsic
+def in_bounds(value, limit):
+    """Clamp an index into [0, limit - 1] via unsigned min so bounds proofs hold."""
+    pass
+@Intrinsic
+def select(condition, then, else_):
+    """Branchless scalar selection (arith.select), preserving workgroup uniformity."""
+    pass
+@Intrinsic
 def exp2(value): pass
 @Intrinsic
 def reduce(value, *, axis, kind): pass

@@ -597,10 +597,16 @@ class Compiler:
 
     def binary_node(self, node):
         ops = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div",
-               ast.FloorDiv: "floordiv", ast.BitOr: "or", ast.BitAnd: "and"}
+               ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.BitOr: "or", ast.BitAnd: "and",
+               ast.LShift: "lshift", ast.RShift: "rshift"}
         if type(node.op) not in ops:
             self.error("unsupported arithmetic operator", node)
         return self.binary(ops[type(node.op)], self.expr(node.left), self.expr(node.right))
+
+    def _with_top_level_symbol(self, value):
+        if value.type == ty.index and value.affine is None and not self.loops and not self.in_mask:
+            return Value(value.name, ty.index, AffineExpr.variable(value.name), value.producer)
+        return value
 
     def binary(self, op, lhs, rhs):
         if op == "add" and isinstance(lhs, tuple) and isinstance(rhs, tuple):
@@ -612,8 +618,10 @@ class Compiler:
                 self.error("arithmetic requires numeric operands")
             return {"add": operator.add, "sub": operator.sub, "mul": operator.mul,
                     "div": operator.truediv, "floordiv": operator.floordiv,
+                    "udiv": operator.floordiv, "mod": operator.mod,
+                    "lshift": operator.lshift, "rshift": operator.rshift,
                     "ceildiv": lambda a, b: -(-a // b), "or": operator.or_,
-                    "and": operator.and_, "max": max}[op](lhs, rhs)
+                    "and": operator.and_, "max": max, "min": min, "umin": min}[op](lhs, rhs)
         lhs, rhs = self.pair(lhs, rhs)
         dtype = self.element_type(lhs)
         if dtype != self.element_type(rhs):
@@ -632,28 +640,34 @@ class Compiler:
                 self.error("i1 supports only &/| in binary expressions")
             return self.builder.operation(f"arith.{op}i {lhs}, {rhs} : i1", (ty.i1,))
         if dtype.is_float:
-            if op not in ("add", "sub", "mul", "div", "max"):
+            if op not in ("add", "sub", "mul", "div", "max", "min"):
                 self.error("unsupported floating-point scalar operation")
-            name = "maximumf" if op == "max" else op + "f"
+            name = "maximumf" if op == "max" else "minimumf" if op == "min" else op + "f"
             return self.builder.operation(f"arith.{name} {lhs}, {rhs} : {dtype}", (dtype,))
-        if dtype == ty.index and op in ("and", "or"):
-            # Bitwise index arithmetic is useful for bounded relative offsets.
-            # It is not an affine expression and must not enter affine maps.
-            return self.builder.operation(f"arith.{op}i {lhs}, {rhs} : index", (ty.index,))
-        if dtype != ty.index or op not in ("add", "sub", "mul", "floordiv", "ceildiv", "max"):
-            self.error("unsupported index operation; use // or fr.cdiv for integer division")
+        if dtype == ty.index and op in ("and", "or", "lshift", "rshift"):
+            # Bitwise/shift index arithmetic is useful for bounded offsets and power-of-two grouping.
+            # Top-level results remain valid affine loop symbols; loop-dependent
+            # bitwise expressions are not affine.
+            inst = {"and": "andi", "or": "ori", "lshift": "shli", "rshift": "shrui"}[op]
+            result = self.builder.operation(f"arith.{inst} {lhs}, {rhs} : index", (ty.index,))
+            return self._with_top_level_symbol(result)
+        if dtype != ty.index or op not in ("add", "sub", "mul", "floordiv", "udiv", "ceildiv", "mod", "max", "min", "umin"):
+            self.error("unsupported index operation; use //, %, fr.udiv or fr.cdiv for integer division")
         a, b = lhs.affine, rhs.affine
         affine = None
-        if op in ("floordiv", "ceildiv") and b and b.op == "constant" and b.args[0] <= 0:
+        if op in ("floordiv", "udiv", "ceildiv", "mod") and b and b.op == "constant" and b.args[0] <= 0:
             self.error("index division requires a positive constant divisor")
         if a is not None and b is not None:
             if op in ("add", "sub") or op == "mul" and "constant" in (a.op, b.op) or (
-                    op in ("floordiv", "ceildiv") and b.op == "constant"):
+                    op in ("floordiv", "udiv", "ceildiv", "mod") and b.op == "constant"):
                 affine = AffineExpr({"add": "+", "sub": "-", "mul": "*",
-                                     "floordiv": "floordiv", "ceildiv": "ceildiv"}[op], (a, b))
+                                     "floordiv": "floordiv", "udiv": "floordiv",
+                                     "ceildiv": "ceildiv", "mod": "mod"}[op], (a, b))
         name = {"add": "addi", "sub": "subi", "mul": "muli", "floordiv": "floordivsi",
-                "ceildiv": "ceildivsi", "max": "maxsi"}[op]
-        return self.builder.operation(f"arith.{name} {lhs}, {rhs} : index", (ty.index,), affine=affine)
+                "udiv": "divui", "ceildiv": "ceildivsi", "mod": "remui", "max": "maxsi",
+                "min": "minsi", "umin": "minui"}[op]
+        result = self.builder.operation(f"arith.{name} {lhs}, {rhs} : index", (ty.index,), affine=affine)
+        return self._with_top_level_symbol(result)
 
     def compare(self, predicate, lhs, rhs):
         lhs, rhs = self.pair(lhs, rhs)
@@ -693,8 +707,22 @@ class Compiler:
                 self.error("full/zeros currently require a floating-point tile")
             value = self.as_value(0.0 if name == "zeros" else a["value"], typ.dtype)
             return self.builder.typed("weftgraph.full", (value,), (typ,))
-        if name in ("add", "sub", "mul", "div", "max"):
+        if name in ("add", "sub", "mul", "div", "max", "min", "umin", "udiv"):
             return self.binary(name, a["lhs"], a["rhs"])
+        if name == "in_bounds":
+            limit_minus_one = self.binary("sub", a["limit"], 1)
+            return self.binary("umin", a["value"], limit_minus_one)
+        if name == "select":
+            cond = a["condition"]
+            if not isinstance(cond, (Value, ty.DimExpr)):
+                return a["then"] if bool(cond) else a["else_"]
+            cond = self.as_value(cond, ty.i1)
+            then_v, else_v = self.pair(a["then"], a["else_"])
+            if not isinstance(then_v.type, ty.DType) or then_v.type != else_v.type:
+                self.error("select requires matching scalar types")
+            result = self.builder.operation(
+                f"arith.select {cond}, {then_v}, {else_v} : {then_v.type}", (then_v.type,))
+            return self._with_top_level_symbol(result)
         if name in ("ule", "ult", "uge", "ugt"):
             return self.compare(name, a["lhs"], a["rhs"])
         if name == "cast":
@@ -894,7 +922,7 @@ class Compiler:
         self.builder.line("} else {")
         self.builder.lines.extend(else_body)
         self.builder.line("}", location=True)
-        return result
+        return self._with_top_level_symbol(result)
 
     def affine_bound(self, value, *, upper=False):
         values = value.values if isinstance(value, (Minimum, Maximum)) else (value,)

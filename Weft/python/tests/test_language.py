@@ -196,14 +196,41 @@ class LanguageTests(unittest.TestCase):
         self.assertIn("arith.andi", text)
         self.assertIn("arith.ori", text)
         self.assertIn("4294967295 : index", text)
-        # Bitwise operations cannot be represented as affine loop bounds.
-        with self.assertRaises(fr.CompileError):
+        # Loop-dependent bitwise operations cannot be represented as affine loop bounds.
+        with self.assertRaisesRegex(fr.CompileError, "not affine"):
             self.compile("""
                 @kernel_global()
                 def test(N: fr.index):
-                    with fr.affine_for(0, N & 255):
-                        pass
+                    for i in fr.PipelinedFor(0, N):
+                        with fr.affine_for(0, i & 255) as loop:
+                            pass
             """)
+
+    def test_custom_1d_block_mapping_and_index_ops(self):
+        text = self.compile("""
+            @kernel_global(grid=(fr.cdiv(fr.dim("qLen"), 128) * 32 * fr.dim("batch"), 1, 1))
+            def test(qLen: fr.index, batch: fr.index):
+                bx = _BlockIdx().x
+                num_q = fr.cdiv(qLen, 128)
+                g_shift = fr.select(num_q <= 4, 0, 2)
+                g = fr.constant(1, fr.index) << g_shift
+                span = (32 * batch) << g_shift
+                gid = fr.udiv(bx >> (g_shift + 5), batch)
+                start = gid << g_shift
+                within = bx - gid * span
+                width = fr.umin(g, num_q - start)
+                hb = fr.udiv(within, width)
+                q_bid = fr.in_bounds((num_q - 1) - (start + (within - hb * width)), num_q)
+                by = hb % 32
+                bz = fr.in_bounds(fr.udiv(hb, 32), batch)
+                q0 = q_bid * 128
+                for kv0 in fr.PipelinedFor(0, fr.minimum(q0 + 128, qLen), step=128):
+                    pass
+        """).text
+        for op in ("arith.select", "arith.shli", "arith.shrui", "arith.divui", "arith.remui", "arith.minui", "affine.for"):
+            self.assertIn(op, text)
+        self.assertNotIn("gpu.block_id y", text)
+        self.assertNotIn("gpu.block_id z", text)
 
     def test_pipelined_for_matches_explicit_state(self):
         def graph(body):
@@ -568,7 +595,7 @@ class LanguageTests(unittest.TestCase):
             ("with fr.affine_for(fr.maximum(), N) as loop:\n    pass", "requires at least one bound"),
             ("with fr.affine_for(fr.minimum(0, N), N) as loop:\n    pass", "only as an affine upper bound"),
             ("with fr.affine_for(0, fr.maximum(0, N)) as loop:\n    pass", "only as an affine lower bound"),
-            ("with fr.affine_for(fr.maximum(0, N * N), N) as loop:\n    pass", "not affine"),
+            ("for i in fr.PipelinedFor(0, N):\n    with fr.affine_for(fr.maximum(0, i * N), N) as loop:\n        pass", "not affine"),
             ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.zeros((3, 1), fr.f32))", "broadcast"),
             ("x = fr.add(fr.zeros((4, 8), fr.f32), fr.constant(1.0, fr.f16))", "element types"),
             ("x: fr.tile[(4, 7), fr.f32] = fr.zeros((4, 8), fr.f32)", "annotation expects"),
@@ -611,7 +638,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_negative_loop_cases(self):
         cases = [
-            ("with fr.affine_for(0, N * N) as loop:\n    pass", "not affine"),
+            ("for i in fr.PipelinedFor(0, N):\n    with fr.affine_for(0, i * N) as loop:\n        pass", "not affine"),
             ("with fr.affine_for(0, N, step=0) as loop:\n    pass", "positive i64"),
             ("with fr.affine_for(0, N, iter_args=(init,)) as loop:\n    pass", "final fr.yield_"),
             ("with fr.affine_for(0, N, iter_args=(init,)) as loop:\n    fr.yield_(fr.zeros((2, 4), fr.f32))", "yield count and types"),

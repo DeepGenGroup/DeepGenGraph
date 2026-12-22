@@ -202,6 +202,20 @@ class RuntimeTests(unittest.TestCase):
                 raise RuntimeError('caller')
         self.assertEqual(self.events[-2:], ['sync', 'unload'])
 
+    def test_resident_modules_rebind_and_cleanup(self):
+        self.use_single_batch_inputs()
+        args = runtime.build_attention_args(*self.inputs)
+        with self.assertRaisesRegex(RuntimeError, 'caller'):
+            with runtime.Launcher.reuse_modules(self.inputs[0].device):
+                for offset in (16, 32):
+                    self.inputs[0].ptr += offset
+                    with runtime.loaded_hsaco(self.hsaco, 'Attn_p2', args, (1, 32, 1), (256, 1, 1)) as launch:
+                        launch()
+                self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch'])
+                raise RuntimeError('caller')
+        self.assertEqual(self.events[-2:], ['sync', 'unload'])
+        self.assertIsNone(runtime.Launcher._session.get())
+
     def test_split_d_checks_dma_input_alignment_at_launch(self):
         path = EXAMPLE.with_name('mha_causal_dynshape_tileD.py')
         kernel = runpy.run_path(str(path))[path.stem]

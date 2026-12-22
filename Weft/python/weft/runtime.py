@@ -2,7 +2,8 @@
 
 Torch and libamdhip64 are loaded lazily; importing the DSL stays CPU-only.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import ctypes
 from pathlib import Path
 import struct
@@ -61,6 +62,37 @@ def _scalar(value, dtype, name):
 
 class Launcher:
     """A reusable ABI binder built solely from persisted kernel metadata."""
+    _session = ContextVar("weft_hip_session", default=None)
+
+    @classmethod
+    @contextmanager
+    def reuse_modules(cls, device):
+        """Keep functions resident for a benchmark on the current device stream."""
+        torch = require_hip()
+        with torch.cuda.device(device), ExitStack() as stack:
+            stream = torch.cuda.current_stream()
+            functions = {}
+            token = cls._session.set((device, stream.cuda_stream, stack, functions))
+            try:
+                yield
+            finally:
+                cls._session.reset(token)
+                functions.clear()
+                stream.synchronize()
+
+    @staticmethod
+    def _load_function(stack, path, kernel_name):
+        hip = _HIP()
+        module, function = ctypes.c_void_p(), ctypes.c_void_p()
+        hip.check(hip.lib.hipModuleLoad(ctypes.byref(module), str(path).encode()))
+
+        def unload():
+            hip.check(hip.lib.hipModuleUnload(module))
+
+        stack.callback(unload)
+        hip.check(hip.lib.hipModuleGetFunction(ctypes.byref(function), module, kernel_name.encode()))
+        return hip, function
+
     def __init__(self, metadata):
         self.metadata = metadata
 
@@ -217,16 +249,20 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
             raise TypeError("Scalar kernel arguments need explicit ctypes ABI types")
     params = (ctypes.c_void_p * len(storage))(
         *(ctypes.cast(ctypes.byref(arg), ctypes.c_void_p) for arg in storage))
-    hip = _HIP()
-    with torch.cuda.device(device):
+    with torch.cuda.device(device), ExitStack() as local:
         stream = torch.cuda.current_stream()
-        module, function = ctypes.c_void_p(), ctypes.c_void_p()
-        hip.check(hip.lib.hipModuleLoad(ctypes.byref(module), str(path).encode()))
+        session = Launcher._session.get()
+        if session is not None and session[:2] == (device, stream.cuda_stream):
+            _, _, stack, functions = session
+            key = (path, kernel_name)
+            if key not in functions:
+                functions[key] = Launcher._load_function(stack, path, kernel_name)
+            hip, function = functions[key]
+        else:
+            hip, function = Launcher._load_function(local, path, kernel_name)
+            local.callback(stream.synchronize)
         alive = True
         try:
-            hip.check(hip.lib.hipModuleGetFunction(ctypes.byref(function), module,
-                                                 kernel_name.encode()))
-
             def launch():
                 if not alive:
                     raise RuntimeError("Cannot launch an unloaded HIP module")
@@ -239,10 +275,6 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
             yield launch
         finally:
             alive = False
-            try:
-                stream.synchronize()
-            finally:
-                hip.check(hip.lib.hipModuleUnload(module))
 
 
 def build_attention_args(q, k, v, out):

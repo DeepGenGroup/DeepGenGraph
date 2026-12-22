@@ -9,7 +9,7 @@
     "llvm-opt": 3,
 
     "workgroup-flatten-batch": true,
-    "workgroup-group-size": 16,
+    "workgroup-group-size": 4,
     "workgroup-reverse": true
   },
   "environment": {
