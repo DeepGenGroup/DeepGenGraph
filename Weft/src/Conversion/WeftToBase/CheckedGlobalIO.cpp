@@ -156,6 +156,15 @@ public:
         else result = IndexInterval{std::min(result->low, next->low),
                                     std::min(result->high, next->high)};
       }
+    } else if (auto maximum = v.getDefiningOp<affine::AffineMaxOp>()) {
+      for (AffineExpr expr : maximum.getAffineMap().getResults()) {
+        auto next = expression(expr, maximum.getMapOperands(),
+                               maximum.getAffineMap().getNumDims(), depth + 1);
+        if (!next) next = IndexInterval{INT64_MIN, INT64_MAX};
+        if (!result) result = next;
+        else result = IndexInterval{std::max(result->low, next->low),
+                                    std::max(result->high, next->high)};
+      }
     } else if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
       auto map = apply.getAffineMap();
       result = expression(map.getResult(0), apply.getMapOperands(),
@@ -494,17 +503,26 @@ bool coversTile(Interval origin, Interval limit, int64_t extent) {
 }
 
 // Every possible lower-bound result must have the loop's zero residue, and
-// at least one constant result must clamp the max to a nonnegative value.
-// This admits aligned sliding windows without assuming a runtime length fits
-// in i32 or accepting an arbitrary (possibly negative/unaligned) start.
+// at least one result must be proven nonnegative (either a nonnegative
+// constant or an interval-bounded expression such as block_id * SPLIT).
+// This admits aligned sliding windows and split-KV loops without assuming a
+// runtime length fits in i32 or accepting an arbitrary negative/unaligned start.
 bool nonnegativeAlignedLower(affine::AffineForOp loop) {
   int64_t step = loop.getStepAsInt();
   if (step <= 0) return false;
+  auto lowerMap = loop.getLowerBoundMap();
+  auto lowerOperands = loop.getLowerBoundOperands();
+  CopyBounds bounds;
   bool nonnegative = false;
-  for (AffineExpr expr : loop.getLowerBoundMap().getResults()) {
+  for (AffineExpr expr : lowerMap.getResults()) {
     if (!expr.isMultipleOf(step)) return false;
-    if (auto c = dyn_cast<AffineConstantExpr>(expr))
+    if (auto c = dyn_cast<AffineConstantExpr>(expr)) {
       nonnegative |= c.getValue() >= 0;
+    } else if (auto range = bounds.expression(expr, lowerOperands,
+                                              lowerMap.getNumDims());
+               range && range->low >= 0) {
+      nonnegative = true;
+    }
   }
   return nonnegative;
 }

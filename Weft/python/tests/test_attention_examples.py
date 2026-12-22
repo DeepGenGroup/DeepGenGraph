@@ -106,7 +106,8 @@ class AttentionExampleTests(unittest.TestCase):
     def test_flash_decoding_batch_is_shared_by_both_stages(self):
         from weft.metadata import evaluate
         example = runpy.run_path(str(EXAMPLES / 'flash_decoding_mha_causal.py'))
-        for name, blocks in (('FlashDecodeSplit', 2), ('FlashDecodeMerge', 1)):
+        split_blocks = (513 + example['SPLIT'] - 1) // example['SPLIT']
+        for name, blocks in (('FlashDecodeSplit', split_blocks), ('FlashDecodeMerge', 1)):
             metadata = example[name].metadata
             for batch in (1, 3):
                 with self.subTest(kernel=name, batch=batch):
