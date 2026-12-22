@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check masked, contiguous 16-byte packets through shared planning and lowering."""
+"""Check masked, contiguous DMA packets through scheduling and lowering."""
+import re
 import subprocess
 
 import numpy as np
@@ -45,12 +46,43 @@ MASK = '''func.func @mask() {
 }'''
 
 
-def check_lds():
+def check_stream():
+    # Two K slices have a common dynamic bound but different D origins.
+    # The schedule must be visible before a physical width/map is published.
+    header, body = SOURCE.split('  %d =', 1)
+    source = header.replace('%len: index', '%len: index, %q: memref<128x32xf16, 3>')
+    source += '  %acc = weft.zero : memref<128x128xf32>\n'
+    for i in range(2):
+        part = '  %d =' + body.split('  return')[0]
+        part = part.replace('constant 32 :', f'constant {32 * i} :')
+        part = part.replace('other %zero :', 'other %zero '
+                            f'{{weft.static_pipeline = array<i64: 0, {i}, 2, 2>}} :')
+        part = re.sub(r'%(dst|src|mask|zero|D|d)\b', lambda m: m[0] + str(i), part)
+        acc = '%acc' if i == 0 else '%score0'
+        source += part + f'''  %score{i} = weft.gemm(%q, %dst{i}, {acc}) {{transA = false, transB = false}}
+      : memref<128x32xf16, 3>, memref<32x128xf16, 3>, memref<128x128xf32> -> memref<128x128xf32>
+'''
+    source += '  return\n}'
+    schedule = run(source, *PASSES[:2], '--weft-multiversion-buffer=double-buffer=true',
+                   '--weft-auto-pipeline=double-buffer=true')
+    assert 'scf.if' not in schedule and 'weft.dma_bytes' not in schedule
+    assert schedule.count('weft.partial_shape') == schedule.count('weft.wait_buffer_ready') == 2
+    for i in range(2):
+        assert f'weft.shared_buffer_plan = array<i64: {i}, 2, 2, {i}>' in schedule, schedule
+        assert f'weft.shared_pipeline_plan = array<i64: {i}, 2, {i - 1}>' in schedule, schedule
+    print('PASS prefix copies participate in two-slot planning before physical layout selection')
+
+
+def check_lds(sync=False):
     # Observe the entire LDS buffer directly. Attention outputs alone cannot
     # detect a missing zero store if the score mask hides the unused keys.
     source = SOURCE.replace('128x?xf16', '128x256xf16')
-    mlir = run(source, *PASSES, '--weft-lower-async-copy', '--canonicalize', '--cse',
+    passes = (*PASSES[:2], '--weft-lower-async-to-sync', *PASSES[2:]) if sync else PASSES
+    mode = '--weft-lower-async-copy=use-async-copy=false' if sync else '--weft-lower-async-copy'
+    # Canonicalization would erase the unread synchronous LDS buffer.
+    mlir = run(source, *passes, mode, '--cse',
                '--lower-weft-fragments', '--thread-ir-legalize', '--test-async-to-llvm')
+    assert ('rocdl.global.load.async.lds' in mlir) != sync
     ir = subprocess.check_output([TRANSLATE, '--mlir-to-llvmir'], input=mlir, text=True)
     ir = subprocess.check_output([TRANSLATE.with_name('opt'), '-S', '-passes=default<O2>'],
                                  input=ir, text=True)
@@ -62,20 +94,35 @@ def check_lds():
         expected = data[128:, 32:64].copy()
         expected[max(0, limit - 128):] = 0
         np.testing.assert_array_equal(model.mem[0].reshape(expected.shape), expected)
-    print('PASS all LDS packets for empty, partial and full transposed copies')
+    print('PASS all LDS packets for empty, partial and full transposed copies, sync=', sync)
 
 
 def main():
     check_lds()
+    check_lds(sync=True)
+    check_stream()
+    divergent = SOURCE.replace('  %mask =', '  %tid = gpu.thread_id x\n  %mask =')
+    divergent = divergent.replace('%D, %len)', '%D, %tid)')
+    checked = run(divergent, *PASSES[:2])
+    assert 'weft.copy ' in checked and 'weft.async_copy_gm_to_shm' not in checked
+    for width, issue in ((4, 'rocdl.global.load.async.lds'), (8, 'llvm.call @__weft_async_load_lds')):
+        passes = list(PASSES)
+        passes[2] += f' dma-export-widths=4,8,16 shared-copy-constraints=0:{width}'
+        lowered = run(SOURCE, *passes, '--weft-lower-async-copy')
+        stores = [line for line in lowered.splitlines() if 'vector.store' in line]
+        assert len(stores) == lowered.count(issue) == 8192 // (256 * width)
+        assert all(f'vector<{width // 2}xf16>' in line for line in stores)
+        assert lowered.count('rocdl.wait.asyncmark 0') == lowered.count('gpu.barrier') == 1
+    print('PASS 4-byte and 8-byte plans preserve prefix packet ownership')
     for source in (SOURCE, SOURCE.replace('%root[%d, %s]', '%root[32, %s]')):
         planned = run(source, *PASSES)
         assert planned.count('weft.partial_shape') == 1, planned
         assert 'memref<32x?xf16' in planned and 'arith.minsi' in planned
         lowered = run(planned, '--weft-lower-async-copy')
-        assert lowered.count('rocdl.global.load.async.lds') == 4, lowered
+        assert lowered.count('rocdl.global.load.async.lds') == 2, lowered
         stores = [line for line in lowered.splitlines() if 'vector.store' in line]
         assert len(stores) == 2 and all('vector<8xf16>' in line for line in stores)
-        assert lowered.count('rocdl.wait.asyncmark 0') == lowered.count('gpu.barrier') == 2
+        assert lowered.count('rocdl.wait.asyncmark 0') == lowered.count('gpu.barrier') == 1
         assert lowered.rindex('vector.store') < lowered.rindex('rocdl.wait.asyncmark 0')
         malformed = planned.replace('weft.partial_shape = array<i64: 32, 128>',
                                     'weft.partial_shape = array<i64: 16, 128>')

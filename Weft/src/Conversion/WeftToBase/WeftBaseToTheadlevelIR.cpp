@@ -61,6 +61,7 @@
 //   sinkWaitBufferReady         推迟 wait。
 // 这里只是在 alloc 和 DMA 上打属性，真正改写地址的是 PackSharedMemory.cpp（第 15 项）。
 // ===========================================================================
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "CheckedGlobalIO.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include <algorithm>
@@ -4764,7 +4765,7 @@ class ConvertWeftBaseToThreadLevelIR
       for (const auto &copy : group.candidates[*group.selected].copies) {
         if (copy.bytesPerLane) continue;
         auto issue = dyn_cast<AsyncCopyGmToShmOp>(group.group.accesses[copy.access].op);
-        if (!issue) continue;
+        if (!issue || issue->hasAttr(partialShapeAttr)) continue;
         auto ready = dyn_cast_or_null<WaitBufferReadyOp>(issue->getNextNode());
         if (!ready || ready.getToken() != issue.getToken()) continue;
         OpBuilder b(issue);
@@ -4920,7 +4921,6 @@ public:
     if (sharedMemoryPlanning == "analyze") { s_info = nullptr; return; }
     // Select synchronous copies first: hybrid selection needs adjacent pairs.
     // Then delay readiness while logical tile consumers are still explicit.
-    promotePartialTileIO(kernel);
     sinkWaitBufferReady(kernel);
 
     // 未 tiled 的目标 Weft op 必须被转换；其他 op 动态合法。

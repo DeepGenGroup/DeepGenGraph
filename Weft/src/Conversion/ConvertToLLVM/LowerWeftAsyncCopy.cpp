@@ -200,12 +200,13 @@ struct LowerWeftAsyncCopyPass
       unsigned partial = 0;
       if (op->hasAttr(weft::partialShapeAttr)) {
         partial = cast<MemRefType>(op.getSrc().getType()).isDynamicDim(0) ? 0 : 1;
-        if (!plannedDestination || dstType.getRank() != 1 || dmaBytes != 16 ||
-            op->hasAttr("weft.guard_source_alignment")) {
-          op.emitError("partial DMA requires a direct, aligned 128-bit plan");
-          return signalPassFailure();
-        }
-        int64_t width = 128 / srcType.getElementTypeBitWidth();
+        valid = b.create<memref::DimOp>(loc, op.getSrc(), partial);
+        // An unplanned or synchronous prefix still owns all destination
+        // elements. Use the scalar guard below, never stage an unclipped read.
+        if (!plannedDestination) dma = false;
+      }
+      if (valid && dma) {
+        int64_t width = dmaBytes * 8 / srcType.getElementTypeBitWidth();
         for (int64_t i = 0; i < srcType.getNumElements(); i += width) {
           auto first = sourceMap.compose({i});
           for (int64_t j = 1; j < width; ++j) {
@@ -217,11 +218,10 @@ struct LowerWeftAsyncCopyPass
             }
           }
         }
-        valid = b.create<memref::DimOp>(loc, op.getSrc(), partial);
       }
       Value destination = op.getDst();
       weft::WaitBufferReadyOp ready;
-      if (!plannedDestination && !dma && useAsyncCopy && !op->hasAttr("weft.force_sync") && sourceMap) {
+      if (!valid && !plannedDestination && !dma && useAsyncCopy && !op->hasAttr("weft.force_sync") && sourceMap) {
         for (Operation *next = op->getNextNode(); next; next = next->getNextNode()) {
           if (auto wait = dyn_cast<weft::WaitBufferReadyOp>(next);
               wait && wait.getToken() == op.getToken()) { ready = wait; break; }
@@ -324,9 +324,15 @@ struct LowerWeftAsyncCopyPass
                                                    srcIndices[partial], valid);
             guard = b.create<scf::IfOp>(loc, inside, true);
             b.setInsertionPointToStart(guard.elseBlock());
-            auto packet = VectorType::get({width}, dstType.getElementType());
-            Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(packet));
-            b.create<vector::StoreOp>(loc, zero, destination, ValueRange{flat});
+            if (direct) {
+              auto packet = VectorType::get({width}, dstType.getElementType());
+              Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(packet));
+              b.create<vector::StoreOp>(loc, zero, destination, ValueRange{flat});
+            } else {
+              Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(dstType.getElementType()));
+              b.create<memref::StoreOp>(loc, zero, destination,
+                                        coordinates(b, loc, flat, dstType.getShape()));
+            }
             b.setInsertionPointToStart(guard.thenBlock());
           }
           if (direct) {

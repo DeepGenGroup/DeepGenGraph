@@ -13,13 +13,21 @@ causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
 from pathlib import Path
 
 import weft.language as wl
-from weft import kernel_global
+from weft import PipelineConfig, kernel_global
 from weft.language import _BlockIdx
 
 
 H, D = 32, 128
 BM, BN, WINDOW = 128, 128, 512
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
+
+# 1D grid 映射已直接在 DSL 内手写表达，关闭后端自动 workgroup 重排避免重复干预。
+PIPELINE = PipelineConfig.load(Path(__file__).with_name("attention.swa.pipeline.json"))
+PIPELINE.options.update({
+    "workgroup-group-size": 0,
+    "workgroup-reverse": False,
+    "workgroup-flatten-batch": False,
+})
 
 QType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q"
@@ -35,27 +43,52 @@ OType = wl.global_mem(
 )
 
 @kernel_global(
-    grid=(wl.cdiv(SQ, BM), H, B),
+    grid=(wl.cdiv(SQ, BM) * H * B, 1, 1),
     block=(256, 1, 1),
     query_tile=BM,
     finite_scores=True,
     attention_tiles=(32, 32),
     block_warps=(4, 1),
-    pipeline=Path(__file__).with_name("attention.swa.pipeline.json"),
+    pipeline=PIPELINE,
     outputs=("O",),
     shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
 def swa_dynshape(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index, batch: wl.index):
-    bz = _BlockIdx().z
-    by = _BlockIdx().y
+    # 仅使用一维 bx，在 DSL 中由用户自由定义 bx -> (q_bid, by, bz) 的映射：
+    # 按 seqlen (num_q) 自适应选择分组宽度，同 head 连续滑动窗口重叠提升 K/V L2 命中，并反转 causal query 顺序。
     bx = _BlockIdx().x
+    num_q = wl.cdiv(qLen, BM)
+    # 按 num_q（即 seqlen 分块数）分档选择 group_size = 1 << group_shift（无分支 arith.select）：
+    #   num_q <= 4  (qLen <= 512)  -> shift=0 (group_size=1)  ：短序列不分组，优先铺满各 head/batch
+    #   num_q <= 16 (qLen <= 2048) -> shift=2 (group_size=4)  ：中等序列兼顾 L2 复用与 causal 均衡
+    #   num_q < 32  (qLen < 4096)  -> shift=3 (group_size=8)  ：中长序列过渡档位
+    #   num_q >= 32 (qLen >= 4096) -> shift=4 (group_size=16) ：长序列大分组，连续窗口重叠提升 K/V L2 命中
+    # 用无符号 udiv + 减法替代 sdiv+urem 组合，避免 prologue 展开多套 64 位软件除法。
+    group_shift = wl.select(
+        num_q <= 4, 0,
+        wl.select(
+            num_q <= 16, 2,
+            wl.select(num_q < 32, 3, 4),
+        ),
+    )
+    group_size = wl.constant(1, wl.index) << group_shift
+    group_span = (H * batch) << group_shift
+    group_id = wl.udiv(bx >> (group_shift + 5), batch)
+    group_start = group_id << group_shift
+    within_group = bx - group_id * group_span
+    group_width = wl.umin(group_size, num_q - group_start)
+    hb = wl.udiv(within_group, group_width)
+    q_in_group = within_group - hb * group_width
+    q_bid = wl.in_bounds((num_q - 1) - (group_start + q_in_group), num_q)
+    by = hb % H
+    bz = wl.in_bounds(wl.udiv(hb, H), batch)
 
     scale = wl.cast(wl.constant(0.127531052, wl.f32), wl.f16)
     neg_inf = wl.constant(float("-inf"), wl.f32)
     zero = wl.constant(0.0, wl.f32)
     zero_half = wl.constant(0.0, wl.f16)
-    q0 = bx * BM
+    q0 = q_bid * BM
     causal_offset = kvLen - qLen
 
     q_mask = wl.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
@@ -78,7 +111,7 @@ def swa_dynshape(Q: QType, K: KType, V: VType, O: OType,
         v_mask = wl.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
 
         q = wl.load(
-            Q, starts=(bz, by, bx * BM, 0), shape=(BM, D),
+            Q, starts=(bz, by, q0, 0), shape=(BM, D),
             mask=q_mask, other=zero_half,
         )
         k = wl.load(
@@ -129,7 +162,7 @@ def swa_dynshape(Q: QType, K: KType, V: VType, O: OType,
     result = wl.div(acc, denominator)
     wl.store(
         O, wl.cast(result, wl.f16),
-        starts=(bz, by, bx * BM, 0), mask=q_mask,
+        starts=(bz, by, q0, 0), mask=q_mask,
     )
 
 def run(argv=None):

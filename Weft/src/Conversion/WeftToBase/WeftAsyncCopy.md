@@ -43,16 +43,44 @@ completion.
 Before overwriting a previously consumed shared tile, its readers must also
 finish: readiness is not a release of those readers.
 
-For a masked GM read with zero fill, the compiler can reuse a direct 16-byte
-plan from the full-tile branch. It proves that the contiguous axis is complete
-in both the mask and the backing allocation. The other axis must start at the
-same nonnegative index in both. The source subview is clipped to the smaller
-of the physical capacity and mask limit. The internal `weft.partial_shape`
-attribute records the full logical shape for layout and packet planning.
-After checking the inverse LDS map, each lane either issues one complete
-packet or writes a zero vector to the same LDS position. The wait and block
-barrier remain outside the packet predicate. Unproven cases retain the
-checked copy.
+For an aligned, zero-filled masked GM read, block IO specialization checks
+whether the contiguous axis is complete in both the mask and the backing
+allocation. The other axis must start at the same nonnegative index in both.
+When these checks succeed, `weft-promote-gm-to-shm-async` emits one issue
+and one wait without splitting each slice into full and partial branches.
+The source subview carries the valid extent, clipped by tile size, physical
+capacity and mask limit. An empty prefix has extent zero.
+
+The issue keeps `weft.static_pipeline` and records the full logical tile in
+`weft.partial_shape`. MultiVersionBuffer and AutoPipeline can schedule the
+slices within a peeled tail before shared memory planning selects the packet
+width and LDS layout.
+After checking the inverse LDS map, each lane either issues a complete
+packet or writes a zero vector to its LDS position. The wait and block
+barrier remain outside the packet predicate. Synchronous lowering checks
+individual elements against the same extent and zero-fills missing elements.
+Unproven masks retain checked IO.
+
+### Prefetching across a loop boundary
+
+After physical placement, the cross-iteration planner checks whether the
+opening copy of a following loop fits in the same circular LDS slot. The
+successor must execute at most once. The planner checks the actual bounds,
+the opening copy's storage contract, collective control flow and the local
+wait. Its address must be reproducible from the successor's lower bound and
+values available before the main loop. Intervening memory effects or an
+explicit barrier prevent the transformation.
+
+| Issue point | Main iteration available | Only successor available | Neither |
+| --- | --- | --- | --- |
+| Prologue | First main copy | Successor copy | Completed task |
+| After final readiness in a main iteration | Next main copy | Successor copy | Completed task |
+
+The loop carries the selected task. Its existing exit wait publishes the
+successor copy and releases the last readers, including on the zero-trip path.
+The successor retains all subsequent pipeline stages. If any check fails,
+its original issue and wait remain in place. A successful plan reports
+`Cross-loop DMA` with both logical buffer indices.
 
 The `alignment` attribute applies to **both tile origins**, including all
 view offsets. A compiler-generated `weft.guard_source_alignment` marks a

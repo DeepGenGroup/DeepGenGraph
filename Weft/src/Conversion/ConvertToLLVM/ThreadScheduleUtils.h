@@ -82,7 +82,10 @@ inline bool pure(Operation *op) {
 inline bool crossIterationIssue(Operation *op) {
   if (!isa<scf::IfOp>(op) || !op->hasAttr("weft.cross_bn_k0")) return false;
   return !op->walk([&](Operation *nested) {
-    if (nested == op || isa<scf::YieldOp, AsyncCopyGmToShmOp>(nested) || pure(nested))
+    // The last iteration may select a guarded successor in the else arm.
+    // Keep both guards fixed and inspect all operations in both regions.
+    if ((isa<scf::IfOp>(nested) && nested->hasAttr("weft.cross_bn_k0")) ||
+        isa<scf::YieldOp, AsyncCopyGmToShmOp>(nested) || pure(nested))
       return WalkResult::advance();
     return WalkResult::interrupt();
   }).wasInterrupted();

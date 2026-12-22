@@ -1,6 +1,7 @@
 #include "Analysis/SharedMemoryPlan.h"
 #include "Analysis/SharedBufferAliases.h"
 #include "Analysis/MatrixLoad.h"
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -116,7 +117,7 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
     if (auto logical = info->getLogicalAccess(threads)) result.computationCoordinates = logical->coordinates;
   if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(result.op)) {
     if (use.getOperandNumber() != 1 || copy->hasAttr("weft.source_map") ||
-        cast<MemRefType>(copy.getSrc().getType()).getShape() != type.getShape())
+        dmaTileType(copy).getShape() != type.getShape())
       return fail("copy must write the complete logical allocation before physical packing");
     result.kind = SharedAccessKind::AsyncCopy;
     result.source = copy.getSrc();

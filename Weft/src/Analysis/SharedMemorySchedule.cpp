@@ -90,7 +90,7 @@ static bool uniform(Value v, func::FuncOp f, unsigned depth = 0) {
   // independently checks speculatability before cloning loop-local expressions.
   if (op->getNumRegions() || !isMemoryEffectFree(op) ||
       !(isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp,
-            ViewLikeOpInterface, memref::CastOp>(op) ||
+            ViewLikeOpInterface, memref::CastOp, memref::DimOp>(op) ||
         op->getName().getDialectNamespace() == "arith")) return false;
   return llvm::all_of(op->getOperands(), [&](Value x) { return uniform(x, f, depth + 1); });
 }
@@ -399,6 +399,29 @@ static Block *loopBody(Operation *op) {
 }
 static Value induction(Operation *op) { return loopBody(op)->getArgument(0); }
 
+static bool collectOpeningAddress(func::FuncOp kernel, SharedOpeningCopy &plan,
+                                  Operation *before) {
+  Operation *loop = plan.loop;
+  Block *body = loopBody(loop);
+  DominanceInfo dominance(kernel);
+  llvm::SetVector<Operation *> dependencies;
+  bool varies = false;
+  std::function<bool(Value)> visit = [&](Value v) {
+    if (v == induction(loop)) { varies = true; return true; }
+    if (dominance.dominates(v, before)) return true;
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != body || def->getNumRegions() || !isPure(def)) return false;
+    if (dependencies.contains(def)) return true;
+    for (Value operand : def->getOperands()) if (!visit(operand)) return false;
+    dependencies.insert(def);
+    return true;
+  };
+  if (!visit(plan.issue.getSrc()) || !varies)
+    return false;
+  plan.addressDependencies.assign(dependencies.begin(), dependencies.end());
+  return true;
+}
+
 static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     const ShmLivenessResult &live, const ShmLivenessResult &original, unsigned threads,
     SharedCrossIterationPlan &plan, std::string &reason) {
@@ -413,8 +436,8 @@ static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     return fail("no AutoPipeline cross-iteration plan");
   if (auto scf = dyn_cast<scf::ForOp>(loop)) {
     auto step = constant(scf.getStep());
-    if (!step || *step <= 0 || !scf.getInductionVar().getType().isIndex())
-      return fail("requires a positive constant index step");
+    if (scf.getUnsignedCmp() || !step || *step <= 0 || !scf.getInductionVar().getType().isIndex())
+      return fail("requires signed bounds and a positive constant index step");
   }
   plan.loop = loop;
   AsyncCopyGmToShmOp anchor;
@@ -523,23 +546,98 @@ static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     if (&op == plan.issue) break;
     if (isa<AsyncCopyGmToShmOp, WaitBufferReadyOp>(op)) return fail("producer before initial DMA");
   }
-  DominanceInfo dominance(kernel);
-  llvm::SetVector<Operation *> dependencies;
-  bool varies = false;
-  std::function<bool(Value)> visit = [&](Value v) {
-    if (v == induction(loop)) { varies = true; return true; }
-    if (dominance.dominates(v, loop)) return true;
-    Operation *def = v.getDefiningOp();
-    if (!def || def->getBlock() != body || def->getNumRegions() || !isPure(def)) return false;
-    if (dependencies.contains(def)) return true;
-    for (Value operand : def->getOperands()) if (!visit(operand)) return false;
-    dependencies.insert(def);
-    return true;
-  };
-  if (!visit(plan.issue.getSrc()) || !varies)
+  if (!collectOpeningAddress(kernel, plan, loop))
     return fail("source must have cloneable induction-dependent address expressions");
-  plan.addressDependencies.assign(dependencies.begin(), dependencies.end());
   return true;
+}
+
+// A peeled successor executes at most once. Prove that from its bounds,
+// independent of loop names, peeling annotations and the tile size.
+static bool atMostOneIteration(Operation *op) {
+  auto fits = [](int64_t lo, int64_t hi, int64_t step) {
+    return step > 0 && lo < hi && uint64_t(hi) - uint64_t(lo) <= uint64_t(step);
+  };
+  if (auto loop = dyn_cast<scf::ForOp>(op)) {
+    if (loop.getUnsignedCmp() || !loop.getInductionVar().getType().isIndex()) return false;
+    auto lo = constant(loop.getLowerBound()), hi = constant(loop.getUpperBound());
+    auto step = constant(loop.getStep());
+    if (!step || *step <= 0) return false;
+    if (lo && hi) return fits(*lo, *hi, *step);
+    // SCF commonly represents the split point as end - end % step.
+    auto sub = loop.getLowerBound().getDefiningOp<arith::SubIOp>();
+    if (!sub || sub.getLhs() != loop.getUpperBound()) return false;
+    auto *rem = sub.getRhs().getDefiningOp();
+    return isa_and_nonnull<arith::RemSIOp, arith::RemUIOp>(rem) &&
+           rem->getOperand(0) == sub.getLhs() && constant(rem->getOperand(1)) == step;
+  }
+  auto loop = cast<Loop>(op);
+  int64_t step = loop.getStepAsInt();
+  if (loop.hasConstantBounds())
+    return fits(loop.getConstantLowerBound(), loop.getConstantUpperBound(), step);
+  auto lower = loop.getLowerBoundMap(), upper = loop.getUpperBoundMap();
+  if (lower.getNumResults() != 1 || upper.getNumResults() != 1 ||
+      lower.getNumDims() != upper.getNumDims() ||
+      !llvm::equal(loop.getLowerBoundOperands(), loop.getUpperBoundOperands())) return false;
+  auto end = upper.getResult(0);
+  return lower.getResult(0) == end.floorDiv(step) * step;
+}
+
+// The final issue uses the already reserved circular slot. Between the main
+// loop's exit wait and the original successor wait, no operation may access
+// memory or require a separate collective handoff.
+static std::optional<SharedOpeningCopy> collectSuccessor(func::FuncOp kernel,
+    const SharedExecutionPlan &execution, const SharedCrossIterationPlan &main,
+    unsigned threads) {
+  Operation *loop = main.loop->getNextNode();
+  while (loop && !loopBody(loop)) {
+    if (loop->getNumRegions() || hasAnyScheduleAttr(loop) ||
+        (!isPure(loop) && !isa<gpu::ShuffleOp>(loop))) return {};
+    loop = loop->getNextNode();
+  }
+  if (!loop || hasAnyScheduleAttr(loop) || loop->hasAttr(pipeline::crossIterationPlanAttr) ||
+      !atMostOneIteration(loop)) return {};
+  Block *body = loopBody(loop);
+  if (!isInBlockUniformControlFlow(body->getTerminator())) return {};
+  DominanceInfo dom(kernel);
+  // Bounds and address inputs must be available even on the zero-trip path.
+  auto bounds = loop->getOperands().drop_back(body->getNumArguments() - 1);
+  if (!llvm::all_of(bounds, [&](Value v) { return dom.dominates(v, main.loop); })) return {};
+  SharedOpeningCopy tail;
+  tail.loop = loop;
+  for (Operation &op : *body) {
+    if (hasAnyScheduleAttr(&op)) return {};
+    if (tail.ready && &op == tail.ready.getOperation()) break;
+    if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op)) {
+      auto storage = copy->getAttrOfType<DenseI64ArrayAttr>(pipeline::crossIterationBufferAttr);
+      if (tail.issue || !storage || storage.size() != 2 || storage[0] != 1 || storage[1] != 0 ||
+          !copy.getToken().hasOneUse() || copy->hasAttr(marker)) return {};
+      auto ready = dyn_cast<WaitBufferReadyOp>(*copy.getToken().getUsers().begin());
+      if (!ready || ready->getBlock() != body || !copy->isBeforeInBlock(ready)) return {};
+      tail.issue = copy;
+      tail.ready = ready;
+      continue;
+    }
+    if (auto alloc = dyn_cast<memref::AllocOp>(op); alloc && shared(alloc)) continue;
+    if (!isMemoryEffectFree(&op) || barrier(&op)) return {};
+  }
+  if (!tail.issue || !collectOpeningAddress(kernel, tail, main.loop)) return {};
+  const auto &buffers = execution.lifetimes.buffers;
+  auto slot = llvm::find_if(execution.storage.placements, [&](auto placement) {
+    return placement.bufferIndex == main.bufferIndex;
+  });
+  if (slot == execution.storage.placements.end()) return {};
+  for (auto placement : execution.storage.placements) {
+    const auto &buffer = buffers[placement.bufferIndex];
+    if (buffer.allocation->getResult(0) != tail.issue.getDst()) continue;
+    if (placement.offsetBytes != slot->offsetBytes ||
+        buffer.sizeBytes > buffers[main.bufferIndex].sizeBytes ||
+        !buffer.reusable || buffer.asyncAcrossIterations ||
+        !llvm::is_contained(buffer.iterationLocalLoops, loop) ||
+        !direct(tail.issue, buffer.allocation, threads)) return {};
+    tail.bufferIndex = placement.bufferIndex;
+    return tail;
+  }
+  return {};
 }
 
 static void materializeCrossIteration(SharedCrossIterationPlan plan) {
@@ -569,27 +667,53 @@ static void materializeCrossIteration(SharedCrossIterationPlan plan) {
   if (!handoff) b.create<gpu::BarrierOp>(loc);
   auto taskType = weftAsyncTaskType::get(b.getContext());
   Value done = b.create<AsyncTaskCompletedOp>(loc, taskType);
-  auto issue = [&](OpBuilder &builder, Value iv) {
+  Value tailLo, hasTail;
+  if (plan.successor) {
+    Value tailHi;
+    if (auto loop = dyn_cast<Loop>(plan.successor->loop)) {
+      tailLo = b.create<affine::AffineMaxOp>(loc, loop.getLowerBoundMap(), loop.getLowerBoundOperands());
+      tailHi = b.create<affine::AffineMinOp>(loc, loop.getUpperBoundMap(), loop.getUpperBoundOperands());
+    } else {
+      auto scf = cast<scf::ForOp>(plan.successor->loop);
+      tailLo = scf.getLowerBound();
+      tailHi = scf.getUpperBound();
+    }
+    hasTail = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, tailLo, tailHi);
+  }
+  auto issue = [&](OpBuilder &builder, SharedOpeningCopy &opening, Value iv, Value at) {
     IRMapping map;
-    map.map(induction(old), iv);
-    for (Operation *dep : plan.addressDependencies) builder.clone(*dep, map);
-    auto copy = cast<AsyncCopyGmToShmOp>(builder.clone(*plan.issue, map));
+    map.map(iv, at);
+    for (Operation *dep : opening.addressDependencies) builder.clone(*dep, map);
+    auto copy = cast<AsyncCopyGmToShmOp>(builder.clone(*opening.issue, map));
     copy->setAttr(marker, builder.getI64IntegerAttr(0));
     copy->setAttr(crossMarker, builder.getUnitAttr());
     return copy.getToken();
   };
+  // The same choice primes an empty main loop and replaces the otherwise
+  // idle last prefetch. Exactly one branch can issue the successor task.
   auto guarded = [&](Value condition, auto emit) {
     auto branch = b.create<scf::IfOp>(loc, TypeRange{taskType}, condition, true);
     branch->setAttr(crossMarker, b.getUnitAttr());
     OpBuilder thenBuilder = OpBuilder::atBlockBegin(branch.thenBlock());
     Value task = emit(thenBuilder);
     thenBuilder.create<scf::YieldOp>(loc, task);
-    OpBuilder elseBuilder = OpBuilder::atBlockBegin(branch.elseBlock());
-    elseBuilder.create<scf::YieldOp>(loc, done);
+    OpBuilder other = OpBuilder::atBlockBegin(branch.elseBlock());
+    Value fallback = done;
+    if (plan.successor) {
+      auto &tail = *plan.successor;
+      auto optional = other.create<scf::IfOp>(loc, TypeRange{taskType}, hasTail, true);
+      optional->setAttr(crossMarker, b.getUnitAttr());
+      OpBuilder start = OpBuilder::atBlockBegin(optional.thenBlock());
+      Value token = issue(start, tail, induction(tail.loop), tailLo);
+      start.create<scf::YieldOp>(loc, token);
+      OpBuilder::atBlockBegin(optional.elseBlock()).create<scf::YieldOp>(loc, done);
+      fallback = optional.getResult(0);
+    }
+    other.create<scf::YieldOp>(loc, fallback);
     return branch.getResult(0);
   };
   Value nonempty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lo, hi);
-  init.push_back(guarded(nonempty, [&](OpBuilder &builder) { return issue(builder, lo); }));
+  init.push_back(guarded(nonempty, [&](OpBuilder &builder) { return issue(builder, plan, induction(old), lo); }));
   Operation *replacement;
   if (auto loop = dyn_cast<Loop>(old)) {
     replacement = b.create<Loop>(loc, loop.getLowerBoundOperands(), loop.getLowerBoundMap(),
@@ -612,13 +736,7 @@ static void materializeCrossIteration(SharedCrossIterationPlan plan) {
   Value hasNext = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt, remaining, step);
   Value next = guarded(hasNext, [&](OpBuilder &builder) {
     Value advance = builder.create<arith::AddIOp>(loc, iv, step);
-    // The original IV's uses have been remapped above.
-    IRMapping map; map.map(iv, advance);
-    for (Operation *dep : plan.addressDependencies) builder.clone(*dep, map);
-    auto copy = cast<AsyncCopyGmToShmOp>(builder.clone(*plan.issue, map));
-    copy->setAttr(marker, builder.getI64IntegerAttr(0));
-    copy->setAttr(crossMarker, builder.getUnitAttr());
-    return copy.getToken();
+    return issue(builder, plan, iv, advance);
   });
   plan.ready.getTokenMutable().assign(nextBody->getArguments().back());
   plan.ready->setAttr(marker, b.getI64IntegerAttr(0));
@@ -628,6 +746,10 @@ static void materializeCrossIteration(SharedCrossIterationPlan plan) {
   // Explicit drain keeps task completion provable even on the zero-trip path.
   b.setInsertionPointAfter(replacement);
   b.create<WaitBufferReadyOp>(loc, replacement->getResults().back());
+  if (plan.successor) {
+    plan.successor->ready.erase();
+    plan.successor->issue.erase();
+  }
   old->erase();
 }
 } // namespace
@@ -745,8 +867,15 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel, bool doubleBuffe
       execution.crossIterations.push_back(std::move(cross));
     }
   }
-  if (execution.materializePool) planShmHandoffs(execution.lifetimes, execution.storage);
-  else execution.pipelines.clear();
+  if (execution.materializePool) {
+    planShmHandoffs(execution.lifetimes, execution.storage);
+    for (auto &main : execution.crossIterations) {
+      main.successor = collectSuccessor(kernel, execution, main, threads.getInt());
+      // The mandatory exit wait also covers a pool handoff at this boundary.
+      if (main.successor)
+        llvm::erase(execution.storage.barrierPositions, main.successor->loop);
+    }
+  } else execution.pipelines.clear();
   return result;
 }
 
@@ -784,6 +913,10 @@ void dumpSharedMemoryExecution(const SharedExecutionPlan &plan, llvm::raw_ostrea
     os << "Cross BN K0 plan: buffer=" << cross.bufferIndex
        << ", slot-bytes=" << plan.lifetimes.buffers[cross.bufferIndex].sizeBytes
        << ", LDS=" << plan.storage.pooledBytes << ", function=" << kernel.getSymName() << '\n';
+  for (const auto &cross : plan.crossIterations)
+    if (cross.successor)
+      os << "Cross-loop DMA: buffer=" << cross.bufferIndex << " -> " << cross.successor->bufferIndex
+         << ", issue-after=final-ready, wait=loop-exit, function=" << kernel.getSymName() << '\n';
   for (const auto &reason : plan.rejectedCrossIterations)
     os << "Cross BN K0 plan: skipped, function=" << kernel.getSymName() << ": " << reason << '\n';
 }

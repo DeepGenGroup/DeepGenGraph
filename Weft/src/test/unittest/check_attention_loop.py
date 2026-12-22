@@ -42,12 +42,16 @@ class BatchModel(GQAModel):
 
 
 def check_prefetch_offsets(code, mma_count):
-    # The first MMAC is in the KV header. The last two DMA128 issues before
-    # the final PV updates prefetch the next K tile under a uniform guard.
+    # The full K prefetch is a pair of issues in the same block. A peeled
+    # successor can have two additional, individually predicated packets
+    # in the mutually exclusive last-iteration arm.
     mma = list(re.finditer('v_mmac_f32', code))
     start = code.rfind('\n\n', 0, mma[0].start())
     loop = code[start:mma[mma_count - 1].start()]
-    offsets = re.findall(r'buffer_load_dwordx4[^\n]*\(i32 [^,]+, i32 (%[\w.$-]+),', loop)
+    packets = [re.findall(r'buffer_load_dwordx4[^\n]*\(i32 [^,]+, i32 (%[\w.$-]+),', bb)
+               for bb in loop.split('\n\n')]
+    assert sum(len(group) == 1 for group in packets) in (0, 2)
+    offsets = [offset for group in packets if len(group) > 1 for offset in group]
     assert len(offsets) == 16, offsets
     for offset in offsets[-2:]:
         assert f'  {offset} = ' in code[:start], f'K prefetch recomputes {offset} inside KV'
@@ -69,7 +73,7 @@ def main():
     shuffle = code.index('call i32 @llvm.amdgcn.ds.bpermute(')
     assert vote < shuffle and 'br i1' in code[vote:shuffle]
     assert '"weft.attention_loop"="v1"' in code
-    if loop['dma128'] == 16 and '@mha_causal_dynshape_tileD(' in code:
+    if loop['dma128'] in (16, 18) and '@mha_causal_dynshape_tileD(' in code:
         check_prefetch_offsets(code, loop['mma'])
     rng = np.random.default_rng(20261215)
     cases = [(129, 131, 255, 1), (257, 1, 0, 0), (384, 384, 1, 2), (2200, 2200, 37, 0)]

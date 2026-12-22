@@ -52,7 +52,7 @@ def run(path, text, enabled=True, extra=()):
     return result.stdout, result.stderr
 
 
-def simulate(text, bound=None):
+def simulate(text, bound=None, expected_rows=None):
     """Execute the emitted fixture's structured control flow and task SSA.
 
     DMA remains pending until its named wait. Reads protect the whole logical
@@ -66,6 +66,7 @@ def simulate(text, bound=None):
     capacity = int(re.search(r'memref<(\d+)xi8, 3>', text)[1])
     memory, pending, readers = [None] * capacity, {}, []
     issued, k_reads, v_reads = [], [], []
+    lookahead = []
     serial = 0
 
     def parse(i):
@@ -88,7 +89,16 @@ def simulate(text, bound=None):
         return nodes, i
 
     def value(name, local):
+        if m := re.fullmatch(r'(#\w+)\(\)\[(%\w+)\]', name):
+            return affine(m[1], [m[2]], local)
         return local[name] if name.startswith('%') else int(name)
+
+    def affine(name, operands, local):
+        expression = maps[name].replace('floordiv', '//')
+        for n, operand in enumerate(operands):
+            expression = re.sub(r'\b[ds]' + str(n) + r'\b', str(local[operand]), expression)
+        assert re.fullmatch(r'[0-9 */+()\-]+', expression), expression
+        return eval(expression, {'__builtins__': {}})
 
     def overlap(a, b):
         return a < b + 1024 and b < a + 1024
@@ -101,15 +111,18 @@ def simulate(text, bound=None):
                 values = execute(body if local[m[2]] else otherwise, local.copy(), iteration)
                 if m[1]:
                     local[m[1]] = values[0]
-            elif m := re.match(r'(%\w+) = (?:affine|scf).for (%\w+) = (\S+) to (\S+)(?: step (\S+))? iter_args\((%\w+) = (%\w+)\)', line):
+            elif m := re.match(r'(?:(%\w+) = )?(?:affine|scf).for (%\w+) = (\S+) to (\S+)(?: step (\S+))?(?: iter_args\((%\w+) = (%\w+)\))?', line):
                 lo, hi = value(m[3], local), value(m[4], local)
                 step = value(m[5], local) if m[5] else 1
-                task = local[m[7]]
+                task = local.get(m[7])
                 for iv in range(lo, hi, step):
                     inner = local.copy()
                     inner[m[2]], inner[m[6]] = iv, task
-                    task = execute(body, inner, iv)[0]
-                local[m[1]] = task
+                    result = execute(body, inner, iv)
+                    if m[1]:
+                        task = result[0]
+                if m[1]:
+                    local[m[1]] = task
             elif m := re.match(r'(?:scf|affine).yield (%\w+)', line):
                 return [local[m[1]]]
             elif m := re.match(r'(%\w+) = arith.constant (-?\d+) : index', line):
@@ -118,14 +131,12 @@ def simulate(text, bound=None):
                 local[m[1]] = 0  # Reads below conservatively reserve the whole tile.
             elif m := re.match(r'(%\w+) = affine.(?:apply|max|min) (#\w+)(.*)', line):
                 operands = re.findall(r'%\w+', m[3])
-                expression = maps[m[2]]
-                for n, operand in enumerate(operands):
-                    expression = re.sub(r'\b[ds]' + str(n) + r'\b', str(local[operand]), expression)
-                assert re.fullmatch(r'[0-9 *+()\-]+', expression), expression
-                local[m[1]] = eval(expression, {'__builtins__': {}})
+                local[m[1]] = affine(m[2], operands, local)
             elif m := re.match(r'(%\w+) = arith.(addi|subi) (%\w+), (%\w+)', line):
                 a, b = local[m[3]], local[m[4]]
                 local[m[1]] = a + b if m[2] == 'addi' else a - b
+            elif m := re.match(r'(%\w+) = arith.remui (%\w+), (%\w+)', line):
+                local[m[1]] = local[m[2]] % local[m[3]]
             elif m := re.match(r'(%\w+) = arith.cmpi (slt|ugt), (%\w+), (%\w+)', line):
                 a, b = local[m[3]], local[m[4]]
                 local[m[1]] = a < b if m[2] == 'slt' else a > b
@@ -159,6 +170,8 @@ def simulate(text, bound=None):
                     expected = matrix
                     matrix += 1
                     v_reads.append((iteration, expected))
+                    if matrix == 4:
+                        lookahead.extend(source for _, source in pending.values())
                 elif iteration is not None:
                     k_reads.append(iteration)
                 assert memory[offset:offset+1024] == [expected] * 1024, 'wrong tile or physical slot'
@@ -173,13 +186,81 @@ def simulate(text, bound=None):
     execute(nodes, env)
     assert not pending, 'undrained task on loop exit'
     assert issued == k_reads, 'missing, duplicate or speculative next-iteration copy'
+    if expected_rows is not None:
+        assert k_reads == expected_rows
+        assert lookahead == expected_rows[1:], 'missing prefetch during final matrix read'
     assert len(v_reads) == len(k_reads) * 4
+
+
+def with_tail(loop='affine', dynamic=False, gap='', tail_end=4):
+    """A generic two-loop stream with no attention-specific annotations."""
+    source = fixture(3, 2, loop, dynamic)
+    start = source.index(loop + '.for %iv')
+    end = source.index('} {weft.cross_iteration_plan}')
+    body = source[source.index('\n', start):end]
+    body = body.replace('weft.cross_iteration_issue, ', '').replace('weft.cross_iteration_anchor, ', '')
+    if dynamic and loop == 'scf':
+        source = source.replace('scf.for %iv', '''%rem = arith.remui %bound, %one : index
+%split = arith.subi %bound, %rem : index
+scf.for %iv''').replace('to %bound step', 'to %split step')
+        header = 'scf.for %iv = %split to %bound step %one'
+    elif dynamic:
+        split = 'affine_map<()[s0] -> ((s0 floordiv 2) * 2)>()[%bound]'
+        source = source.replace('to %bound step', f'to {split} step')
+        header = f'affine.for %iv = {split} to %bound step 2'
+    elif loop == 'scf':
+        source = source.replace('%end =', f'%finish = arith.constant {tail_end} : index\n%end =')
+        header = 'scf.for %iv = %end to %finish step %one'
+    else:
+        header = f'affine.for %iv = 3 to {tail_end} step 2'
+    return source.replace('\nreturn', f'\n{gap}\n{header} {{' + body + '}\nreturn')
+
+
+def check_cross_loop(path):
+    for loop, dynamic in (('affine', False), ('scf', False), ('affine', True), ('scf', True)):
+        source = with_tail(loop, dynamic)
+        out, log = run(path, source)
+        assert 'Cross-loop DMA:' in log and 'LDS=2048' in log, log
+        assert out.count('weft.wait_buffer_ready') == source.count('weft.wait_buffer_ready')
+        if dynamic:
+            for n in range(5):
+                simulate(out, n, list(range(0, n, 2)))
+        else:
+            simulate(out, expected_rows=[0, 2, 3])
+        assert run(path, out)[0] == out
+        for lowering in ('--weft-lower-async-copy', '--weft-lower-async-to-sync'):
+            lowered, _ = run(path, out, extra=(lowering,))
+            assert '!weft.async_task' not in lowered
+        if dynamic:
+            lowered, _ = run(path, out, extra=('--test-async-to-llvm',))
+            assert '!weft.async_task' not in lowered and 'llvm.func' in lowered
+        assert 'Cross-loop DMA:' not in run(path, source, False)[1]
+    # Preserve the independent main-loop schedule when the successor fails.
+    source = with_tail()
+    split = source.index('} {weft.cross_iteration_plan}')
+    # A wider opening DMA cannot use the slot reserved by the main loop.
+    start, end = source.index('%kbuf =', split), source.index('%slot0 =', split)
+    wide = source[:start] + source[start:end].replace('512', '1024').replace('%gm', '%wide') + source[end:]
+    wide = wide.replace('%gm: memref', '%wide: memref<4x1024xf16, 1>, %gm: memref')
+    for rejected in (wide,
+                     with_tail('scf').replace('scf.for %iv = %end', 'scf.for unsigned %iv = %end'),
+                     with_tail(tail_end=6).replace('4x512xf16', '6x512xf16'),
+                     with_tail(gap='gpu.barrier'),
+                     with_tail(gap='memref.store %one_i32, %out[%c0] : memref<4xi32, 1>').replace(
+                         '%c0 =', '%one_i32 = arith.constant 1 : i32\n%c0 ='),
+                     source[:split] + source[split:].replace('weft.cross_iteration_buffer', 'test.ignored'),
+                     source[:split] + source[split:].replace('%ksrc =', 'gpu.barrier\n%ksrc =')):
+        out, log = run(path, rejected)
+        assert 'Cross BN K0 plan: buffer=' in log and 'Cross-loop DMA:' not in log, log
+        assert out.count('weft.wait_buffer_ready') == source.count('weft.wait_buffer_ready') + 1
+    print('PASS cross-loop DMA, final matrix overlap, empty loops and independent fallback')
 
 
 def main():
     count = 0
     with tempfile.TemporaryDirectory(prefix='shared-cross-iteration-') as directory:
         path = Path(directory)/'input.mlir'
+        check_cross_loop(path)
         base = fixture()
         # The outer loop may sit inside an IO-versioning guard. Execute both
         # guard outcomes with delayed task completion, including zero trips.
@@ -291,6 +372,7 @@ def main():
             base.replace('weft.cross_iteration_anchor', 'test.no_cross_anchor'),
             base.replace('weft.cross_iteration_issue,', 'weft.cross_iteration_issue = 1 : i64,'),
             base.replace('affine.for %iv = 0 to 4 step 1', 'affine.for %iv = 0 to %tid'),
+            fixture(loop='scf').replace('scf.for %iv', 'scf.for unsigned %iv'),
             base.replace('%gm[%iv, 0]', '%gm[%c0, 0]'),
             re.sub(r'(%read3 = [^\n]+)\n',
                    r'\1\n%late = memref.load %kbuf[%idx] : memref<512xf16, 3>\n',

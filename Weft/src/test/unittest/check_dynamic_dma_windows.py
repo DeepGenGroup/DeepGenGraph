@@ -87,8 +87,26 @@ def main():
         '  %sum = add i64 %uniform.offset, %difference')
     correlated = correlated.replace(') #0 {', ') #0 !reqd_work_group_size !0 {')
     correlated += '\n!0 = !{i32 256, i32 1, i32 1}\n'
+    # Reassociation of the predicated LDS swizzle can move a negative
+    # correction into a separate GEP. Only the complete lane offset fits.
+    split = correlated.replace(
+        '%difference = sub i64 %three, %two\n'
+        '  %sum = add i64 %uniform.offset, %difference\n'
+        '  %src = getelementptr i8, ptr addrspace(1) %0, i64 %sum',
+        '%sum = add i64 %uniform.offset, %three\n'
+        '  %start = getelementptr i8, ptr addrspace(1) %0, i64 %sum\n'
+        '  %neg = sub i64 0, %two\n'
+        '  %src = getelementptr i8, ptr addrspace(1) %start, i64 %neg')
+    assert split != correlated
+    # A later copy round can carry its positive displacement in a GEP
+    # constant while the lane-dependent term is negative for every thread.
+    displaced = split.replace(
+        '%neg = sub i64 0, %two',
+        '%neg = sub i64 %wide, 8192').replace(
+        '%sum = add i64 %uniform.offset, %three',
+        '%sum = add i64 %uniform.offset, 8192')
     variants = []
-    for text in (original, merged, scaled, correlated):
+    for text in (original, merged, scaled, correlated, split, displaced):
         converted, log = export(text)
         assert 'rebased=1, capacity-guarded=0' in log, log
         check_local_offsets(converted)
@@ -163,6 +181,7 @@ def main():
     # Unknown and negative suffixes must retain the old capacity fallback;
     # never infer a compact address just because it is used in a full copy.
     for altered in (
+        split.replace('%two = mul i64 %wide, 2', '%two = mul i64 %wide, 4'),
         original.replace('%src = getelementptr i8, ptr addrspace(1) %tile, i32 %source.plus',
             '%wide = zext i32 %source.plus to i64\n'
             '  %unknown = mul i64 %wide, %kvLen\n'

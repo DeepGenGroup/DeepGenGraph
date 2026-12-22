@@ -13,7 +13,7 @@ Q/O 使用 32 个 heads，K/V 使用 8 个 heads；baseline 直接接收分组 K
 from pathlib import Path
 
 import weft.language as wl
-from weft import kernel_global
+from weft import PipelineConfig, kernel_global
 from weft.language import _BlockIdx
 
 
@@ -23,6 +23,14 @@ BM, BN = 128, 128
 SPLIT_D = 4
 BD = D // SPLIT_D
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
+
+# 1D grid 映射已直接在 DSL 内手写表达，关闭后端自动 workgroup 重排避免重复干预。
+PIPELINE = PipelineConfig.load(Path(__file__).with_name("gqa.pipeline.json"))
+PIPELINE.options.update({
+    "workgroup-group-size": 0,
+    "workgroup-reverse": False,
+    "workgroup-flatten-batch": False,
+})
 
 QType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q", alignment=16
@@ -38,29 +46,54 @@ OType = wl.global_mem(
 )
 
 @kernel_global(
-    grid=(wl.cdiv(SQ, BM), H, B),
+    grid=(wl.cdiv(SQ, BM) * H * B, 1, 1),
     block=(256, 1, 1),
     query_tile=BM,
     finite_scores=True,
     attention_tiles=False,  # D 的分片由下面的 DSL 显式表达。
     block_warps=(4, 1),
-    pipeline=Path(__file__).with_name("gqa.pipeline.json"),
+    pipeline=PIPELINE,
     outputs=("O",),
     shm_max_budget=16384
 )
 def gqa_dynshape(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index, batch: wl.index):
-    bz = _BlockIdx().z
-    by = _BlockIdx().y
+    # 仅使用一维 bx，在 DSL 中由用户自由定义 bx -> (q_bid, by, bz) 的映射：
+    # 按 seqlen (num_q) 自适应选择分组宽度，相邻 Q head 共享同一 kv_head 进一步提升 K/V L2 命中，并反转 causal query 顺序。
     bx = _BlockIdx().x
-    # 每四个连续 Q head 共享一个物理 KV head。
-    kv_head = by // HEADS_PER_GROUP
+    num_q = wl.cdiv(qLen, BM)
+    # 按 num_q（即 seqlen 分块数）分档选择 group_size = 1 << group_shift（无分支 arith.select）：
+    #   num_q <= 4  (qLen <= 512)  -> shift=0 (group_size=1)  ：短序列不分组，优先铺满各 head/batch
+    #   num_q <= 16 (qLen <= 2048) -> shift=2 (group_size=4)  ：中等序列兼顾 L2 复用与 causal 均衡
+    #   num_q < 32  (qLen < 4096)  -> shift=3 (group_size=8)  ：中长序列过渡档位
+    #   num_q >= 32 (qLen >= 4096) -> shift=4 (group_size=16) ：长序列大分组，提升 K/V 的 L2 命中
+    # 用无符号 udiv + 减法替代 sdiv+urem 组合，避免 prologue 展开多套 64 位软件除法。
+    group_shift = wl.select(
+        num_q <= 4, 0,
+        wl.select(
+            num_q <= 16, 2,
+            wl.select(num_q < 32, 3, 4),
+        ),
+    )
+    group_size = wl.constant(1, wl.index) << group_shift
+    group_span = (H * batch) << group_shift
+    group_id = wl.udiv(bx >> (group_shift + 5), batch)
+    group_start = group_id << group_shift
+    within_group = bx - group_id * group_span
+    group_width = wl.umin(group_size, num_q - group_start)
+    hb = wl.udiv(within_group, group_width)
+    q_in_group = within_group - hb * group_width
+    q_bid = wl.in_bounds((num_q - 1) - (group_start + q_in_group), num_q)
+    by = hb % H
+    bz = wl.in_bounds(wl.udiv(hb, H), batch)
+    # 每四个连续 Q head 共享一个物理 KV head（无符号除法可折叠为位移）。
+    kv_head = wl.udiv(by, HEADS_PER_GROUP)
 
     scale = wl.cast(wl.constant(0.127531052, wl.f32), wl.f16)
     neg_inf = wl.constant(float("-inf"), wl.f32)
     zero = wl.constant(0.0, wl.f32)
     zero_half = wl.constant(0.0, wl.f16)
-    q0 = bx * BM
+    q0 = q_bid * BM
     causal_offset = kvLen - qLen
 
     acc_init = wl.zeros((BM, BD), wl.f32)

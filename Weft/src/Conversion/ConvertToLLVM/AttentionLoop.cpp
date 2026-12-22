@@ -7,6 +7,7 @@
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/KnownBits.h"
@@ -61,7 +62,9 @@ Value *invariantDMABase(Loop &loop, CallInst &dma,
       local.push_back(call);
       return self(self, src);
     }
-    return isa<BinaryOperator, CastInst, ICmpInst>(i) && ir::isPureInst(i) &&
+    // An XOR swizzle may become a select between two lane displacements.
+    // The predicate and both arms must be invariant as well.
+    return isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(i) && ir::isPureInst(i) &&
            llvm::all_of(i->operand_values(), [&](Value *op) { return self(self, op); });
   };
   if (!invariant(invariant, base) || local.empty()) return nullptr;
@@ -83,20 +86,32 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
   const bool dma128 = hw.dataCopyInfo.getDMATransfer(16);
   SmallPtrSet<CallInst *, 32> dmaMarkers;
   SmallPtrSet<Value *, 16> dmaBases;
+  SmallPtrSet<CallInst *, 32> isolatedMarkers;
+  SmallPtrSet<Value *, 16> isolatedBases;
   SmallPtrSet<CallInst *, 32> remove;
+  SmallPtrSet<CallInst *, 32> extraMatrixMarkers;
   SmallPtrSet<Value *, 32> seen;
-  auto visit = [&](auto &self, Value *v) -> void {
+  SmallPtrSet<Value *, 32> extraSeen;
+  auto visitInto = [&](auto &self, Value *v, SmallPtrSetImpl<CallInst *> &out,
+                       SmallPtrSetImpl<Value *> &visited) -> void {
     auto *i = dyn_cast<Instruction>(v);
-    if (!i || !loop.contains(i) || !seen.insert(i).second) return;
+    if (!i || !loop.contains(i) || !visited.insert(i).second) return;
     if (identity(i, "=v,0,i") && i->getType()->isIntegerTy(32)) {
       auto *call = cast<CallInst>(i);
-      remove.insert(call);
-      self(self, call->getArgOperand(0));
+      out.insert(call);
+      self(self, call->getArgOperand(0), out, visited);
     } else if (isa<BinaryOperator, CastInst>(i)) {
-      for (Value *input : i->operands()) self(self, input);
+      for (Value *input : i->operands()) self(self, input, out, visited);
     }
   };
+  auto visit = [&](Value *v) { visitInto(visitInto, v, remove, seen); };
   for (auto *bb : loop.blocks()) {
+    // A predicated prefix splits the final prefetch into one block per
+    // packet. Budget these isolated issues after the straight-line groups
+    // so they cannot displace address reuse throughout the steady state.
+    bool isolated = dma128 && llvm::count_if(*bb, [](Instruction &i) {
+      return ir::isDMA128(&i);
+    }) == 1;
     for (auto &i : *bb) {
       if (auto *a = ir::getInlineAsm(&i); a &&
           mlir::weft::isRegisterMMA(a->getAsmString(), a->getConstraintString())) {
@@ -105,8 +120,9 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
             persistent.insert(arg.get());
       }
       if (dma128 && ir::isDMA128(&i)) {
-        if (auto *base = invariantDMABase(loop, cast<CallInst>(i), dmaMarkers))
-          dmaBases.insert(base);
+        if (auto *base = invariantDMABase(loop, cast<CallInst>(i),
+                                          isolated ? isolatedMarkers : dmaMarkers))
+          (isolated ? isolatedBases : dmaBases).insert(base);
       } else if (dma64 && ir::dmaBytesPerLane(&i) == 8) {
         Value *offset = cast<CallInst>(i).getArgOperand(1);
         Value *step;
@@ -114,41 +130,78 @@ unsigned shareAddresses(Loop &loop, const HWSpecification &hw, bool matrixReads)
           auto *anchor = dyn_cast<CallInst>(step);
           if (anchor && identity(anchor, "=v,0,i")) offset = anchor->getArgOperand(0);
         }
-        visit(visit, offset);
+        visit(offset);
       } else if (matrixReads && ir::isCallTo(&i, ir::MatrixReadM32x16)) {
         auto *gep = dyn_cast<GetElementPtrInst>(cast<CallInst>(i).getArgOperand(0));
-        if (gep && isa<GlobalVariable>(gep->getPointerOperand()) && gep->getNumIndices() == 1)
-          visit(visit, gep->getOperand(1));
+        if (gep && isa<GlobalVariable>(gep->getPointerOperand()) && gep->getNumIndices() == 1) {
+          visit(gep->getOperand(1));
+        } else if (gep) {
+          // Also handle second-slot shared pointers (@shm_0 + 8192) and chained
+          // GEPs rooted at a shared GlobalVariable so PV1/PV3 hoist just like PV0/PV2.
+          Value *root = gep;
+          SmallVector<Value *, 4> indices;
+          while (auto *g = dyn_cast<GetElementPtrInst>(root)) {
+            for (Value *idx : g->indices())
+              if (!isa<Constant>(idx)) indices.push_back(idx);
+            root = g->getPointerOperand();
+          }
+          if (isa<GlobalVariable>(root->stripInBoundsConstantOffsets())) {
+            for (Value *idx : indices)
+              visitInto(visitInto, idx, extraMatrixMarkers, extraSeen);
+          }
+        }
       }
     }
   }
   SmallVector<Instruction *> hoist;
-  for (auto &i : *loop.getHeader()) {
-    if (!identity(&i, "=v,0")) continue;
-    auto *id = dyn_cast<Instruction>(cast<CallInst>(i).getArgOperand(0));
-    if (ir::isCallTo(id, "llvm.amdgcn.workitem.id.x") && loop.isLoopInvariant(id))
-      hoist.push_back(&i);
+  SmallVector<Instruction *> extraHoist;
+  for (auto *bb : loop.blocks()) {
+    for (auto &i : *bb) {
+      if (!identity(&i, "=v,0")) continue;
+      auto *id = dyn_cast<Instruction>(cast<CallInst>(i).getArgOperand(0));
+      if (ir::isCallTo(id, "llvm.amdgcn.workitem.id.x") && loop.isLoopInvariant(id)) {
+        if (bb == loop.getHeader()) hoist.push_back(&i);
+        else extraHoist.push_back(&i);
+      }
+    }
   }
   // Charge each unlocked i32 address one additional word before allowing
   // LICM to share its computation. Keep the original localization as a unit
   // when the state budget is exhausted.
   uint64_t count = remove.size() + hoist.size();
-  if (!count && dmaBases.empty()) return 0;
+  if (!count && dmaBases.empty() && isolatedBases.empty() &&
+      extraMatrixMarkers.empty() && extraHoist.empty()) return 0;
   const auto &layout = pre->getModule()->getDataLayout();
-  uint64_t words = count;
+  uint64_t persistentWords = 0;
   for (Value *v : persistent) {
     if (!v->getType()->isSized()) return 0;
     auto bits = layout.getTypeSizeInBits(v->getType());
     if (bits.isScalable()) return 0;
-    words += llvm::divideCeil(bits.getFixedValue(), uint64_t(32));
-    if (words > mlir::weft::scheduling::StateWords) return 0;
+    persistentWords += llvm::divideCeil(bits.getFixedValue(), uint64_t(32));
   }
+  uint64_t words = count + persistentWords;
+  if (words > mlir::weft::scheduling::StateWords) return 0;
   // Charge distinct live bases, not the intermediate arithmetic that
   // disappears from the loop. Keep the existing LDS plan if space is tight.
   if (words + dmaBases.size() <= mlir::weft::scheduling::StateWords) {
+    if (words + dmaBases.size() + isolatedBases.size() <= mlir::weft::scheduling::StateWords) {
+      dmaBases.insert(isolatedBases.begin(), isolatedBases.end());
+      dmaMarkers.insert(isolatedMarkers.begin(), isolatedMarkers.end());
+    }
     count += dmaBases.size();
     remove.insert(dmaMarkers.begin(), dmaMarkers.end());
     llvm::erase_if(hoist, [&](Instruction *i) { return remove.contains(cast<CallInst>(i)); });
+  }
+  // Unlock second-slot matrix read addresses (e.g. PV1/PV3 at @shm_0 + 8192)
+  // when persistent state leaves ample VGPR headroom: erasing duplicate
+  // workitem.id.x identities lets LICM/CSE collapse all 16 second-slot reads
+  // (PV1 and PV3) onto the same 8 shared LDS addresses.
+  if ((!extraMatrixMarkers.empty() || !extraHoist.empty()) &&
+      persistentWords + 16 <= mlir::weft::scheduling::StateWords) {
+    for (auto *m : extraMatrixMarkers)
+      if (remove.insert(m).second) ++count;
+    for (auto *h : extraHoist)
+      if (remove.insert(cast<CallInst>(h)).second) ++count;
   }
   for (auto *call : remove) {
     call->replaceAllUsesWith(call->getArgOperand(0));
@@ -207,8 +260,11 @@ bool sched(Instruction *i, unsigned mask) {
          match(cast<CallInst>(i)->getArgOperand(0), m_SpecificInt(mask));
 }
 
-// Move only across the register-only back half of P packing. Memory effects
-// remain in exactly the same order. One V read leads each four-MMAC update.
+// Interleave P packing with V0 readiness, V1 DMA, V0 matrix reads and PV0 MMACs.
+// First try full-window k-slice pairing: pair row-half 0 (packs[k]) with row-half 1
+// (packs[8+k]) and hoist wait/barrier/V1-DMA/reads[0] to the start of the packing
+// window so all 64 exp2s overlap with PV0 and V1 DMA launches immediately.
+// Fall back to back-half-only interleaving when row halves are not independent.
 bool interleavePVPacks(BasicBlock &bb) {
   SmallVector<Instruction *> packs, reads, updates;
   Instruction *wait = nullptr;
@@ -223,15 +279,17 @@ bool interleavePVPacks(BasicBlock &bb) {
   }
   if (!wait || packs.size() != 16 || reads.size() < 8 || updates.size() < 28 ||
       packs.back()->getNextNode() != wait || !reads[7]->comesBefore(updates[0])) return false;
-  for (auto *i = packs[7]->getNextNode(); i != wait; i = i->getNextNode()) {
-    if (ir::isPureInst(i) || sched(i, 4) || ir::isCallTo(i, "llvm.amdgcn.exp2.f32")) continue;
+
+  auto isAllowedPackOp = [](Instruction *i) {
+    if (ir::isPureInst(i) || sched(i, 4) || ir::isCallTo(i, "llvm.amdgcn.exp2.f32")) return true;
     auto *a = ir::getInlineAsm(i);
     if (!a) return false;
     if (a->getAsmString().empty() && a->getConstraintString() == "=v,0" &&
-        cast<CallInst>(i)->doesNotAccessMemory()) continue;
-    if (a->getAsmString() != "v_cvt_pkrtz_f16_f32 $0, $1, $2" ||
-        a->getConstraintString() != "=v,v,v" || a->hasSideEffects()) return false;
-  }
+        cast<CallInst>(i)->doesNotAccessMemory()) return true;
+    return a->getAsmString() == "v_cvt_pkrtz_f16_f32 $0, $1, $2" &&
+           a->getConstraintString() == "=v,v,v" && !a->hasSideEffects();
+  };
+
   // The original memory order is preserved only if no other access
   // separates the first eight reads from the first seven PV updates.
   for (auto *i = reads[0]; i != updates[27]; i = i->getNextNode()) {
@@ -239,6 +297,101 @@ bool interleavePVPacks(BasicBlock &bb) {
     if (ir::isCallTo(i, ir::MatrixReadM32x16) || sched(i, 1030) ||
         ir::isPureInst(i) || llvm::is_contained(updates, i)) continue;
     return false;
+  }
+
+  // Attempt full-window k-slice pairing: [wait..reads[0]] -> (slice[0], slice[8])
+  // -> (reads[1], updates[0..3], slice[1], slice[9]) -> ... -> (reads[7], updates[24..27], slice[7], slice[15]).
+  // Every floating-point sum stays in its exact per-row order (slice[0..7] and slice[8..15]).
+  // Locate the first instruction of slice 0: the first exp2 before packs[0],
+  // plus its immediately preceding extractelement if present. Earlier ops in
+  // the block (e.g., maxnum updates before delayMax moves them, or PHI
+  // extractvalues) stay before the interleaved window.
+  Instruction *firstPack = nullptr;
+  for (auto *i = &*bb.getFirstNonPHIIt(); i && i != packs[0]; i = i->getNextNode()) {
+    if (ir::isCallTo(i, "llvm.amdgcn.exp2.f32")) {
+      firstPack = i;
+      if (auto *prev = i->getPrevNode();
+          prev && !isa<PHINode>(prev) && isa<ExtractElementInst>(prev) &&
+          prev == i->getOperand(0))
+        firstPack = prev;
+      break;
+    }
+  }
+  Instruction *spanEnd = updates[27]->getNextNode();
+  if (firstPack && firstPack != packs[0] && sched(spanEnd, 1030)) {
+    bool allPackOpsValid = true;
+    for (auto *i = firstPack; i != wait; i = i->getNextNode()) {
+      if (!isAllowedPackOp(i)) { allPackOpsValid = false; break; }
+    }
+    if (allPackOpsValid) {
+      SmallVector<Instruction *> sliceStart(16), sliceEnd(16);
+      sliceStart[0] = firstPack;
+      sliceEnd[0] = packs[0];
+      for (unsigned p = 1; p < 16; ++p) {
+        sliceStart[p] = packs[p - 1]->getNextNode();
+        sliceEnd[p] = packs[p];
+      }
+      SmallVector<Instruction *> proposed;
+      SmallPtrSet<Instruction *, 32> seen;
+      auto appendRange = [&](Instruction *s, Instruction *e) -> bool {
+        if (!s || !e || (s != e && !s->comesBefore(e))) return false;
+        for (auto *cur = s;; cur = cur->getNextNode()) {
+          if (!cur || !seen.insert(cur).second) return false;
+          proposed.push_back(cur);
+          if (cur == e) return true;
+        }
+      };
+      bool ok = true;
+      Instruction *readStart = wait;
+      Instruction *afterReads = reads[7]->getNextNode();
+      if (afterReads && isa<BitCastInst>(afterReads)) afterReads = afterReads->getNextNode();
+      for (unsigned k = 0; k < 8 && ok; ++k) {
+        Instruction *readEnd = reads[k];
+        if (readEnd->getNextNode() && isa<BitCastInst>(readEnd->getNextNode()))
+          readEnd = readEnd->getNextNode();
+        ok &= appendRange(readStart, readEnd);
+        readStart = readEnd->getNextNode();
+        if (k > 0) {
+          Instruction *updBegin = k == 1 ? afterReads
+                                         : updates[4 * k - 5]->getNextNode()->getNextNode();
+          Instruction *updEnd = updates[4 * k - 1]->getNextNode();
+          ok &= sched(updEnd, 1030) && appendRange(updBegin, updEnd);
+        }
+        ok &= appendRange(sliceStart[k], sliceEnd[k]);
+        ok &= appendRange(sliceStart[8 + k], sliceEnd[8 + k]);
+      }
+      // Verify exact partition of [firstPack, spanEnd] and SSA dominance.
+      unsigned originalCount = 0;
+      for (auto *cur = firstPack;; cur = cur->getNextNode()) {
+        ++originalCount;
+        if (cur == spanEnd) break;
+      }
+      if (ok && proposed.size() == originalCount) {
+        SmallPtrSet<Instruction *, 32> emitted;
+        bool ssaValid = true;
+        for (Instruction *inst : proposed) {
+          for (Value *v : inst->operands()) {
+            auto *def = dyn_cast<Instruction>(v);
+            if (def && def->getParent() == &bb && !def->comesBefore(firstPack) &&
+                !emitted.contains(def)) {
+              ssaValid = false;
+              break;
+            }
+          }
+          if (!ssaValid) break;
+          emitted.insert(inst);
+        }
+        if (ssaValid) {
+          auto anchor = spanEnd->getNextNode()->getIterator();
+          for (Instruction *inst : proposed) inst->moveBefore(anchor);
+          return true;
+        }
+      }
+    }
+  }
+
+  for (auto *i = packs[7]->getNextNode(); i != wait; i = i->getNextNode()) {
+    if (!isAllowedPackOp(i)) return false;
   }
   // Plan first. Each operand must precede its destination or belong to a
   // previously scheduled slice. Reject a different fragment order atomically.
@@ -273,6 +426,40 @@ bool interleavePVPacks(BasicBlock &bb) {
   }
   for (auto [i, dest] : moves) i->moveBefore(dest->getIterator());
   return true;
+}
+
+// Keep consecutive HCU matrix reads in consumption order so AMDGPU's scheduler
+// cannot hoist later k-slices ahead of k=0 and turn lgkmcnt(7) into lgkmcnt(1).
+// Mask 1030 (VALU|SALU|TRANS) blocks DS_READ/MATRIX reordering with zero ISA cost.
+unsigned pinMatrixReadBurstOrder(BasicBlock &bb) {
+  auto *schedFn = Intrinsic::getOrInsertDeclaration(
+      bb.getModule(), Intrinsic::amdgcn_sched_barrier);
+  auto *mask = ConstantInt::get(Type::getInt32Ty(bb.getContext()), 1030);
+  unsigned pinned = 0;
+  SmallVector<Instruction *, 8> burst;
+  auto flush = [&]() {
+    if (burst.size() >= 2) {
+      for (unsigned k = 0; k + 1 < burst.size(); ++k) {
+        auto *next = burst[k]->getNextNode();
+        if (next && sched(next, 1030)) continue;
+        IRBuilder<> b(next ? next->getIterator() : bb.getTerminator()->getIterator());
+        auto *call = b.CreateCall(schedFn, {mask});
+        call->setConvergent();
+        call->setDoesNotThrow();
+        ++pinned;
+      }
+    }
+    burst.clear();
+  };
+  for (auto &i : llvm::make_early_inc_range(bb)) {
+    if (ir::isCallTo(&i, ir::MatrixReadM32x16)) {
+      burst.push_back(&i);
+    } else if (!isa<BitCastInst, GetElementPtrInst, CastInst, BinaryOperator>(&i)) {
+      flush();
+    }
+  }
+  flush();
+  return pinned;
 }
 
 bool maxnum(Value *v) {
@@ -516,6 +703,28 @@ bool delayMax(Loop &loop, Instruction *local, Instruction *peak) {
     }
   }
   for (auto *test : tests) test->replaceUsesOfWith(peak, local);
+  // Scalarize (<2 x i1> -> bitcast i2 -> icmp ne 0) into chained scalar ORs
+  // directly into the ballot input: ((threshold || row0Became) || row1Became),
+  // preventing SLPVectorizer from re-packing into <2 x i1> -> i2.
+  if (auto *voteOr = dyn_cast<BinaryOperator>(vote->getArgOperand(0));
+      voteOr && voteOr->getOpcode() == Instruction::Or) {
+    IRBuilder<> vb(voteOr);
+    Value *negInfVal = ConstantFP::getInfinity(vb.getFloatTy(), true);
+    Value *acc = threshold;
+    for (unsigned j : {0u, 1u}) {
+      Value *oldRow = old->getOperand(j);
+      if (auto *vty = dyn_cast<FixedVectorType>(oldRow->getType());
+          vty && vty->getNumElements() == 1)
+        oldRow = vb.CreateExtractElement(oldRow, uint64_t(0));
+      Value *locRow = vb.CreateExtractElement(local, uint64_t(j));
+      Value *rowBecame = vb.CreateAnd(
+          vb.CreateFCmpOEQ(oldRow, negInfVal),
+          vb.CreateFCmpONE(locRow, negInfVal));
+      acc = vb.CreateOr(acc, rowBecame);
+    }
+    voteOr->replaceAllUsesWith(acc);
+    RecursivelyDeleteTriviallyDeadInstructions(voteOr);
+  }
   auto dest = slow->getFirstInsertionPt();
   for (auto *i : sequence) i->moveBefore(dest);
   for (unsigned j : {0u, 1u}) {
@@ -590,7 +799,7 @@ bool clippedRows(Value *rows) {
 
 // Follow one column through SLP's vector views. Collect constant ORs but
 // keep the dynamic base intact. Reject poison lanes and unknown operations.
-Value *columnBase(Value *v, unsigned lane, unsigned &offset) {
+Value *columnBase(Value *v, unsigned lane, unsigned &offset, uint64_t &laneMask) {
   for (unsigned depth = 0; depth < 32; ++depth) {
     if (auto *s = dyn_cast<ShuffleVectorInst>(v)) {
       int idx = s->getMaskValue(lane);
@@ -604,19 +813,39 @@ Value *columnBase(Value *v, unsigned lane, unsigned &offset) {
       v = ins->getOperand(idx->equalsInt(lane) ? 1 : 0);
     } else if (auto *trunc = dyn_cast<TruncInst>(v)) {
       v = trunc->getOperand(0);
+    } else if (auto *call = dyn_cast<CallInst>(v); call && identity(call, "=v,0,i")) {
+      v = call->getArgOperand(0);
+    } else if (v->getType()->isVectorTy() && match(v, m_And(m_Value(), m_Constant()))) {
+      // SLP can pack the same scalar AND with unmasked lanes.
+      auto *op = cast<Operator>(v);
+      auto *mask = dyn_cast_or_null<ConstantInt>(
+          cast<Constant>(op->getOperand(1))->getAggregateElement(lane));
+      if (!mask) return nullptr;
+      laneMask &= mask->getValue().sextOrTrunc(64).getZExtValue();
+      v = op->getOperand(0);
     } else if (match(v, m_Or(m_Value(), m_Constant()))) {
       auto *op = cast<Operator>(v);
       auto *c = cast<Constant>(op->getOperand(1));
       auto *bits = dyn_cast_or_null<ConstantInt>(
           c->getType()->isVectorTy() ? c->getAggregateElement(lane) : c);
       if (!bits || bits->getValue().ugt(127)) return nullptr;
-      offset |= bits->getZExtValue();
+      offset |= bits->getZExtValue() & laneMask;
       v = op->getOperand(0);
     } else {
       return v->getType()->isIntegerTy() ? v : nullptr;
     }
   }
   return nullptr;
+}
+
+// lshr(zext(tid), k) and zext(lshr(tid, k)) have identical low bits.
+static bool sameColumnIndex(Value *a, Value *b) {
+  if (a == b) return true;
+  Value *x, *y;
+  uint64_t i, j;
+  return match(a, m_LShr(m_Value(x), m_ConstantInt(i))) &&
+         match(b, m_LShr(m_Value(y), m_ConstantInt(j))) && i == j &&
+         (match(x, m_ZExt(m_Specific(y))) || match(y, m_ZExt(m_Specific(x))));
 }
 
 // Compare (row - laneBase - half * 64) with a small immediate instead of
@@ -631,9 +860,11 @@ bool foldMaskImmediates(ICmpInst &cmp) {
   if (!rowTy || rowTy->getNumElements() != 2 || !clippedRows(rows->getOperand(0))) return false;
   Value *cols = cmp.getOperand(1), *raw;
   unsigned first = 0;
-  auto *base = columnBase(cols, 0, first);
+  uint64_t firstMask = UINT64_MAX;
+  auto *base = columnBase(cols, 0, first, firstMask);
   uint64_t bits;
-  if (!base || !match(base, m_And(m_Value(raw), m_ConstantInt(bits))) || bits >= 64)
+  if (!base || !match(base, m_And(m_Value(raw), m_ConstantInt(bits))) ||
+      bits >= 64 || (bits & firstMask) != bits)
     return false;
   auto possible = computeKnownBits(raw, cmp.getDataLayout()).getMaxValue().getLimitedValue();
   // With swizzled rows, PRE can merge the thread index from the full and
@@ -656,9 +887,18 @@ bool foldMaskImmediates(ICmpInst &cmp) {
   for (int row : rows->getShuffleMask()) {
     if (row < 0 || unsigned(row) >= width) return false;
     unsigned offset = 0;
-    auto *source = columnBase(cols, offsets.size(), offset);
+    uint64_t laneMask = UINT64_MAX;
+    auto *source = columnBase(cols, offsets.size(), offset, laneMask);
+    if (!source) return false;
+    uint64_t scalarMask;
+    Value *unmasked;
+    if (match(source, m_And(m_Value(unmasked), m_ConstantInt(scalarMask)))) {
+      laneMask &= scalarMask;
+      source = unmasked;
+    }
     // SLP may omit the AND if the OR already sets all non-base bits.
-    if (source != base && !(source == raw && !(possible & ~(bits | offset)))) return false;
+    if (!sameColumnIndex(source, raw) || (bits & laneMask) != bits ||
+        (possible & laneMask & ~(bits | offset))) return false;
     if (bits & offset) return false;
     indices.push_back(row + (offset >= 64 ? width : 0));
     offsets.push_back(offset % 64);
@@ -729,6 +969,8 @@ struct AttentionLoopPass : OptionalPassInfoMixin<AttentionLoopPass> {
         addr += shareAddresses(*loop, *hw, matrixReads);
       if (interleave)
         for (auto *bb : loop->blocks()) pv += interleavePVPacks(*bb);
+      if (matrixReads)
+        for (auto *bb : loop->blocks()) pinMatrixReadBurstOrder(*bb);
       if (mov64) init += initializeQK(*loop);
       if (options.deferLaneMax)
         lazy += local ? delayMax(*loop, local, peak) : delayScalarMax(*loop);

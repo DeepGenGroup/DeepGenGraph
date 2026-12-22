@@ -36,11 +36,11 @@ class ExportTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_four_variants_export_and_describe_without_dependencies(self):
-        for name, causal, window, heads in (
-                ('mha_causal_dynshape.py', True, None, 32),
-                ('mha_noncausal_dynshape.py', False, None, 32),
-                ('gqa_attention_causal_dynshape.py', True, None, 8),
-                ('swa_attention_causal_dynshape.py', True, 512, 32)):
+        for name, causal, window, heads, grid_1d in (
+                ('mha_causal_dynshape.py', True, None, 32, False),
+                ('mha_noncausal_dynshape.py', False, None, 32, False),
+                ('gqa_attention_causal_dynshape.py', True, None, 8, True),
+                ('swa_attention_causal_dynshape.py', True, 512, 32, True)):
             with self.subTest(name=name):
                 batch = 3
                 metadata = self.metadata(name)
@@ -49,7 +49,8 @@ class ExportTests(unittest.TestCase):
                 report = self.describe('--batch', str(batch), '--q-len', '129', '--kv-len', '131')
                 self.assertEqual(report['shapes']['q'], [batch, 32, 129, 128])
                 self.assertEqual(report['shapes']['k'], [batch, heads, 131, 128])
-                self.assertEqual(report['grid'], [2, 32, batch])
+                expected_grid = [2 * 32 * batch, 1, 1] if grid_1d else [2, 32, batch]
+                self.assertEqual(report['grid'], expected_grid)
                 self.assertEqual(report['block'], [256, 1, 1])
                 self.assertEqual(report['window'], window)
                 self.assertIs(report['causal'], causal)

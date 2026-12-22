@@ -5,6 +5,7 @@
 #include "Pipeline/SharedPipelinePlan.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
@@ -72,7 +73,7 @@ static void planSharedCopyStream(func::FuncOp kernel, Block &block, Value stream
     // A committed or existing provisional schedule must never be rediscovered.
     if (copy->hasAttr(sharedBufferPlanAttr) || hasAnyScheduleAttr(copy)) return;
     auto alloc = copy.getDst().getDefiningOp<AllocBufferOp>();
-    auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
+    auto src = dmaTileType(copy);
     auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
     if (!alloc || alloc->getBlock() != &block || !src || !dst ||
         src.getMemorySpaceAsInt() != 1 || dst.getMemorySpaceAsInt() != 3 ||

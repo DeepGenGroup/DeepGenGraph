@@ -1,5 +1,5 @@
 #include "CheckedGlobalIO.h"
-#include "Dialect/Weft/IR/PartialDMA.h"
+#include "Analysis/LivelinessAnalyze.h"
 #include "CausalMaskLowering.h"
 #include "Conversion/WeftToBase/Passes.h"
 #include "Conversion/MaskAddBypass.h"
@@ -54,6 +54,24 @@ Interval divideInterval(Interval a, Interval b, bool remainder) {
   if (a->low / divisor == a->high / divisor)
     return IndexInterval{a->low % divisor, a->high % divisor};
   return IndexInterval{0, divisor - 1};
+}
+
+static bool isPositiveBufferDim(Value v) {
+  auto arg = dyn_cast<BlockArgument>(v);
+  if (!arg || !v.getType().isIndex()) return false;
+  auto f = dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp());
+  if (!f) return false;
+  if (auto dims = f->getAttrOfType<DictionaryAttr>("weftgraph.dim_args")) {
+    for (NamedAttribute entry : dims)
+      if (auto idx = dyn_cast<IntegerAttr>(entry.getValue());
+          idx && idx.getInt() == arg.getArgNumber())
+        return true;
+  }
+  if (auto seqs = f->getAttrOfType<DenseI64ArrayAttr>("weft.seq_len_args")) {
+    for (int64_t idx : seqs.asArrayRef())
+      if (idx == arg.getArgNumber()) return true;
+  }
+  return false;
 }
 
 class CopyBounds {
@@ -142,6 +160,11 @@ public:
       auto map = apply.getAffineMap();
       result = expression(map.getResult(0), apply.getMapOperands(),
                           map.getNumDims(), depth + 1);
+    } else if (auto sel = v.getDefiningOp<arith::SelectOp>()) {
+      auto t = value(sel.getTrueValue(), depth + 1);
+      auto f = value(sel.getFalseValue(), depth + 1);
+      if (t && f)
+        result = IndexInterval{std::min(t->low, f->low), std::max(t->high, f->high)};
     } else if (auto *op = v.getDefiningOp(); op && op->getNumOperands() == 2) {
       auto a = value(op->getOperand(0), depth + 1);
       auto b = value(op->getOperand(1), depth + 1);
@@ -152,14 +175,42 @@ public:
       // divideInterval), signed truncation/floor and unsigned division agree.
       else if (isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp>(op))
         result = divideInterval(a, b, false);
-      else if (isa<arith::RemUIOp>(op)) result = divideInterval(a, b, true);
-      else if (isa<arith::MaxSIOp>(op) && a && b)
+      else if (isa<arith::CeilDivSIOp>(op) && b && b->low > 0 && b->low == b->high) {
+        int64_t d = b->low;
+        if (a && a->low >= 0) {
+          int64_t lo = a->low == 0 ? 0 : (a->low - 1) / d + 1;
+          int64_t hi = a->high == 0 ? 0 : (a->high - 1) / d + 1;
+          result = IndexInterval{lo, hi};
+        } else if (isPositiveBufferDim(op->getOperand(0))) {
+          result = IndexInterval{1, (INT64_MAX - 1) / d + 1};
+        }
+      } else if (isa<arith::RemUIOp>(op)) {
+        result = divideInterval(a, b, true);
+        if (!result && b && b->low > 0 && b->low == b->high)
+          result = IndexInterval{0, b->low - 1};
+      } else if (isa<arith::MaxSIOp>(op) && a && b)
         result = IndexInterval{std::max(a->low, b->low), std::max(a->high, b->high)};
-      else if (isa<arith::SubIOp>(op) && a && b) {
-        int64_t low, high;
-        if (!llvm::SubOverflow(a->low, b->high, low) &&
-            !llvm::SubOverflow(a->high, b->low, high))
-          result = IndexInterval{low, high};
+      else if (isa<arith::MinSIOp>(op) && a && b)
+        result = IndexInterval{std::min(a->low, b->low), std::min(a->high, b->high)};
+      else if (isa<arith::MinUIOp>(op)) {
+        bool aNonneg = a && a->low >= 0;
+        bool bNonneg = b && b->low >= 0;
+        if (aNonneg && bNonneg)
+          result = IndexInterval{std::min(a->low, b->low), std::min(a->high, b->high)};
+        else if (aNonneg)
+          result = IndexInterval{0, a->high};
+        else if (bNonneg)
+          result = IndexInterval{0, b->high};
+      } else if (isa<arith::SubIOp>(op)) {
+        if (a && b) {
+          int64_t low, high;
+          if (!llvm::SubOverflow(a->low, b->high, low) &&
+              !llvm::SubOverflow(a->high, b->low, high))
+            result = IndexInterval{low, high};
+        } else if (isPositiveBufferDim(op->getOperand(0)) &&
+                   b && b->low == 1 && b->high == 1) {
+          result = IndexInterval{0, INT64_MAX - 1};
+        }
       }
     }
     cache.try_emplace(v, result);
@@ -613,12 +664,31 @@ Value boundSequenceLength(const CopyFootprint &footprint, unsigned axis) {
   return f.getArgument(bindings[arg.getArgNumber()]);
 }
 
+// A dynamically computed coordinate is in [0, length) when it is an unsigned
+// remainder by length or clamped with unsigned min against (length - 1).
+bool boundedByLength(Value origin, Value length, int64_t extent) {
+  if (!origin || !length || extent != 1) return false;
+  if (auto rem = origin.getDefiningOp<arith::RemUIOp>())
+    return rem.getRhs() == length;
+  if (auto umin = origin.getDefiningOp<arith::MinUIOp>()) {
+    auto isLengthMinusOne = [&](Value v) {
+      auto sub = v.getDefiningOp<arith::SubIOp>();
+      if (!sub || sub.getLhs() != length) return false;
+      auto one = sub.getRhs().getDefiningOp<arith::ConstantIndexOp>();
+      return one && one.value() == 1;
+    };
+    return isLengthMinusOne(umin.getLhs()) || isLengthMinusOne(umin.getRhs());
+  }
+  return false;
+}
+
 bool completeDynamicAxis(const CopyFootprint &footprint, unsigned axis, MemMaskOp mask) {
   Value length = boundSequenceLength(footprint, axis);
   if (!length) return false;
   Value origin = singleOrigin(footprint.origins[axis]);
   int64_t extent = footprint.extents[axis];
   return coveredByGrid(origin, length, extent) ||
+      boundedByLength(origin, length, extent) ||
       ((origin == mask.getRowOrigin() || origin == mask.getColOrigin()) &&
        completeLoopTile(origin, length, extent));
 }
@@ -759,67 +829,83 @@ bool canOmitCopyMask(CopyOp copy) {
   return true;
 }
 
-// Reuse the full arm's physical plan only after the planner has proved its
-// transfer width and LDS permutation. A clipped subview supplies the actual
-// prefix length as SSA, so no oversized view is formed on the partial path.
-static bool promotePrefix(CopyOp copy) {
-  auto branch = dyn_cast<scf::IfOp>(copy->getParentOp());
-  if (!branch || !branch->hasAttr("weft.full_tile_io") ||
-      copy->getBlock() != branch.elseBlock() || !copy->use_empty() ||
+// Prove that a single collective copy can cover this tile, including an
+// empty prefix. Keep the logical tile intact until the physical planner
+// chooses a packet width and layout. No per-slice control flow is needed.
+static std::optional<unsigned> prefixAxis(CopyOp copy) {
+  auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
+  if (!copy.getMask() || !dst || dst.getMemorySpaceAsInt() != 3 || !dst.hasStaticShape() ||
       !copy.getOther() || (!matchPattern(copy.getOther(), m_PosZeroFloat()) &&
-                           !matchPattern(copy.getOther(), m_Zero()))) return false;
-  auto issue = dyn_cast<AsyncCopyGmToShmOp>(branch.thenBlock()->front());
-  if (!issue || issue.getSrc() != copy.getSrc() || issue.getDst() != copy.getDst() ||
-      !issue->hasAttr("weft.dma_destination_map") ||
-      issue->hasAttr("weft.guard_source_alignment") || issue->hasAttr("weft.force_sync"))
-    return false;
+                           !matchPattern(copy.getOther(), m_Zero())) ||
+      !isInBlockUniformControlFlow(copy)) return {};
   auto view = copy.getSrc().getDefiningOp<BufferViewOp>();
   auto footprint = copyFootprint(copy);
   auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
-  if (!view || !footprint || !mask || view.getSource() != footprint->root) return false;
+  if (!view || !footprint || !mask || view.getSource() != footprint->root) return {};
+  auto uniform = [](Value v) { return getControlUniformity(v) == ControlUniformity::Workgroup; };
+  if (!llvm::all_of(mask->getOperands(), uniform) || !llvm::all_of(view.getIndices(), uniform))
+    return {};
   auto root = footprint->rootType;
   unsigned rank = root.getRank();
   auto shape = cast<RankedTensorType>(mask.getType()).getShape();
-  if (rank < 2 || shape != cast<MemRefType>(copy.getSrc().getType()).getShape() ||
-      view.getIndexMap().getNumResults() != rank) return false;
+  if (rank < 2 || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
+      shape[0] > (1 << 20) / shape[1] || shape != dst.getShape() ||
+      shape != cast<MemRefType>(copy.getSrc().getType()).getShape() ||
+      view.getIndexMap().getNumResults() != rank) return {};
   SmallVector<int64_t> strides;
   int64_t offset;
-  if (failed(root.getStridesAndOffset(strides, offset))) return false;
+  if (failed(root.getStridesAndOffset(strides, offset))) return {};
   unsigned minor = strides[rank - 1] == 1 ? 1 : 0, partial = 1 - minor;
   unsigned axis = rank - 2 + partial;
-  if (strides[rank - 2 + minor] != 1 || strides[axis] < shape[minor]) return false;
-  auto width = issue->getAttrOfType<IntegerAttr>("weft.dma_bytes");
+  if (strides[rank - 2 + minor] != 1 || strides[axis] < shape[minor]) return {};
+  auto proof = copy->getAttrOfType<IntegerAttr>("alignment");
+  int64_t alignment = proof ? proof.getInt() :
+      std::min(tileOriginAlignment(copy.getSrc()).guaranteed,
+               tileOriginAlignment(copy.getDst()).guaranteed);
   unsigned bits = root.getElementTypeBitWidth();
-  if (!width || width.getInt() != 16 || (bits != 8 && bits != 16 && bits != 32) ||
-      shape[minor] % (128 / bits)) return false;
+  if (alignment < 16 || (bits != 8 && bits != 16 && bits != 32) ||
+      shape[minor] % (128 / bits) || strides[axis] % (128 / bits)) return {};
   Value starts[] = {mask.getRowOrigin(), mask.getColOrigin()};
   Value limits[] = {mask.getRowLimit(), mask.getColLimit()};
   CopyBounds bounds;
-  if (!completeMaskAxis(bounds, starts[minor], limits[minor], shape[minor])) return false;
+  if (!completeMaskAxis(bounds, starts[minor], limits[minor], shape[minor])) return {};
   // The remaining mask axis must start at the actual source origin. A
   // negative start would make a suffix (not a prefix) valid.
-  Value start = starts[partial], limit = limits[partial];
+  Value start = starts[partial];
   auto range = bounds.value(start);
   if (!range || range->low < 0 || footprint->origins[axis].size() != 1 ||
       (range->high > INT64_MAX - (shape[partial] - 1) &&
-       !(llvm::isPowerOf2_64(shape[partial]) && alignedIndex(start, shape[partial])))) return false;
+       !(llvm::isPowerOf2_64(shape[partial]) && alignedIndex(start, shape[partial])))) return {};
   auto origin = view.getIndexMap().getResult(axis);
   auto dim = dyn_cast<AffineDimExpr>(origin);
   if ((!dim || view.getIndices()[dim.getPosition()] != start) &&
       singleOrigin(footprint->origins[axis]) != start) {
     auto physical = originBounds(footprint->origins[axis], bounds);
     if (!physical || physical->low != physical->high ||
-        range->low != physical->low || range->high != physical->high) return false;
+        range->low != physical->low || range->high != physical->high) return {};
   }
   for (unsigned i = 0; i < rank; ++i) {
     if (i == axis) continue;
-    if (!completePhysicalAxis(*footprint, i, mask, bounds)) return false;
+    if (!completePhysicalAxis(*footprint, i, mask, bounds)) return {};
   }
+  return partial;
+}
+
+Value buildPrefixSource(CopyOp copy) {
+  auto proven = prefixAxis(copy);
+  if (!proven) return {};
+  auto view = copy.getSrc().getDefiningOp<BufferViewOp>();
+  auto root = view.getSourceType();
+  auto mask = copy.getMask().getDefiningOp<MemMaskOp>();
+  auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+  unsigned partial = *proven, rank = root.getRank(), axis = rank - 2 + partial;
+  Value start = partial ? mask.getColOrigin() : mask.getRowOrigin();
+  Value limit = partial ? mask.getColLimit() : mask.getRowLimit();
   OpBuilder b(copy);
   auto loc = copy.getLoc();
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   Value size = b.create<arith::ConstantIndexOp>(loc, shape[partial]);
-  Value capacity = b.createOrFold<memref::DimOp>(loc, footprint->root, axis);
+  Value capacity = b.createOrFold<memref::DimOp>(loc, view.getSource(), axis);
   Value end = b.create<arith::MinSIOp>(loc, limit, capacity);
   Value any = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, start, end);
   Value remaining = b.create<arith::SubIOp>(loc, end, start);
@@ -833,28 +919,12 @@ static bool promotePrefix(CopyOp copy) {
   offsets[axis] = b.create<arith::SelectOp>(loc, any, start, zero).getResult();
   SmallVector<OpFoldResult> sizes(rank, b.getIndexAttr(1)), steps(rank, b.getIndexAttr(1));
   sizes[axis] = valid;
-  sizes[rank - 2 + minor] = b.getIndexAttr(shape[minor]);
+  sizes[rank - 2 + (1 - partial)] = b.getIndexAttr(shape[1 - partial]);
   SmallVector<int64_t> clipped(shape);
   clipped[partial] = ShapedType::kDynamic;
   auto type = memref::SubViewOp::inferRankReducedResultType(clipped, root, offsets, sizes, steps);
-  auto prefix = b.create<memref::SubViewOp>(loc, cast<MemRefType>(type), footprint->root,
-                                           offsets, sizes, steps);
-  auto tail = cast<AsyncCopyGmToShmOp>(b.clone(*issue));
-  tail.getSrcMutable().assign(prefix);
-  tail->setAttr(partialShapeAttr, b.getDenseI64ArrayAttr(shape));
-  b.create<WaitBufferReadyOp>(loc, tail.getToken());
-  copy.erase();
-  return true;
-}
-
-void promotePartialTileIO(func::FuncOp kernel) {
-  SmallVector<CopyOp> tails;
-  kernel.walk([&](CopyOp copy) {
-    if (copy.getMask() && copy->hasAttr("weft.tail_copy")) tails.push_back(copy);
-  });
-  unsigned count = 0;
-  for (auto copy : tails) count += promotePrefix(copy);
-  if (count) llvm::errs() << "Partial tile DMA: " << count << " prefix copies\n";
+  return b.create<memref::SubViewOp>(loc, cast<MemRefType>(type), view.getSource(),
+                                     offsets, sizes, steps);
 }
 
 LogicalResult materializeCopyMasks(func::FuncOp kernel) {
@@ -1559,7 +1629,9 @@ struct SpecializeBlockIOPass
     unsigned removed = 0, split = 0, folded = 0, bypassed = 0, padding = 0, partial = 0;
     for (auto copy : copies) {
       if (canOmitCopyMask(copy)) { clearMask(copy); ++removed; continue; }
-      if (copy->hasAttr("weft.tail_copy")) continue;
+      // A prefix already handles full and partial tiles with the same
+      // descriptor. Splitting would hide sibling issues from AutoPipeline.
+      if (copy->hasAttr("weft.tail_copy") || prefixAxis(copy)) continue;
       bool incomplete = cannotFillCopyTile(copy);
       OpBuilder b(copy);
       Value complete = fullCopyCondition(copy, b);

@@ -2509,8 +2509,8 @@ LogicalResult AsyncCopyGmToShmOp::verify() {
   if (auto attr = (*this)->getAttr(partialShapeAttr)) {
     auto shape = dyn_cast<DenseI64ArrayAttr>(attr);
     if (!shape || shape.size() != 2 || src.getRank() != 2 ||
-        src.getNumDynamicDims() != 1 || !(*this)->hasAttr("weft.dma_source_map"))
-      return emitOpError("partial DMA requires a planned rank-two prefix subview");
+        src.getNumDynamicDims() != 1)
+      return emitOpError("partial DMA requires a rank-two prefix subview");
     unsigned minor = src.isDynamicDim(0) ? 1 : 0;
     SmallVector<int64_t> strides;
     int64_t offset;

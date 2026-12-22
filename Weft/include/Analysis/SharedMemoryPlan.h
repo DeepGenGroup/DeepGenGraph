@@ -126,16 +126,19 @@ struct SharedBufferingPlan {
   std::array<uint64_t, 2> slotOffsets{};
 };
 
-// One-iteration lookahead. Task SSA connects the prologue/guarded issue to
-// the original readiness in the next iteration. Allocation uses a circular
-// lifetime, not an iteration-local lifetime or a whole-loop approximation.
-struct SharedCrossIterationPlan {
+struct SharedOpeningCopy {
   Operation *loop = nullptr;
   AsyncCopyGmToShmOp issue;
   WaitBufferReadyOp ready;
-  WaitBufferReadyOp issueAfter;
   unsigned bufferIndex = 0;
   SmallVector<Operation *> addressDependencies;
+};
+
+// One-iteration lookahead. A final issue can reuse the circular slot for a
+// zero-or-one-trip successor. The loop's exit wait publishes that task.
+struct SharedCrossIterationPlan : SharedOpeningCopy {
+  WaitBufferReadyOp issueAfter;
+  std::optional<SharedOpeningCopy> successor;
 };
 
 struct SharedExecutionPlan {

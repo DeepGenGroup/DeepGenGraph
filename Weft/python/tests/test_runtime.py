@@ -88,11 +88,11 @@ class BuildTests(unittest.TestCase):
 
     def test_attention_variants_compile_without_gpu_dependencies(self):
         variants = (
-            ('mha_noncausal_dynshape.py', 'attention.noncausal'),
-            ('gqa_attention_causal_dynshape.py', 'gqa'),
-            ('swa_attention_causal_dynshape.py', 'attention.swa'),
+            ('mha_noncausal_dynshape.py', 'attention.noncausal', False),
+            ('gqa_attention_causal_dynshape.py', 'gqa', True),
+            ('swa_attention_causal_dynshape.py', 'attention.swa', True),
         )
-        for filename, pipeline in variants:
+        for filename, pipeline, grid_1d in variants:
             with self.subTest(example=filename), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {'torch': None, 'flash_attn_2_cuda': None}):
                 example = runpy.run_path(str(EXAMPLE.with_name(filename)))
@@ -108,10 +108,16 @@ class BuildTests(unittest.TestCase):
                                                  '--kv-len', str(kv_len)])
                     self.assertEqual(result, built.llvm_ir)
                     self.assertEqual(compile_.call_args.kwargs['stage'], 'llvm')
-                    self.assertEqual(Path(kernel.options['pipeline']).name,
-                                     f'{pipeline}.pipeline.json')
+                    if grid_1d:
+                        self.assertEqual(kernel.options['pipeline'].options['workgroup-group-size'], 0)
+                        self.assertFalse(kernel.options['pipeline'].options['workgroup-reverse'])
+                        expected_grid = [((q_len + 127) // 128) * 32, 1, 1]
+                    else:
+                        self.assertEqual(Path(kernel.options['pipeline']).name,
+                                         f'{pipeline}.pipeline.json')
+                        expected_grid = [(q_len + 127) // 128, 32, 1]
                     self.assertEqual(built.launch_config(qLen=q_len, kvLen=kv_len, batch=1)['gridDims'],
-                                     [(q_len + 127) // 128, 32, 1])
+                                     expected_grid)
 
 
 class Tensor:

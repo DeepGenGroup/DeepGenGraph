@@ -24,6 +24,7 @@ class Model(DelayedDMA):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.seen_k = False
+        self.k0_issues = []
         self.q_reads = 0
         self.check_banks = False
         self.b64_phases = [0, 0]
@@ -42,6 +43,11 @@ class Model(DelayedDMA):
             if np.any(regions == 1):
                 assert not self.seen_k, "Q global load occurred after KV processing began"
                 self.q_reads += 1
+            if self.issuing and np.any(regions == 2):
+                # K has 128 half elements per row. Record the MMAC count
+                # when a packet of the first 32 columns is issued.
+                if np.all(np.asarray(ptr)[self.active] % 256 < 64):
+                    self.k0_issues.append(self.mmac_count)
             self.seen_k |= bool(np.any(regions == 2))
         return super().memory(ptr, ty, write)
 
@@ -100,7 +106,7 @@ def check_noncausal_loop(text, schedule, defer):
     print(f'PASS noncausal mask, DMA offsets, QK init and scalar max (defer={defer})')
 
 
-def check(text, k_dma=None, auto_rows=False, defer=None):
+def check(text, k_dma=None, auto_rows=False, defer=None, check_tail=False, cross_loop=None):
     noncausal = '@mha_noncausal_dynshape_tileD(' in text
     pools = re.findall(r'^@\w+ = .*addrspace\(3\) global \[(\d+) x i8\]', text, re.M)
     assert pools and sum(map(int, pools)) <= 16384, f'expected at most 16 KiB shared, got {pools}'
@@ -115,10 +121,15 @@ def check(text, k_dma=None, auto_rows=False, defer=None):
     # attention scheduler from recognizing the full-tile KV loop.
     assert loop['global_loads'] == 0, loop
     transfers = loop['dma64'], loop['dma128']
-    if k_dma is None:  # Standalone LLVM without a build manifest.
-        assert transfers in ((0, 16), (16, 8)), loop
+    # Static SCC counts include both alternative K0 branches. Dynamic
+    # packet counts and the exact overlap window are checked below.
+    if cross_loop is None:
+        cross_loop = transfers in ((0, 18), (20, 8))
+    expected = {'128': (0, 18 if cross_loop else 16), '64': (20 if cross_loop else 16, 8)}
+    if k_dma is None:
+        assert transfers in expected.values(), loop
     else:
-        assert transfers == ((0, 16) if k_dma == '128' else (16, 8)), loop
+        assert transfers == expected['128' if k_dma == '128' else '64'], loop
     # The peeled KV tail should consume all four native PV accumulators.
     # Allow 4 exit sum shuffles, 8 tail reductions and 64 final O exchanges.
     total = report['total']
@@ -180,6 +191,18 @@ def check(text, k_dma=None, auto_rows=False, defer=None):
         with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
             out = model.run().reshape(q.shape)
         assert not model.pending, 'outstanding DMA on kernel exit'
+        if cross_loop and qlen == kvlen == 1000:
+            rounds = 4 if loop['dma64'] else 2
+            # The 104-row tail uses every packet round. Its K0 must be
+            # pending throughout the preceding full tile's last 32 MMACs.
+            starts = [0] + [i * 256 - 32 for i in range(1, 8)]
+            assert model.k0_issues == [n for n in starts for _ in range(rounds)], model.k0_issues
+            assert model.overlapped_mma == 8 * 256 - 32
+            print('PASS tail K0 issued before the final full-tile matrix slice')
+        if check_tail and qlen == kvlen == 33:
+            # Only the peeled tile executes. K1..3 and V1..3 each cover
+            # 32 MMACs even if the K-to-V handoff is scheduled separately.
+            assert model.overlapped_mma >= 6 * 32, 'serialized tail DMA'
         if (qlen, kvlen) == (128, 384) and defer is not None:
             # All four waves, then none, then only the wave owning query 0.
             expected_waves = [(0, 256), (2, 64)] if defer else [(i, 256) for i in range(3)]
@@ -222,12 +245,18 @@ if __name__ == '__main__':
     build = path.with_name('build.json')
     block = path.with_name('kernel.block.mlir')
     log = path.with_name('block-to-llvm.log')
+    check_tail = False
+    cross_loop = None
     if block.exists() and log.exists() and 'weft.static_pipeline' in block.read_text():
         schedule = log.read_text()
-        if 'Partial tile DMA: 12 prefix copies' in schedule:
+        check_tail = 'Partial tile DMA: 12 prefix copies' in schedule
+        if check_tail:
+            cross_loop = 'Cross-loop DMA:' in schedule
+            assert cross_loop, 'missing cross-loop opening DMA'
             assert llvm_report(text)['total']['global_loads'] == 0, 'unexpected ordinary tail load'
         for group in (0, 1):
-            assert f'Static group {group} double buffer: 4 slices, slot-bytes=8192' in schedule
+            stream = f'Static group {group} double buffer: 4 slices, slot-bytes=8192'
+            assert schedule.count(stream) >= (2 if check_tail else 1), stream
         assert 'Cross BN K0 plan: buffer=' in schedule
         assert 'Shared budget rollback' not in schedule
         print('PASS both static pipelines and cross-iteration K0 prefetch')
@@ -294,4 +323,4 @@ if __name__ == '__main__':
             assert f'axis={axis} pack=1 rows=0 xor=7:4,8:5, copy=16B/' in schedule
         assert 'buffer_load_dwordx2' not in text
         print('PASS automatic Q/K row XOR and full-width DMA')
-    check(text, options.get('k-dma'), auto_rows, defer)
+    check(text, options.get('k-dma'), auto_rows, defer, check_tail, cross_loop)

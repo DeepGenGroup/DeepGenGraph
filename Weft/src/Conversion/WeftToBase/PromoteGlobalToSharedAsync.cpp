@@ -12,7 +12,11 @@
 #include "Conversion/WeftToBase/Passes.h"
 #include "Pipeline/SharedPipelinePlan.h"
 #include "CheckedGlobalIO.h"
+#include "Dialect/Weft/IR/PartialDMA.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -34,11 +38,10 @@ struct PromoteGlobalToSharedAsyncPass
     return "Represent global/shared copies with explicit buffer readiness";
   }
   void getDependentDialects(DialectRegistry &registry) const final {
-    registry.insert<weft::WeftDialect>();
+    registry.insert<weft::WeftDialect, arith::ArithDialect, affine::AffineDialect, memref::MemRefDialect>();
   }
   void runOnOperation() final {
-    // DMA currently has no logical per-axis bounds/zero-fill contract.
-    // Keep checked copies synchronous until that contract is implemented.
+    // Legacy whole-function checks must first become explicit per-copy masks.
     if (getOperation()->hasAttr("weft.checked_global_io")) return;
     // Schemes have one entry per top-level operation. Rebuild them when one
     // synchronous copy becomes issue+wait, retaining its original schedule.
@@ -65,10 +68,8 @@ struct PromoteGlobalToSharedAsyncPass
     SmallVector<weft::CopyOp> copies;
     getOperation().walk([&](weft::CopyOp op) { copies.push_back(op); });
     // 只处理 GM(addrspace 1) -> LDS(addrspace 3)、静态形状、元素类型相同的拷贝。
+    unsigned prefixes = 0;
     for (auto copy : copies) {
-      // DMA has no per-element fill contract. It is nevertheless safe for a
-      // masked copy when every logical lane AND source address is in bounds.
-      if (copy.getMask() && !weft::canOmitCopyMask(copy)) continue;
       auto src = dyn_cast<MemRefType>(copy.getSrc().getType());
       auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
       if (!src || !dst || src.getMemorySpaceAsInt() != 1 ||
@@ -79,6 +80,12 @@ struct PromoteGlobalToSharedAsyncPass
       OpBuilder b(copy);
       auto loc = copy.getLoc();
       Value source = copy.getSrc(), destination = copy.getDst();
+      bool prefix = copy.getMask() && !weft::canOmitCopyMask(copy);
+      if (prefix) {
+        if (copy->hasAttr("weft.tail_copy") || schedule.count(copy)) continue;
+        source = weft::buildPrefixSource(copy);
+        if (!source) continue;
+      }
       // same         源和目的形状相同，不需要切片。
       // sourceSlice  源比目的大，要在源上切片；否则如果形状不同，就是在目的上切片。
       // sentinel     offset map 是“单个常量 = rank”的特殊写法，表示没有偏移。
@@ -96,7 +103,7 @@ struct PromoteGlobalToSharedAsyncPass
       });
       // 有切片或偏移时，用 buffer_view 显式表达，异步 op 本身不再携带 offset map。
       weft::BufferViewOp slice;
-      if (!same || (!sentinel && !zero)) {
+      if (!prefix && (!same || (!sentinel && !zero))) {
         auto mapped = sourceSlice ? src : dst;
         if (map.getNumResults() != mapped.getRank() ||
             map.getNumInputs() != copy.getMapOperands().size())
@@ -110,7 +117,7 @@ struct PromoteGlobalToSharedAsyncPass
       // limits the packet width. Check GM only above its static guarantee.
       auto proof = copy->getAttrOfType<IntegerAttr>("alignment");
       auto gm = proof ? weft::TileAlignment{proof.getInt(), proof.getInt()}
-                      : weft::tileOriginAlignment(source);
+                      : weft::tileOriginAlignment(prefix ? copy.getSrc() : source);
       int64_t alignment = proof ? proof.getInt() :
           std::min(gm.candidate, weft::tileOriginAlignment(destination).guaranteed);
       if (alignment < 4) {
@@ -120,6 +127,10 @@ struct PromoteGlobalToSharedAsyncPass
       if (slice && schedule.count(copy)) schedule[slice] = schedule.lookup(copy);
       auto issue = b.create<weft::AsyncCopyGmToShmOp>(loc, source, destination,
                                                      alignment);
+      if (prefix) {
+        issue->setAttr(weft::partialShapeAttr, b.getDenseI64ArrayAttr(shape));
+        ++prefixes;
+      }
       if (alignment > gm.guaranteed)
         issue->setAttr("weft.guard_source_alignment", b.getUnitAttr());
       // Full-tile specialization proves dynamic row pitches at runtime. Keep
@@ -136,6 +147,7 @@ struct PromoteGlobalToSharedAsyncPass
       if (copy.hasValueResult()) copy.getValueResult().replaceAllUsesWith(copy.getDst());
       copy.erase();
     }
+    if (prefixes) llvm::errs() << "Partial tile DMA: " << prefixes << " prefix copies\n";
     // 按改写后的循环体重建 pipeline.stage / pipeline.order。
     for (auto loop : loops) {
       SmallVector<int64_t> stages, orders;
@@ -171,8 +183,8 @@ struct LowerWeftAsyncToSyncPass
     for (Operation *op : ops) {
       OpBuilder b(op);
       if (auto issue = dyn_cast<weft::AsyncCopyGmToShmOp>(op)) {
-        if (issue->hasAttr("weft.source_map")) {
-          // A packed destination no longer has the source's logical shape.
+        if (issue->hasAttr("weft.source_map") || issue->hasAttr(weft::partialShapeAttr)) {
+          // Packed and clipped descriptors require the late mapped/guarded copy.
           // Preserve the permutation for late scalar lowering instead of
           // constructing an invalid ordinary copy between unequal shapes.
           issue->setAttr("weft.force_sync", b.getUnitAttr());

@@ -14,12 +14,12 @@ struct TileAlignment {
 TileAlignment tileOriginAlignment(Value tile);
 // Prove both logical validity and physical global bounds for a complete tile,
 // for reads or writes (including copy offsets and nested buffer views).
-// Unknown/partial masks must retain synchronous checked-copy lowering.
+// A partial mask needs a separate prefix proof or checked-copy lowering.
 bool canOmitCopyMask(CopyOp copy);
 // Convert the frontend's static tail-IO attribute into per-copy SSA masks.
 LogicalResult materializeCopyMasks(func::FuncOp kernel);
-// Reuse published DMA plans for checked, zero-filled prefixes.
-void promotePartialTileIO(func::FuncOp kernel);
+// Build a bounded source descriptor for an eligible zero-filled prefix.
+Value buildPrefixSource(CopyOp copy);
 // Apply proven partial-tile conditions after shared-layout planning and tiling,
 // so dead DMA alternatives do not change the checked fallback's layout.
 void foldIncompleteTileIO(func::FuncOp kernel);

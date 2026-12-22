@@ -402,10 +402,13 @@ bool uniformDMAValue(llvm::Value *value, llvm::LoopInfo &loops,
 // Correlated swizzles (x - (x & mask), signed floor-divide expansions)
 // defeat interval bounds even after thread-index simplification. Evaluate the
 // COMPLETE required 1D workgroup domain, never sample runtime shape values.
+using OffsetTerm = std::pair<llvm::Value *, llvm::APInt>;
 std::optional<std::pair<llvm::APInt, llvm::APInt>>
-threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
-  auto *instruction = llvm::dyn_cast<llvm::Instruction>(index);
-  if (!instruction || !index->getType()->isIntegerTy()) return {};
+threadOffsetBounds(llvm::ArrayRef<OffsetTerm> terms, const llvm::DataLayout &layout,
+                   uint64_t displacement = 0) {
+  auto *instruction = llvm::dyn_cast<llvm::Instruction>(terms.front().first);
+  if (!instruction) return {};
+  unsigned bits = terms.front().second.getBitWidth();
   auto *dimensions = instruction->getFunction()->getMetadata("reqd_work_group_size");
   if (!dimensions || dimensions->getNumOperands() != 3) return {};
   unsigned threads = 0;
@@ -459,9 +462,12 @@ threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
       return cache[v] = llvm::dyn_cast_or_null<llvm::ConstantInt>(
           llvm::ConstantFoldInstOperands(op, operands, layout));
     };
-    auto *value = evaluate(index);
-    if (!value) return {};
-    const auto &point = value->getValue();
+    llvm::APInt point(bits, displacement);
+    for (auto &[operand, scale] : terms) {
+      auto *value = evaluate(operand);
+      if (!value) return {};
+      point += value->getValue().sextOrTrunc(bits) * scale;
+    }
     if (!bounds) bounds = std::make_pair(point, point);
     else {
       if (point.slt(bounds->first)) bounds->first = point;
@@ -469,6 +475,13 @@ threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
     }
   }
   return bounds;
+}
+
+std::optional<std::pair<llvm::APInt, llvm::APInt>>
+threadOffsetBounds(llvm::Value *index, const llvm::DataLayout &layout) {
+  if (!index->getType()->isIntegerTy()) return {};
+  return threadOffsetBounds({{index, llvm::APInt(index->getType()->getIntegerBitWidth(), 1)}},
+                            layout);
 }
 
 struct DMAWindow {
@@ -486,7 +499,8 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
   uint64_t maximum = 0, constantOffset = 0;
   llvm::Argument *pitch = nullptr;
   uint64_t pitchCoefficient = 0;
-  llvm::SmallVector<std::pair<llvm::Value *, llvm::APInt>> uniformTerms, localTerms;
+  llvm::SmallVector<OffsetTerm> uniformTerms, localTerms;
+  bool needJointBounds = false;
   auto uniform = [&](llvm::Value *v) {
     llvm::SmallPtrSet<llvm::Value *, 32> seen;
     return uniformDMAValue(v, loops, seen);
@@ -559,17 +573,30 @@ boundedDMAWindow(llvm::Value *source, unsigned width, llvm::LoopInfo &loops,
       if (!exact) return false;
       low = exact->first; high = exact->second;
     }
-    if (low.isNegative() || scale.isNegative()) return false;
+    localTerms.emplace_back(index, scale);
+    if (low.isNegative() || scale.isNegative()) {
+      needJointBounds = true;
+      return true;
+    }
     llvm::APInt product = high.zextOrTrunc(128) * scale.zext(128);
     if (product.ugt(UINT32_MAX - maximum - width)) return false;
     maximum += product.getZExtValue();
-    localTerms.emplace_back(index, scale);
     return true;
   };
   for (unsigned depth = 0; depth < 32; ++depth) {
     // Also inspect uniform GEPs: their indices may contain per-packet
     // constants (including disjoint ORs) that should share the tile base.
     if (!llvm::isa<llvm::GEPOperator>(base) && uniform(base)) {
+      // Reassociation can separate a negative swizzle correction from the
+      // positive lane offset and round displacement across GEPs. Prove their
+      // sum for every thread before truncation. Exclude run-time pitches.
+      if (needJointBounds) {
+        if (pitch) return {};
+        auto bounds = threadOffsetBounds(localTerms, layout, constantOffset);
+        if (!bounds || bounds->first.isNegative() ||
+            bounds->second.ugt(UINT32_MAX - width)) return {};
+        maximum = bounds->second.getZExtValue();
+      }
       llvm::Value *offset = builder.getInt64(0);
       for (auto &[index, scale] : uniformTerms) {
         auto *term = builder.CreateSExtOrTrunc(index, builder.getInt64Ty());
