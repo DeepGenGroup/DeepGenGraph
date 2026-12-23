@@ -94,10 +94,14 @@ static bool collect(const SharedBufferAliases &aliases, SmallVectorImpl<Access> 
       auto width = dyn_cast_or_null<IntegerAttr>(aliases.commonAttribute("weft.shared_pack"));
       auto axisInt = dyn_cast_or_null<IntegerAttr>(axis);
       auto type = cast<MemRefType>(buffer.getType());
+      bool isHcuRead = (read.getM() == 32 && (read.getN() == 16 || read.getN() == 8)) &&
+                       !read.getTranspose() && read.getAlt() == 0;
+      bool isNvLdMatrix = read.getM() == 8 && read.getN() == 8 &&
+                          read.getElementBitWidth() == 16 &&
+                          (read.getAlt() == 1 || read.getAlt() == 2 || read.getAlt() == 4);
       if (read.isBlockForm() || !axisInt || axisInt.getInt() != 1 || !width ||
           width.getInt() * type.getElementTypeBitWidth() != 128 ||
-          (read.getM() != 32 || (read.getN() != 16 && read.getN() != 8)) ||
-          read.getTranspose() || read.getAlt() != 0 || read.getOffset() != 0)
+          (!isHcuRead && !isNvLdMatrix) || read.getOffset() != 0)
         return false;
       for (Operation *storage : aliases.allocations)
         if (storage->hasAttr("weft.shared_pair_stride") ||

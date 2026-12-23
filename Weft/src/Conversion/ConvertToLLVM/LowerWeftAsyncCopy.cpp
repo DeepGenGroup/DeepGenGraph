@@ -10,6 +10,7 @@
 #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -108,6 +109,30 @@ struct GatherToGfx936 : ConvertOpToLLVMPattern<amdgpu::GatherToLDSOp> {
   }
 };
 
+// Lower NVIDIA cp.async carriers directly to nvvm.cp.async.shared.global.
+struct GatherToNVVM : ConvertOpToLLVMPattern<amdgpu::GatherToLDSOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(amdgpu::GatherToLDSOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &r) const final {
+    if (!op->hasAttr("weft.nv_cp_async"))
+      return failure();
+    auto loc = op.getLoc();
+    Value src = getStridedElementPtr(r, loc, cast<MemRefType>(op.getSrc().getType()),
+                                     adaptor.getSrc(), adaptor.getSrcIndices());
+    Value dst = getStridedElementPtr(r, loc, cast<MemRefType>(op.getDst().getType()),
+                                     adaptor.getDst(), adaptor.getDstIndices());
+    auto bytes = op->getAttrOfType<IntegerAttr>("weft.dma_bytes");
+    int32_t size = static_cast<int32_t>(bytes.getInt());
+    auto modifier = size == 16 ? NVVM::LoadCacheModifierKind::CG
+                               : NVVM::LoadCacheModifierKind::CA;
+    r.replaceOpWithNewOp<NVVM::CpAsyncOp>(
+        op, dst, src, r.getI32IntegerAttr(size),
+        NVVM::LoadCacheModifierKindAttr::get(r.getContext(), modifier),
+        Value{});
+    return success();
+  }
+};
+
 struct LowerWeftAsyncCopyPass
     : PassWrapper<LowerWeftAsyncCopyPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerWeftAsyncCopyPass)
@@ -123,7 +148,7 @@ struct LowerWeftAsyncCopyPass
   }
   void getDependentDialects(DialectRegistry &registry) const final {
     registry.insert<weft::WeftDialect, amdgpu::AMDGPUDialect, affine::AffineDialect, vector::VectorDialect,
-        ROCDL::ROCDLDialect, LLVM::LLVMDialect, arith::ArithDialect,
+        ROCDL::ROCDLDialect, NVVM::NVVMDialect, LLVM::LLVMDialect, arith::ArithDialect,
         memref::MemRefDialect, scf::SCFDialect, gpu::GPUDialect>();
   }
   void runOnOperation() final {
@@ -140,13 +165,16 @@ struct LowerWeftAsyncCopyPass
     DenseMap<Operation *, Repack> repacks;
     unsigned directCount = 0, stagedCount = 0, fallbackCount = 0;
     int64_t stagingBytes = 0;
+    auto *hw = GetActiveHWSpecification(&getContext());
+    const bool isNvidia = hw->getKind() == HW_KIND_NVIDIA;
+    const int64_t warpSize = hw->getWarpsize();
     for (auto op : copies) {
       auto function = op->getParentOfType<func::FuncOp>();
       auto threads = function ? function->getAttrOfType<IntegerAttr>("thread_num")
                               : IntegerAttr{};
       if (!threads || threads.getInt() <= 0 || threads.getInt() > 1024 ||
-          (useAsyncCopy && threads.getInt() % 64)) {
-        op.emitOpError("requires thread_num in [1,1024], a multiple of 64 in gfx936 async mode");
+          (useAsyncCopy && threads.getInt() % warpSize)) {
+        op.emitOpError("requires thread_num in [1,1024], a multiple of warp size in async mode");
         return signalPassFailure();
       }
       if (op.getSrc().getDefiningOp<weft::BufferViewOp>() ||
@@ -168,7 +196,7 @@ struct LowerWeftAsyncCopyPass
       unsigned dmaBytes = enabled ? weft::selectAsyncDMATransferBytes(op, requestedBytes ? requestedBytes.getInt() : 0) : 0;
       bool dma = dmaBytes != 0;
       if (auto copying = op->getAttrOfType<IntegerAttr>("weft.copy_threads")) {
-        if (copying.getInt() <= 0 || copying.getInt() > threads || copying.getInt() % 64) {
+        if (copying.getInt() <= 0 || copying.getInt() > threads || copying.getInt() % warpSize) {
           op.emitError("copy_threads must select complete waves within the block");
           return signalPassFailure();
         }
@@ -336,15 +364,24 @@ struct LowerWeftAsyncCopyPass
             b.setInsertionPointToStart(guard.thenBlock());
           }
           if (direct) {
-            Value wave = b.create<arith::DivUIOp>(loc, flat,
-                                                 indexConstant(b, loc, 64 * width));
-            Value base = b.create<arith::MulIOp>(loc, wave,
-                                                 indexConstant(b, loc, 64 * width));
-            auto dstIndices = coordinates(b, loc, base, dstType.getShape());
-            auto gather = b.create<amdgpu::GatherToLDSOp>(loc, op.getSrc(), srcIndices,
-                destination, dstIndices, b.getI32Type(), true);
-            gather->setAttr("weft.gfx936_dma", b.getUnitAttr());
-            gather->setAttr("weft.dma_bytes", b.getI64IntegerAttr(dmaBytes));
+            if (isNvidia) {
+              // NVIDIA cp.async is per-thread: pass this thread's exact dst element index.
+              auto dstIndices = coordinates(b, loc, flat, dstType.getShape());
+              auto gather = b.create<amdgpu::GatherToLDSOp>(loc, op.getSrc(), srcIndices,
+                  destination, dstIndices, b.getI32Type(), true);
+              gather->setAttr("weft.nv_cp_async", b.getUnitAttr());
+              gather->setAttr("weft.dma_bytes", b.getI64IntegerAttr(dmaBytes));
+            } else {
+              Value wave = b.create<arith::DivUIOp>(loc, flat,
+                                                   indexConstant(b, loc, 64 * width));
+              Value base = b.create<arith::MulIOp>(loc, wave,
+                                                   indexConstant(b, loc, 64 * width));
+              auto dstIndices = coordinates(b, loc, base, dstType.getShape());
+              auto gather = b.create<amdgpu::GatherToLDSOp>(loc, op.getSrc(), srcIndices,
+                  destination, dstIndices, b.getI32Type(), true);
+              gather->setAttr("weft.gfx936_dma", b.getUnitAttr());
+              gather->setAttr("weft.dma_bytes", b.getI64IntegerAttr(dmaBytes));
+            }
           } else {
             Value value = b.create<memref::LoadOp>(loc, op.getSrc(), srcIndices);
             b.create<memref::StoreOp>(loc, value, destination,
@@ -394,7 +431,10 @@ struct LowerWeftAsyncCopyPass
         emitCopy(dma);
       }
       if (participants) b.setInsertionPointAfter(participants);
-      if (dma) b.create<ROCDL::AsyncmarkOp>(loc);
+      if (dma) {
+        if (isNvidia) b.create<NVVM::CpAsyncCommitGroupOp>(loc);
+        else b.create<ROCDL::AsyncmarkOp>(loc);
+      }
       Value completed = b.create<weft::AsyncTaskCompletedOp>(loc,
           weft::weftAsyncTaskType::get(&getContext()));
       op.getToken().replaceAllUsesWith(completed);
@@ -407,7 +447,10 @@ struct LowerWeftAsyncCopyPass
       // target synchronization safety, nor explain a target numerical failure.
       // Count is groups, not bytes or per-thread packets. Zero is deliberately
       // conservative across loops, branches, fallback copies and buffer slots.
-      if (useAsyncCopy) b.create<ROCDL::WaitAsyncmarkOp>(op.getLoc(), 0);
+      if (useAsyncCopy) {
+        if (isNvidia) b.create<NVVM::CpAsyncWaitGroupOp>(op.getLoc(), b.getI32IntegerAttr(0));
+        else b.create<ROCDL::WaitAsyncmarkOp>(op.getLoc(), 0);
+      }
       b.create<gpu::BarrierOp>(op.getLoc());
       if (auto found = repacks.find(op); found != repacks.end()) {
         auto &repack = found->second;
@@ -446,10 +489,11 @@ struct LowerWeftAsyncCopyPass
     options.overrideIndexBitwidth(64);
     LLVMTypeConverter converter(&getContext(), options);
     RewritePatternSet patterns(&getContext());
-    patterns.add<GatherToGfx936>(converter);
+    patterns.add<GatherToGfx936, GatherToNVVM>(converter);
     ConversionTarget target(getContext());
     target.markUnknownOpDynamicallyLegal([](Operation *op) {
-      return !isa<amdgpu::GatherToLDSOp>(op) || !op->hasAttr("weft.gfx936_dma");
+      return !isa<amdgpu::GatherToLDSOp>(op) ||
+             (!op->hasAttr("weft.gfx936_dma") && !op->hasAttr("weft.nv_cp_async"));
     });
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
       signalPassFailure();

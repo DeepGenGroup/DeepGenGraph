@@ -175,7 +175,7 @@ def run(argv=None):
 
     parser = argparse.ArgumentParser(description="Dynamic causal Weft attention")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
-    parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
+    parser.add_argument("--hsacopath", "--hsaco", "--cubin", "--cubinpath", dest="hsacopath")
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--q-len", type=int, default=4100)
     parser.add_argument("--kv-len", type=int, default=2048)
@@ -238,20 +238,29 @@ def run(argv=None):
     # baseline、正确性策略和计时由用户定义，不封装进 kernel_global。
     import os
     import sys
-    from weft._attention_runner import timing_summary
+    from weft._attention_runner import attention_mask, timing_summary
 
-    extension_path = Path(os.environ["FA_SO_PATH"])
-    sys.path.insert(0, str(extension_path.parent))
-    import flash_attn_2_cuda
-    if not extension_path.samefile(flash_attn_2_cuda.__file__):
-        raise ValueError(f"FlashAttention extension mismatch: {flash_attn_2_cuda.__file__}")
+    if "FA_SO_PATH" in os.environ:
+        extension_path = Path(os.environ["FA_SO_PATH"])
+        sys.path.insert(0, str(extension_path.parent))
+        import flash_attn_2_cuda
+        if not extension_path.samefile(flash_attn_2_cuda.__file__):
+            raise ValueError(f"FlashAttention extension mismatch: {flash_attn_2_cuda.__file__}")
 
-    def baseline():
-        return flash_attn_2_cuda.fwd(
-            q, k, v, None, None, 0.0, D ** -0.5, True, -1, -1,
-            0.0, False, None, True, None, 0.0)[0]
+        def baseline():
+            return flash_attn_2_cuda.fwd(
+                q, k, v, None, None, 0.0, D ** -0.5, True, -1, -1,
+                0.0, False, None, True, None, 0.0)[0]
 
-    print("baseline=FlashAttention, causal_alignment=bottom-right")
+        print("baseline=FlashAttention, causal_alignment=bottom-right")
+    else:
+        mask = attention_mask(qlen, kvlen, causal=True, device=q.device)
+
+        def baseline():
+            return torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, scale=D ** -0.5)
+
+        print("baseline=PyTorch SDPA, causal_alignment=bottom-right")
 
     with torch.cuda.device(args.device), torch.inference_mode():
         # 先校验首次执行，防止重复执行掩盖未写入的输出。

@@ -176,7 +176,8 @@ class StagedCompilerTests(unittest.TestCase):
     def test_direct_compile_and_relocated_bundle_resume_without_frontend(self):
         with patch.object(compiler, '_invoke', side_effect=self.invoke), \
              patch('weft.runtime._torch', side_effect=AssertionError('compile imported torch')):
-            llvm = self.kernel[dict(stage='compile', compiler=self.tool, output_dir=self.directory)]()
+            llvm = self.kernel[dict(stage='compile', compiler=self.tool, output_dir=self.directory,
+                                    gpu_arch='gfx936')]()
         self.assertIsInstance(llvm, Path)
         compiled = CompiledKernel.load(llvm.parent)
         self.assertEqual(compiled.completed_stage, 'llvm')
@@ -312,7 +313,7 @@ class StagedCompilerTests(unittest.TestCase):
         codegen.write_text('#!/bin/sh\nexit 0\n')
         work = self.directory / 'work'
         work.mkdir()
-        env = {**os.environ, 'PYTHONPATH': str(python_root),
+        env = {**os.environ, 'PYTHONPATH': str(python_root), 'GPU_ARCH': 'gfx936',
                'WEFT_EXE_PATH': str(backend), 'WEFT_CODEGEN_PATH': str(codegen)}
         result = subprocess.run(
             [sys.executable, str(examples / EXAMPLE.name), '--stage', 'compile'],
@@ -350,7 +351,8 @@ class StagedCompilerTests(unittest.TestCase):
         script = self.directory / 'codegen.sh'
         script.touch()
         with patch.object(compiler, '_invoke', side_effect=self.invoke):
-            compiler.llvmir_to_binary(compiled, codegen=script)
+            compiler.llvmir_to_binary(compiled, toolchain=compiler.Toolchain(None, None, 'gfx936'),
+                                      codegen=script)
         self.assertEqual(compiled.completed_stage, 'hsaco')
         self.assertEqual(compiled.skip_reasons, [])
         with patch.object(compiler, '_invoke', side_effect=compiler.KernelBuildError('bad target')):

@@ -3,6 +3,7 @@
 // must never be assumed to complete a different buffer B.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "SynchronizationCleanup.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -42,8 +43,14 @@ private:
     getOperation().walk([&](Block *block) {
       bool completed = false, published = false;
       for (Operation &op : llvm::make_early_inc_range(*block)) {
+        bool isZeroWait = false;
         if (auto wait = dyn_cast<ROCDL::WaitAsyncmarkOp>(op);
-            wait && wait.getCount() == 0) {
+            wait && wait.getCount() == 0)
+          isZeroWait = true;
+        else if (auto wait = dyn_cast<NVVM::CpAsyncWaitGroupOp>(op);
+                 wait && wait.getN() == 0)
+          isZeroWait = true;
+        if (isZeroWait) {
           if (completed) {
             op.erase();
           } else {

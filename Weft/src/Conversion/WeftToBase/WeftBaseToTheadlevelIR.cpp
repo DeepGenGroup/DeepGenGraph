@@ -63,6 +63,7 @@
 // ===========================================================================
 #include "Dialect/Weft/IR/PartialDMA.h"
 #include "CheckedGlobalIO.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include <algorithm>
 #include <array>
@@ -276,75 +277,75 @@ static bool matrixPacketsMatchProducers(const SharedBufferAliases &aliases) {
 static void promoteGemmMatrixLoads(func::FuncOp kernel, LowerInfoMap &layouts,
                                    HWSpecification &hw) {
   kernel.walk([&](weft::GemmOp gemm) {
-    if (isTiled(gemm) || gemm.getTransB()) return;
-    auto type = dyn_cast<MemRefType>(gemm.getB().getType());
-    auto *layout = layouts.getLowerInfo(gemm.getB(), gemm);
-    if (!type || !layout || getPhysicalMinorCopyAxis(gemm.getB()) != 1)
-      return;
-    if (auto *producer = getViewBuffer(gemm.getB()).getDefiningOp();
-        producer && producer->hasTrait<weft::ComputedTile>())
-      return; // A computed memref tile is not physical shared storage.
-    // selected：hw.matrixLoadInsts 中第一条形状和布局都匹配的指令。
-    const WarpMatrtixCopyShmToRegInfo *selected = nullptr;
-    for (const auto &inst : hw.matrixLoadInsts)
-      if (matchesMatrixLoad(inst, type, *layout)) {
-        selected = &inst;
-        break;
+    if (isTiled(gemm)) return;
+    auto tryPromote = [&](bool isA) {
+      if (isA ? gemm.getTransA() : gemm.getTransB()) return;
+      Value operand = isA ? gemm.getA() : gemm.getB();
+      auto type = dyn_cast<MemRefType>(operand.getType());
+      auto *layout = layouts.getLowerInfo(operand, gemm);
+      if (!type || !layout || getPhysicalMinorCopyAxis(operand) != 1)
+        return;
+      if (auto *producer = getViewBuffer(operand).getDefiningOp();
+          producer && producer->hasTrait<weft::ComputedTile>())
+        return; // A computed memref tile is not physical shared storage.
+      // selected：hw.matrixLoadInsts 中第一条形状和布局都匹配的指令。
+      const WarpMatrtixCopyShmToRegInfo *selected = nullptr;
+      for (const auto &inst : hw.matrixLoadInsts)
+        if (matchesMatrixLoad(inst, type, *layout)) {
+          selected = &inst;
+          break;
+        }
+      if (!selected) return;
+      // Existing physical contracts cannot be discarded. Plain input and the
+      // row-packet packing used by matrix reads are both supported.
+      SharedBufferAliases aliases;
+      if (aliases.collect(getViewBuffer(operand))) {
+        if (!matrixPacketsMatchProducers(aliases)) return;
+        for (Operation *storage : aliases.allocations) {
+          auto width = storage->getAttrOfType<IntegerAttr>("weft.shared_pack");
+          auto axis = storage->getAttrOfType<IntegerAttr>("weft.shared_pack_axis");
+          if (width && (!axis || axis.getInt() != 1 ||
+              width.getInt() != selected->inShmLayout.thread_creg[1] ||
+              storage->hasAttr("weft.shared_pair_stride") ||
+              storage->hasAttr("weft.shared_store_stride"))) return;
+        }
       }
-    if (!selected) return;
-    // Existing physical contracts cannot be discarded. Plain input and the
-    // row-packet packing used by matrix reads are both supported.
-    // B 是自有 LDS 时，要确认现有的打包约定和矩阵读的包一致，否则不能改写。
-    SharedBufferAliases aliases;
-    if (aliases.collect(getViewBuffer(gemm.getB()))) {
-      if (!matrixPacketsMatchProducers(aliases)) return;
-      for (Operation *storage : aliases.allocations) {
-        auto width = storage->getAttrOfType<IntegerAttr>("weft.shared_pack");
-        auto axis = storage->getAttrOfType<IntegerAttr>("weft.shared_pack_axis");
-        if (width && (!axis || axis.getInt() != 1 ||
-            width.getInt() != selected->inShmLayout.thread_creg[1] ||
-            storage->hasAttr("weft.shared_pair_stride") ||
-            storage->hasAttr("weft.shared_store_stride"))) return;
+      LowerInfo info = *layout;
+      OpBuilder b(gemm);
+      // Preserve an explicit software-pipeline schedule: the read belongs to
+      // the consumer stage, after the existing wait, immediately before GEMM.
+      auto loop = dyn_cast<affine::AffineForOp>(gemm->getParentOp());
+      if (loop) {
+        auto stages = loop->getAttrOfType<DenseI64ArrayAttr>("pipeline.stage");
+        auto orders = loop->getAttrOfType<DenseI64ArrayAttr>("pipeline.order");
+        if (stages && orders && stages.size() == orders.size() &&
+            stages.size() == std::distance(loop.getBody()->begin(),
+                                          std::prev(loop.getBody()->end()))) {
+          auto index = std::distance(loop.getBody()->begin(), gemm->getIterator());
+          SmallVector<int64_t> s(stages.asArrayRef()), o(orders.asArrayRef());
+          s.insert(s.begin() + index, stages[index]);
+          o.insert(o.begin() + index, orders[index]);
+          loop->setAttr("pipeline.stage", b.getDenseI64ArrayAttr(s));
+          loop->setAttr("pipeline.order", b.getDenseI64ArrayAttr(o));
+        }
       }
-    }
-    LowerInfo info = *layout;
-    OpBuilder b(gemm);
-    // Preserve an explicit software-pipeline schedule: the read belongs to
-    // the consumer stage, after the existing wait, immediately before GEMM.
-    // 新增一个 op 后，pipeline.stage / pipeline.order 数组要同步插入一项，否则长度对不上。
-    auto loop = dyn_cast<affine::AffineForOp>(gemm->getParentOp());
-    if (loop) {
-      auto stages = loop->getAttrOfType<DenseI64ArrayAttr>("pipeline.stage");
-      auto orders = loop->getAttrOfType<DenseI64ArrayAttr>("pipeline.order");
-      if (stages && orders && stages.size() == orders.size() &&
-          stages.size() == std::distance(loop.getBody()->begin(),
-                                        std::prev(loop.getBody()->end()))) {
-        auto index = std::distance(loop.getBody()->begin(), gemm->getIterator());
-        SmallVector<int64_t> s(stages.asArrayRef()), o(orders.asArrayRef());
-        s.insert(s.begin() + index, stages[index]);
-        // Consecutive operations with the same (stage, order) are one
-        // scheduled statement. Keep the read in GEMM's statement; splitting
-        // it would break schemes that group wait/read/compute together.
-        o.insert(o.begin() + index, orders[index]);
-        loop->setAttr("pipeline.stage", b.getDenseI64ArrayAttr(s));
-        loop->setAttr("pipeline.order", b.getDenseI64ArrayAttr(o));
-      }
-    }
-    // 生成矩阵读，并给它和 GEMM 补上 LowerInfo（In = 读的源，Out = 读的结果）。
-    // info.convertFrom 清空，因为读的结果已经是 GEMM 要的布局。
-    auto resultType = MemRefType::get(type.getShape(), type.getElementType());
-    auto read = b.create<weft::ReadMatrixFromShmOp>(gemm.getLoc(), resultType,
-        gemm.getB(), ValueRange{}, selected->m, selected->n,
-        type.getElementTypeBitWidth(), selected->transpose, selected->alt, 0);
-    info.convertFrom = nullptr;
-    info.buffer = read.getSrc();
-    info.pos = LowerInfo::BufPos::In;
-    layouts.addLowerInfo(read, info);
-    info.buffer = read.getResult();
-    layouts.addLowerInfo(gemm, info);
-    info.pos = LowerInfo::BufPos::Out;
-    layouts.addLowerInfo(read, info);
-    gemm.getBMutable().assign(read.getResult());
+      auto resultType = MemRefType::get(type.getShape(), type.getElementType());
+      auto read = b.create<weft::ReadMatrixFromShmOp>(gemm.getLoc(), resultType,
+          operand, ValueRange{}, selected->m, selected->n,
+          type.getElementTypeBitWidth(), selected->transpose, selected->alt, 0);
+      info.convertFrom = nullptr;
+      info.buffer = read.getSrc();
+      info.pos = LowerInfo::BufPos::In;
+      layouts.addLowerInfo(read, info);
+      info.buffer = read.getResult();
+      layouts.addLowerInfo(gemm, info);
+      info.pos = LowerInfo::BufPos::Out;
+      layouts.addLowerInfo(read, info);
+      if (isA) gemm.getAMutable().assign(read.getResult());
+      else gemm.getBMutable().assign(read.getResult());
+    };
+    tryPromote(/*isA=*/true);
+    tryPromote(/*isA=*/false);
   });
 }
 
@@ -804,7 +805,7 @@ static void adaptGemmReductionLayouts(func::FuncOp kernel, LowerInfoMap &infos) 
     auto *source = infos.getLowerInfo(gemm.getA(), producer);
     auto *a = infos.getLowerInfo(gemm.getA(), gemm);
     auto *b = infos.getLowerInfo(gemm.getB(), gemm);
-    if (!source || !source->logicalTransform || !a || !b ||
+    if (!source || !a || !b ||
         a->logicalTransform || !a->mmaInst || !b->mmaInst)
       return;
     auto matrixRead = gemm.getB().getDefiningOp<weft::ReadMatrixFromShmOp>();
@@ -819,8 +820,9 @@ static void adaptGemmReductionLayouts(func::FuncOp kernel, LowerInfoMap &infos) 
     Value bStorage = matrixRead ? matrixRead.getSrc() : gemm.getB();
     auto aType = dyn_cast<MemRefType>(gemm.getA().getType());
     auto bType = dyn_cast<MemRefType>(bStorage.getType());
-    // Layout 3.4: the producer's registers already are a conventional A tile, so
-    // no conversion and no B change is needed. Proven per element, not by method.
+    // Layout 3.4 or native compatible layouts (e.g. NVIDIA m16n8k16 C -> A):
+    // the producer's registers already match the consumer's A tile coordinates,
+    // so no conversion and no B change is needed. Proven per element.
     if (aType && aType.getRank() == 2 && aType.hasStaticShape()) {
       auto sourceTile = getFullThreadTileType(gemm.getA(), *source);
       auto targetTile = getFullThreadTileType(gemm.getA(), *a);
@@ -833,6 +835,8 @@ static void adaptGemmReductionLayouts(func::FuncOp kernel, LowerInfoMap &infos) 
         return;
       }
     }
+    if (!source->logicalTransform)
+      return;
     if (!aType || !bType || aType.getRank() != 2 || bType.getRank() != 2 ||
         !aType.hasStaticShape() || !bType.hasStaticShape() ||
         aType.getDimSize(1) != bType.getDimSize(0) ||
@@ -878,7 +882,7 @@ static void adaptGemmReductionLayouts(func::FuncOp kernel, LowerInfoMap &infos) 
     adaptedB.logicalTransform = AffineMap::get(
         2, 0, {permute(row), bMap ? bMap.getResult(1) : col}, ctx);
     if (matrixRead) {
-      auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, ctx);
+      auto *hw = GetActiveHWSpecification(ctx);
       const auto *inst = getMatrixLoadInstruction(matrixRead, *hw);
       if (!inst || !matchesMatrixLoad(*inst, bType, adaptedB)) return;
     }
@@ -2316,8 +2320,9 @@ public:
   LogicalResult matchAndRewrite(SoftmaxRebaseRequiredOp op, OpAdaptor adaptor,
       ConversionPatternRewriter &b) const override {
     auto info = findLowerInfoForValue(op.getPeak(), op);
-    if (!info || info->warp_threads != 64 || info->get_block_layout()[1] != 1)
-      return b.notifyMatchFailure(op, "lazy rebasing requires wave64 with wave-owned complete rows");
+    if (!info || (info->warp_threads != 32 && info->warp_threads != 64) ||
+        info->get_block_layout()[1] != 1)
+      return b.notifyMatchFailure(op, "lazy rebasing requires wave32/wave64 with wave-owned complete rows");
     auto type = getFullThreadTileType(op.getPeak(), *info);
     if (failed(type)) return failure();
     Value tile = toThreadTile(adaptor.getPeak(), *type, *info, b, op.getLoc());
@@ -2346,7 +2351,7 @@ public:
     Value threshold = b.create<arith::ConstantOp>(op.getLoc(), op.getThresholdAttr());
     Value over = b.create<arith::CmpFOp>(op.getLoc(), arith::CmpFPredicate::OGT, peak, threshold);
     if (initialize) over = b.create<arith::OrIOp>(op.getLoc(), over, initialize);
-    Value any = b.create<WaveAnyOp>(op.getLoc(), b.getI1Type(), over, 64);
+    Value any = b.create<WaveAnyOp>(op.getLoc(), b.getI1Type(), over, info->warp_threads);
     b.replaceOpWithNewOp<arith::OrIOp>(op, adaptor.getFirst(), any);
     return success();
   }
@@ -4341,8 +4346,13 @@ public:
     auto loc = op.getLoc();
     Value tid = findThreadIdxOp(op, rewriter);
     auto d = rewriter.getAffineDimExpr(0);
-    Value lane = composeAccessIndex(rewriter, loc, d % 64, tid);
-    Value waveBase = composeAccessIndex(rewriter, loc, d.floorDiv(64) * 64, tid);
+    int64_t warpSize = s_hw->getWarpsize();
+    int64_t activeLanes = flat_size(inst->inShmLayout.warp_layout);
+    Value lane = composeAccessIndex(rewriter, loc, d % warpSize, tid);
+    Value addrLane = activeLanes == warpSize
+                         ? lane
+                         : composeAccessIndex(rewriter, loc, d % activeLanes, lane);
+    Value waveBase = composeAccessIndex(rewriter, loc, d.floorDiv(warpSize) * warpSize, tid);
     auto fragment = info->get_thread_widths() * info->get_warp_repeat();
     // When one wave owns consecutive N tiles, consume the two MMA B
     // fragments produced by one read together. With N distributed over waves,
@@ -4377,7 +4387,7 @@ public:
               d.floorDiv(inst->shape[dim]) * inst->shape[dim] +
               inputLane[dim].replaceDimsAndSymbols({rewriter.getAffineDimExpr(1)}, {}) *
                   inst->inShmLayout.thread_creg[dim], rewriter.getContext());
-          indices.push_back(composeAccessIndex(rewriter, loc, map, {base[dim], lane}));
+          indices.push_back(composeAccessIndex(rewriter, loc, map, {base[dim], addrLane}));
         }
         if (info->logicalTransform) {
           SmallVector<Value> transformed;
@@ -4464,8 +4474,9 @@ public:
     if (op->hasAttr("tiled")) {
       return failure();
     }
-    if (!s_info || !s_hw || s_hw->getKind() != HW_KIND_DCU) {
-      return rewriter.notifyMatchFailure(op, "requires DCU layout analysis");
+    if (!s_info || !s_hw ||
+        (s_hw->getKind() != HW_KIND_DCU && s_hw->getKind() != HW_KIND_NVIDIA)) {
+      return rewriter.notifyMatchFailure(op, "requires supported GPU layout analysis");
     }
     auto *infoA = s_info->getLowerInfo(op.getA(), op);
     auto *infoB = s_info->getLowerInfo(op.getB(), op);
@@ -4851,7 +4862,7 @@ public:
       // accesses. They need no GEMM anchor to use generic storage planning.
       {
         LowerInfoMap explicitLayouts;
-        auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, &getContext());
+        auto *hw = GetActiveHWSpecification(&getContext());
         if (failed(runSharedPlanning(kernel, explicitLayouts, *hw))) return signalPassFailure();
       }
       foldThreadTilePairs(kernel);
@@ -4859,7 +4870,7 @@ public:
       return;
     }
     MLIRContext *context = &getContext();
-    s_hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, context);
+    s_hw = GetActiveHWSpecification(context);
     convertLayoutInfo.clear();
     // Explicit CopyToReg slices need no GEMM-anchored layout analysis.
     if (needsLayoutAnalysis && !hasLayoutAnchor) {
@@ -4885,7 +4896,9 @@ public:
       selectGemmAInputLayoutMethod(kernel, method);
     if (useShuffle)
       planWmmaLayoutConversions(kernel, /*contiguousOutputs=*/true);
-    s_info = needsLayoutAnalysis ? LowerInfoAnalysis::run(kernel) : &emptyInfo;
+    s_info = needsLayoutAnalysis
+                 ? LowerInfoAnalysis::run(kernel, s_hw->getKind(), s_hw->getVersion())
+                 : &emptyInfo;
     if (!s_info) {
       signalPassFailure();
       return;
@@ -5019,8 +5032,8 @@ public:
       selectGemmAInputLayoutMethod(kernel, method);
       planWmmaLayoutConversions(kernel, /*contiguousOutputs=*/true);
     }
-    auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, &getContext());
-    auto *layouts = LowerInfoAnalysis::run(kernel);
+    auto *hw = GetActiveHWSpecification(&getContext());
+    auto *layouts = LowerInfoAnalysis::run(kernel, hw->getKind(), hw->getVersion());
     if (!layouts) return signalPassFailure();
     adaptGemmReductionLayouts(kernel, *layouts);
     promoteGemmMatrixLoads(kernel, *layouts, *hw);
@@ -5976,7 +5989,7 @@ public:
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<WeftDialect, affine::AffineDialect, arith::ArithDialect,
         vector::VectorDialect, math::MathDialect, memref::MemRefDialect, gpu::GPUDialect,
-        ROCDL::ROCDLDialect>();
+        ROCDL::ROCDLDialect, NVVM::NVVMDialect>();
   }
   void runOnOperation() override {
     llvm::SaveAndRestore<bool> mode(emitTypedFragments, false);
@@ -6015,11 +6028,19 @@ public:
     if (unsupported) return signalPassFailure();
     SmallVector<WaveAnyOp> votes;
     kernel.walk([&](WaveAnyOp op) { votes.push_back(op); });
+    auto *activeHW = GetActiveHWSpecification(kernel.getContext());
     for (auto vote : votes) {
       OpBuilder b(vote);
-      Value bits = b.create<ROCDL::BallotOp>(vote.getLoc(), b.getI64Type(), vote.getPredicate());
-      Value zero = b.create<arith::ConstantIntOp>(vote.getLoc(), 0, 64);
-      Value any = b.create<arith::CmpIOp>(vote.getLoc(), arith::CmpIPredicate::ne, bits, zero);
+      Value any;
+      if (activeHW->getKind() == HW_KIND_NVIDIA) {
+        Value mask = b.create<arith::ConstantIntOp>(vote.getLoc(), -1, 32);
+        any = b.create<NVVM::VoteSyncOp>(vote.getLoc(), b.getI1Type(), mask,
+                                         vote.getPredicate(), NVVM::VoteSyncKind::any);
+      } else {
+        Value bits = b.create<ROCDL::BallotOp>(vote.getLoc(), b.getI64Type(), vote.getPredicate());
+        Value zero = b.create<arith::ConstantIntOp>(vote.getLoc(), 0, 64);
+        any = b.create<arith::CmpIOp>(vote.getLoc(), arith::CmpIPredicate::ne, bits, zero);
+      }
       vote.replaceAllUsesWith(any);
       vote.erase();
     }

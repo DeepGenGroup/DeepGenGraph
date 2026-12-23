@@ -62,7 +62,7 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
                               MemRefType source, const LowerInfo &info) {
   if (!source || source.getRank() != 2 || !source.hasStaticShape() ||
       source.getMemorySpaceAsInt() != 3 || !info.mmaInst ||
-      info.warp_threads != 64 ||
+      (info.warp_threads != 64 && info.warp_threads != 32) ||
       info.warpInstUnroll != coordXY_t{1, 1})
     return false;
   auto element = source.getElementType();
@@ -76,20 +76,24 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
       load.inShmLayout.get_warp_widths_total() != load.shape ||
       load.outRegLayout.get_warp_widths_total() != load.shape)
     return false;
+  if (flat_size(load.outRegLayout.warp_layout) != info.warp_threads ||
+      flat_size(load.inShmLayout.warp_layout) <= 0 ||
+      info.warp_threads % flat_size(load.inShmLayout.warp_layout) != 0)
+    return false;
   for (unsigned dim = 0; dim < 2; ++dim)
     if (source.getDimSize(dim) <= 0 || source.getDimSize(dim) % load.shape[dim] ||
         info.get_block_widths()[dim] <= 0 ||
         source.getDimSize(dim) % info.get_block_widths()[dim])
       return false;
-  // Compare lane ownership AND register order after repeating WMMA B to the
-  // matrix-read shape. This rejects ALT layouts with interleaved N registers.
+  // Compare lane ownership AND register order after repeating WMMA operand to
+  // the matrix-read shape. This rejects ALT layouts with interleaved registers.
   auto repeated = mma;
   repeated.warp_repeat[1] *= load.shape[1] / instructionShape[1];
   int64_t registers = flat_size(repeated.thread_creg * repeated.warp_repeat);
   if (registers != flat_size(load.outRegLayout.thread_creg *
                             load.outRegLayout.warp_repeat))
     return false;
-  for (int64_t lane = 0; lane < 64; ++lane)
+  for (int64_t lane = 0; lane < info.warp_threads; ++lane)
     for (int64_t reg = 0; reg < registers; ++reg)
       if (matrixLoadCoordinate(repeated, lane, reg) !=
           matrixLoadCoordinate(load.outRegLayout, lane, reg))
@@ -125,11 +129,14 @@ inline int64_t selectMatrixPacketRows(const WarpMatrtixCopyShmToRegInfo &inst,
                                      const HWSpecification &hw) {
   if (type.getNumElements() > (1 << 20)) return 0;
   int64_t packet = inst.inShmLayout.thread_creg[1];
+  int64_t warpSize = hw.getWarpsize();
+  int64_t activeLanes = flat_size(inst.inShmLayout.warp_layout);
   SmallVector<coordXY_t> logical;
   for (int64_t row = 0; row < type.getDimSize(0); row += inst.shape[0])
     for (int64_t col = 0; col < type.getDimSize(1); col += inst.shape[1])
-      for (int64_t lane = 0; lane < 64; ++lane) {
-        auto at = matrixLoadCoordinate(inst.inShmLayout, lane, 0) + coordXY_t{row, col};
+      for (int64_t lane = 0; lane < warpSize; ++lane) {
+        auto at = matrixLoadCoordinate(inst.inShmLayout, lane % activeLanes, 0) +
+                  coordXY_t{row, col};
         if (info.logicalTransform) {
           auto mapped = info.logicalTransform.compose({at[0], at[1]});
           at = {mapped[0], mapped[1]};
@@ -142,9 +149,9 @@ inline int64_t selectMatrixPacketRows(const WarpMatrtixCopyShmToRegInfo &inst,
     if (!io) return 0;
     auto map = io->getLogicalToPhysicalMap(type.getContext());
     unsigned worst = 0;
-    for (size_t start = 0; start < logical.size(); start += 64) {
+    for (size_t start = 0; start < logical.size(); start += warpSize) {
       SmallVector<int64_t> addresses;
-      for (auto at : ArrayRef(logical).slice(start, 64))
+      for (auto at : ArrayRef(logical).slice(start, warpSize))
         addresses.push_back(map.compose({at[0], at[1]})[0] * io->elementBytes);
       for (auto kind : {ShmAccessKind::Read, ShmAccessKind::Write}) {
         auto ways = io->getBankConflictWays(hw, addresses, kind);

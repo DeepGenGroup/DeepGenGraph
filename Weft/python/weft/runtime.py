@@ -25,11 +25,42 @@ def require_hip():
     return torch
 
 
+def require_cuda():
+    torch = _torch()
+    if torch.version.cuda is None or torch.version.hip is not None or not torch.cuda.is_available():
+        raise RuntimeError("Kernel launch requires CUDA PyTorch and an available NVIDIA GPU; "
+                           "use --stage llvm to compile without a GPU")
+    return torch
+
+
+def _is_cuda_runtime(torch):
+    version = getattr(torch, "version", None)
+    return (version is not None and getattr(version, "cuda", None) is not None
+            and getattr(version, "hip", None) is None)
+
+
+def require_gpu():
+    torch = _torch()
+    if _is_cuda_runtime(torch):
+        return require_cuda()
+    return require_hip()
+
+
 def hip_available():
     """Probe optional runtime dependencies without preventing CPU compilation."""
     try:
         require_hip()
         _HIP()
+    except (ImportError, OSError, RuntimeError) as exc:
+        return False, str(exc)
+    return True, None
+
+
+def cuda_available():
+    """Probe optional NVIDIA CUDA runtime dependencies without preventing CPU compilation."""
+    try:
+        require_cuda()
+        _CUDA()
     except (ImportError, OSError, RuntimeError) as exc:
         return False, str(exc)
     return True, None
@@ -68,7 +99,7 @@ class Launcher:
     @contextmanager
     def reuse_modules(cls, device):
         """Keep functions resident for a benchmark on the current device stream."""
-        torch = require_hip()
+        torch = require_gpu()
         with torch.cuda.device(device), ExitStack() as stack:
             stream = torch.cuda.current_stream()
             functions = {}
@@ -81,7 +112,18 @@ class Launcher:
                 stream.synchronize()
 
     @staticmethod
-    def _load_function(stack, path, kernel_name):
+    def _load_function(stack, path, kernel_name, *, use_cuda=False):
+        if use_cuda:
+            cuda = _CUDA()
+            module, function = ctypes.c_void_p(), ctypes.c_void_p()
+            cuda.module_load(ctypes.byref(module), str(path).encode())
+
+            def unload():
+                cuda.module_unload(module)
+
+            stack.callback(unload)
+            cuda.module_get_function(ctypes.byref(function), module, kernel_name.encode())
+            return cuda, function
         hip = _HIP()
         module, function = ctypes.c_void_p(), ctypes.c_void_p()
         hip.check(hip.lib.hipModuleLoad(ctypes.byref(module), str(path).encode()))
@@ -210,6 +252,59 @@ class _HIP:
             message = self.lib.hipGetErrorString(code)
             raise RuntimeError(f"HIP error {code}: {message.decode() if message else 'unknown'}")
 
+    def module_load(self, module_ptr, path_bytes):
+        self.check(self.lib.hipModuleLoad(module_ptr, path_bytes))
+
+    def module_get_function(self, func_ptr, module, name_bytes):
+        self.check(self.lib.hipModuleGetFunction(func_ptr, module, name_bytes))
+
+    def module_unload(self, module):
+        self.check(self.lib.hipModuleUnload(module))
+
+    def launch_kernel(self, function, grid, block, shared_mem_bytes, stream_ptr, params):
+        self.check(self.lib.hipModuleLaunchKernel(
+            function, *grid, *block, shared_mem_bytes, stream_ptr, params, None))
+
+
+class _CUDA:
+    def __init__(self):
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        pointer = ctypes.c_void_p
+        signatures = {
+            "cuInit": [ctypes.c_uint],
+            "cuModuleLoad": [ctypes.POINTER(pointer), ctypes.c_char_p],
+            "cuModuleGetFunction": [ctypes.POINTER(pointer), pointer, ctypes.c_char_p],
+            "cuModuleUnload": [pointer],
+            "cuLaunchKernel": [pointer, *([ctypes.c_uint] * 7), pointer,
+                               ctypes.POINTER(pointer), ctypes.POINTER(pointer)],
+            "cuGetErrorString": [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)],
+        }
+        for name, signature in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes = signature
+            function.restype = ctypes.c_int
+        self.check(self.lib.cuInit(0))
+
+    def check(self, code):
+        if code:
+            msg = ctypes.c_char_p()
+            self.lib.cuGetErrorString(code, ctypes.byref(msg))
+            text = msg.value.decode() if msg.value else "unknown"
+            raise RuntimeError(f"CUDA driver error {code}: {text}")
+
+    def module_load(self, module_ptr, path_bytes):
+        self.check(self.lib.cuModuleLoad(module_ptr, path_bytes))
+
+    def module_get_function(self, func_ptr, module, name_bytes):
+        self.check(self.lib.cuModuleGetFunction(func_ptr, module, name_bytes))
+
+    def module_unload(self, module):
+        self.check(self.lib.cuModuleUnload(module))
+
+    def launch_kernel(self, function, grid, block, shared_mem_bytes, stream_ptr, params):
+        self.check(self.lib.cuLaunchKernel(
+            function, *grid, *block, shared_mem_bytes, stream_ptr, params, None))
+
 
 def _dimensions(value, name):
     value = tuple(value)
@@ -231,7 +326,8 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
     path = Path(hsaco_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
-    torch = require_hip()
+    torch = require_gpu()
+    use_cuda = _is_cuda_runtime(torch)
     args = tuple(kernel_args)  # retains the tensors, not just their device pointers
     tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
     if any(not tensor.is_cuda for tensor in tensors):
@@ -256,25 +352,33 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
             _, _, stack, functions = session
             key = (path, kernel_name)
             if key not in functions:
-                functions[key] = Launcher._load_function(stack, path, kernel_name)
-            hip, function = functions[key]
+                functions[key] = Launcher._load_function(stack, path, kernel_name, use_cuda=use_cuda)
+            backend, function = functions[key]
         else:
-            hip, function = Launcher._load_function(local, path, kernel_name)
+            backend, function = Launcher._load_function(local, path, kernel_name, use_cuda=use_cuda)
             local.callback(stream.synchronize)
         alive = True
         try:
             def launch():
                 if not alive:
-                    raise RuntimeError("Cannot launch an unloaded HIP module")
+                    raise RuntimeError("Cannot launch an unloaded GPU module")
                 # Restore the module's device even if the caller changed it.
                 with torch.cuda.device(device):
-                    hip.check(hip.lib.hipModuleLaunchKernel(
-                        function, *grid, *block, shared_mem_bytes,
-                        ctypes.c_void_p(stream.cuda_stream), params, None))
+                    if use_cuda:
+                        backend.launch_kernel(
+                            function, grid, block, shared_mem_bytes,
+                            ctypes.c_void_p(stream.cuda_stream), params)
+                    else:
+                        backend.check(backend.lib.hipModuleLaunchKernel(
+                            function, *grid, *block, shared_mem_bytes,
+                            ctypes.c_void_p(stream.cuda_stream), params, None))
 
             yield launch
         finally:
             alive = False
+
+
+loaded_cubin = loaded_hsaco
 
 
 def build_attention_args(q, k, v, out):
@@ -305,7 +409,7 @@ def benchmark_attention(baseline_fn, kernel_fn, warmup=10, repeat=50):
     """Alternate paired GPU-event measurements on the current PyTorch stream."""
     if type(warmup) is not int or type(repeat) is not int or warmup < 0 or repeat <= 0:
         raise ValueError("warmup must be nonnegative and repeat must be positive")
-    torch = require_hip()
+    torch = require_gpu()
     stream = torch.cuda.current_stream()
     functions = {"baseline": baseline_fn, "kernel": kernel_fn}
     times = {name: [] for name in functions}

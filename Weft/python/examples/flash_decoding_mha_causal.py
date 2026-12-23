@@ -246,7 +246,7 @@ def run(argv=None):
     if args.stage == "compile":
         split, merge = build("llvm")
         print(f"{params}, initial_kv_len={cache_len}, decode_steps={args.decode_steps}")
-        print(f"split LLVM IR={split.llvm_ir}\nmerge LLVM IR={merge.llvm_ir}")
+        print(f"split LLVM IR= {split.llvm_ir}\nmerge LLVM IR= {merge.llvm_ir}")
         return split.llvm_ir, merge.llvm_ir
 
     import os

@@ -1,6 +1,8 @@
 // Joint shared-memory execution planning: DMA issue times, logical buffer
 // lifetimes, ping-pong slots and physical pool placement, before IR mutation.
 #include "Analysis/SharedMemoryPlan.h"
+#include "Analysis/HardwareSpecification.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/LowerInfo.h"
 #include "Analysis/ScheduleAttrs.h"
@@ -172,10 +174,15 @@ static bool containedRead(ReadMatrixFromShmOp read, Block *scope, Span slice,
                           memref::AllocOp pool, unsigned threads) {
   auto s = extent(read.getSrc(), pool);
   auto t = cast<MemRefType>(read.getSrc().getType());
+  StringRef intrinsic = read.getIntrinsicName();
+  bool isHcu = intrinsic == "llvm.hcu.ds.read.m32x16.b16" &&
+               read.getResult().getType() ==
+                   VectorType::get({4}, IntegerType::get(read.getContext(), 32));
+  bool isNv = intrinsic.starts_with("nvvm.ldmatrix.m8n8.") &&
+              read.getResult().getType() ==
+                  VectorType::get({read.getAlt()}, IntegerType::get(read.getContext(), 32));
   if (!s || s->begin < slice.begin || s->begin + s->size > slice.begin + slice.size ||
-      t.getRank() != 1 || read.getIndices().size() != 1 ||
-      read.getIntrinsicName() != "llvm.hcu.ds.read.m32x16.b16" ||
-      read.getResult().getType() != VectorType::get({4}, IntegerType::get(read.getContext(), 32)))
+      t.getRank() != 1 || read.getIndices().size() != 1 || (!isHcu && !isNv))
     return false;
   SmallVector<Loop> loops;
   uint64_t count = threads;
@@ -220,8 +227,9 @@ static bool direct(AsyncCopyGmToShmOp issue, memref::AllocOp pool,
   // shared-memory planner. Audit their actual complete-wave footprint instead
   // of relying on the removed late 16B -> 8B LLVM rewrite.
   int64_t bytes = width ? width.getInt() : 0;
+  int64_t warpSize = GetActiveHWSpecification(issue.getContext())->getWarpsize();
   if (auto copying = issue->getAttrOfType<IntegerAttr>("weft.copy_threads")) {
-    if (copying.getInt() <= 0 || copying.getInt() > threads || copying.getInt() % 64) return false;
+    if (copying.getInt() <= 0 || copying.getInt() > threads || copying.getInt() % warpSize) return false;
     threads = copying.getInt();
   }
   return s && src.getMemorySpaceAsInt() == 1 &&
@@ -507,7 +515,7 @@ static bool collectCrossIteration(func::FuncOp kernel, Operation *loop,
     // ROCDL ballot lacks MemoryEffectsOpInterface in this MLIR version. It
     // touches no memory; DMA may cross it without moving the vote itself or
     // changing its participating lanes. Conditional collectives stay rejected.
-    if (isa<ROCDL::BallotOp>(op) && op->getBlock() == body) return;
+    if (isa<ROCDL::BallotOp, NVVM::VoteSyncOp>(op) && op->getBlock() == body) return;
     if (barrier(op)) return;
     if (auto copy = dyn_cast<AsyncCopyGmToShmOp>(op)) {
       auto *allocation = origin(copy.getDst()).getDefiningOp();
@@ -770,9 +778,10 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel, bool doubleBuffe
   const auto originalLifetimes = execution.lifetimes;
   auto baseline = planShmReuse(execution.lifetimes);
   execution.storage = baseline;
+  int64_t warpSize = GetActiveHWSpecification(kernel.getContext())->getWarpsize();
   auto threads = kernel->getAttrOfType<IntegerAttr>("thread_num");
-  if (doubleBuffer && threads && threads.getInt() >= 64 && threads.getInt() <= 1024 &&
-      threads.getInt() % 64 == 0 && llvm::hasSingleElement(kernel.getBody())) {
+  if (doubleBuffer && threads && threads.getInt() >= warpSize && threads.getInt() <= 1024 &&
+      threads.getInt() % warpSize == 0 && llvm::hasSingleElement(kernel.getBody())) {
     llvm::SetVector<Block *> blocks;
     kernel.walk([&](WaitBufferReadyOp wait) { blocks.insert(wait->getBlock()); });
     for (Block *block : blocks) {
@@ -830,7 +839,7 @@ SharedMemoryPlan planSharedMemoryExecution(func::FuncOp kernel, bool doubleBuffe
   execution.materializePool = threads && execution.storage.placements.size() >= 2 &&
                               execution.storage.pooledBytes < execution.storage.originalBytes;
   if (crossIteration && execution.materializePool && !kernel->hasAttr(crossMarker) &&
-      threads.getInt() >= 64 && threads.getInt() <= 1024 && threads.getInt() % 64 == 0) {
+      threads.getInt() >= warpSize && threads.getInt() <= 1024 && threads.getInt() % warpSize == 0) {
     SmallVector<Operation *> loops;
     kernel.walk([&](Operation *op) {
       if (pipeline::isOuterPipelineLoop(op)) loops.push_back(op);

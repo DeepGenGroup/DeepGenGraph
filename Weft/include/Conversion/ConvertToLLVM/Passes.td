@@ -11,7 +11,8 @@ def ThreadLevelIRLegalize: Pass<"thread-ir-legalize", "::mlir::ModuleOp"> {
   let constructor = "mlir::weft::createThreadLevelIRLegalizePass()";
 
   let dependentDialects = [
-    "mlir::weft::WeftDialect"
+    "mlir::weft::WeftDialect",
+    "mlir::NVVM::NVVMDialect"
   ];
 }
 

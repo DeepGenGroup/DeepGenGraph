@@ -210,8 +210,8 @@ void SoftmaxRebaseRequiredOp::getEffects(
 }
 
 LogicalResult WaveAnyOp::verify() {
-  if (getWaveSize() != 64)
-    return emitOpError("wave_any currently requires wave-size=64");
+  if (getWaveSize() != 32 && getWaveSize() != 64)
+    return emitOpError("wave_any requires wave-size 32 or 64");
   return success();
 }
 

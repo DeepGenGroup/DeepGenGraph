@@ -19,8 +19,7 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
   if (!src.hasStaticShape() || !dst.hasStaticShape())
     return 0;
   unsigned bits = src.getElementTypeBitWidth();
-  auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000,
-                                       op.getContext());
+  auto *hw = GetActiveHWSpecification(op.getContext());
   if (bits != 8 && bits != 16 && bits != 32)
     return 0;
   SmallVector<int64_t> srcStrides, dstStrides;

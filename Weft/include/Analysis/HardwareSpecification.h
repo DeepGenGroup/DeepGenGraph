@@ -334,8 +334,8 @@ public:
             warpSize = 64;
         }
     }
-    inline const std::string getKind() {return hwKind;}
-    inline const std::string getVersion() {return hwVersion;}
+    inline const std::string &getKind() const {return hwKind;}
+    inline const std::string &getVersion() const {return hwVersion;}
     inline int getWarpsize() const {return warpSize;}
     // Empty for targets without a modeled LLVM processor. Never infer an ISA
     // instruction solely from the wave size or the device family.
@@ -357,5 +357,10 @@ private:
 };
 
 HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mlir::MLIRContext* ctx);
+
+void setActiveHWTarget(std::string hwKind, std::string version);
+const std::string &getActiveHWKind();
+const std::string &getActiveHWVersion();
+HWSpecification* GetActiveHWSpecification(mlir::MLIRContext* ctx);
 
 #endif

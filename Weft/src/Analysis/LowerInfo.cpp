@@ -742,11 +742,13 @@ MMAInstInfo* LowerInfoAnalysis::selectGemmInst(LowerInfoAnalysis::GemmProblem pr
   for(auto& inst : hw->gemmInfo.validInsts){
     // 如果 inst 的 mnk在其中最大，且mnk小于 bm bn bk, 且dtype符合 problem的elementType, 则选择该inst
     if(inst.desc_c.elementType == cTy && inst.desc_a.elementType == aTy && inst.desc_b.elementType == bTy){
-      if(inst.m <= problem.bm && inst.n <= problem.bn && inst.k <= problem.bk 
-        && inst.m * inst.n > max_m * max_n
+      if(inst.m <= problem.bm && inst.n <= problem.bn && inst.k <= problem.bk &&
+        (inst.m * inst.n > max_m * max_n ||
+         (inst.m * inst.n == max_m * max_n && inst.k > max_k))
       ){
         max_m = inst.m;
         max_n = inst.n;
+        max_k = inst.k;
         ret = &inst;
       }
     }
@@ -764,17 +766,52 @@ bool LowerInfoAnalysis::getDirectGemmBlockLayout(
   auto kernel = anchor->getParentOfType<func::FuncOp>();
   if (kernel && kernel->hasAttr("weft.block_warps")) {
     auto layout = kernel->getAttrOfType<DenseI64ArrayAttr>("weft.block_warps");
-    if (hw->getKind() != HW_KIND_DCU || !layout || layout.size() != 2 ||
+    if (!layout || layout.size() != 2 ||
         layout[0] <= 0 || layout[1] <= 0 ||
-        thread_num % hw->getWarpsize() != 0 ||
-        layout[0] * layout[1] != thread_num / hw->getWarpsize()) {
-      anchor->emitError("weft.block_warps must match the DCU block wave count");
+        thread_num % hw->getWarpsize() != 0) {
+      anchor->emitError("weft.block_warps must be positive and divide thread_num by warp size");
       return false;
     }
-    block_layout = {layout[0], layout[1]};
-    return true;
+    int64_t expectedWarps = static_cast<int64_t>(thread_num / hw->getWarpsize());
+    if (layout[0] * layout[1] == expectedWarps) {
+      block_layout = {layout[0], layout[1]};
+      return true;
+    }
+    // Portable wave64-authored kernels (e.g. block=256, block_warps=(4,1))
+    // specify half as many warps on wave32 targets. Scale along M when M
+    // accommodates the extra warps (keeping N=1 for warp-local softmax),
+    // otherwise scale along N.
+    if (hw->getKind() == HW_KIND_NVIDIA && hw->getWarpsize() == 32 &&
+        layout[0] * layout[1] * 2 == expectedWarps) {
+      int64_t mWarps = layout[0] * 2;
+      int64_t nWarps = layout[1];
+      if (auto gemm = dyn_cast<GemmOp>(anchor)) {
+        auto problem = getGemmProblem(gemm);
+        if (auto *mma = selectGemmInst(problem, hw)) {
+          if (problem.bm % (mWarps * mma->m) != 0 &&
+              problem.bn % (layout[1] * 2 * mma->n) == 0) {
+            mWarps = layout[0];
+            nWarps = layout[1] * 2;
+          }
+        }
+      }
+      block_layout = {mWarps, nWarps};
+      return true;
+    }
+    anchor->emitError("weft.block_warps must match the block warp count");
+    return false;
   }
   if(hw->getKind() == HW_KIND_NVIDIA){
+    if (hw->getVersion() == HW_VERSION_NV_A100) {
+      int warp_num = thread_num / hw->getWarpsize();
+      auto [y, x] = squareFactor(warp_num);
+      if (warp_num <= 0 || y <= 0 || x <= 0) {
+        LLVM_OUT_MSG("warp_num layout err");
+        return false;
+      }
+      block_layout = {y, x};
+      return true;
+    }
     int warpgroup_num = thread_num / 128;
     auto [y, x] = squareFactor(warpgroup_num);
     if (warpgroup_num <= 0 || y <= 0 || x <= 0) {
@@ -827,7 +864,7 @@ LowerInfo LowerInfoAnalysis::makeDirectGemmCInfo(OpBuilder b, const GemmProblem 
   info.block_layout_order = {0, 1};
   info.reuseable = {BufferAxisReuse::Hold, BufferAxisReuse::Hold};  // C矩阵必须完整持有全部结果，不得覆盖
   info.calculateAttr = {BufferAxisCalcuateAttr::Normal, BufferAxisCalcuateAttr::Normal};  // C矩阵的两个轴的计算属性
-  if(hw->getKind() == HW_KIND_NVIDIA){
+  if(hw->getKind() == HW_KIND_NVIDIA && hw->getVersion() != HW_VERSION_NV_A100){
     info.buffer = problem.C;
     info.thread_bound = thread_num;
     info.base_layout.thread_creg = {1, 32 / static_cast<int64_t>(problem.inElemBitWidth)};
@@ -836,7 +873,7 @@ LowerInfo LowerInfoAnalysis::makeDirectGemmCInfo(OpBuilder b, const GemmProblem 
     info.block_repeat = {problem.bm / info.get_block_widths()[0],
                          problem.bn / info.get_block_widths()[1]};
   }
-  else if(hw->getKind() == HW_KIND_DCU){
+  else {
     info.buffer = problem.C;
     info.thread_bound = thread_num;
     info.base_layout = mma->desc_c;
@@ -869,7 +906,7 @@ LowerInfo LowerInfoAnalysis::makeRelyGemmCInfo(OpBuilder b, const GemmProblem &p
   info.calculateAttr = {BufferAxisCalcuateAttr::Normal, BufferAxisCalcuateAttr::Normal};  // C矩阵的两个轴的计算属性
   info.block_layout = block_layout;
   info.block_layout_order = source_info.block_layout_order;
-  if (hw->getKind() == HW_KIND_DCU) {
+  if (hw->getKind() == HW_KIND_DCU || hw->getVersion() == HW_VERSION_NV_A100) {
     info.base_layout = mma->desc_c;
   } else {
     info.base_layout.thread_creg = {1, 32 / static_cast<int64_t>(problem.inElemBitWidth)};
@@ -893,7 +930,7 @@ void LowerInfoAnalysis::applyDirectGemmAInfo(LowerInfo &info, const GemmProblem 
   info.mmaInst = mma;
   info.reuseable = {BufferAxisReuse::CanReuse, BufferAxisReuse::CanReuse};  // A buffer理论上只需要放得下单个frag即可。每次for循环现从shm 拷贝
   info.calculateAttr = {BufferAxisCalcuateAttr::Normal, BufferAxisCalcuateAttr::UnknownReduce};  // A矩阵的k轴会reduce
-  if(hw->getKind() == HW_KIND_NVIDIA){
+  if(hw->getKind() == HW_KIND_NVIDIA && hw->getVersion() != HW_VERSION_NV_A100){
     auto blockLayout = info.get_block_layout();
     info.base_layout.thread_creg[1] = 32 / static_cast<int64_t>(problem.inElemBitWidth);
     info.base_layout.warp_repeat[1] =
@@ -902,7 +939,7 @@ void LowerInfoAnalysis::applyDirectGemmAInfo(LowerInfo &info, const GemmProblem 
     info.block_repeat = {problem.bm / info.get_block_widths()[0],
                          problem.bk / info.get_block_widths()[1]};
   }
-  else if(hw->getKind() == HW_KIND_DCU){
+  else {
     auto blockLayout = info.get_block_layout();
     info.base_layout = mma->desc_a;
     info.block_layout = {blockLayout[0], 1};
@@ -937,7 +974,7 @@ void LowerInfoAnalysis::applyGemmBInfo(LowerInfo &info, const GemmProblem &probl
   info.mmaInst = mma;
   info.reuseable = {BufferAxisReuse::CanReuse, BufferAxisReuse::CanReuse};  // B buffer理论上只需要放得下单个frag即可。每次for循环现从shm 拷贝
   info.calculateAttr = {BufferAxisCalcuateAttr::UnknownReduce, BufferAxisCalcuateAttr::Normal};  // B的k轴要reduce
-  if(hw->getKind() == HW_KIND_NVIDIA){
+  if(hw->getKind() == HW_KIND_NVIDIA && hw->getVersion() != HW_VERSION_NV_A100){
     auto blockLayout = info.get_block_layout();
     info.base_layout.thread_creg[0] = 1;
     info.base_layout.warp_repeat[0] = mma->k / info.get_warp_widths()[0];
@@ -945,7 +982,7 @@ void LowerInfoAnalysis::applyGemmBInfo(LowerInfo &info, const GemmProblem &probl
     info.block_repeat = {problem.bk / info.get_block_widths()[0],
                          problem.bn / info.get_block_widths()[1]};
   }
-  else if(hw->getKind() == HW_KIND_DCU) {
+  else {
     auto blockLayout = info.get_block_layout();
     info.base_layout = mma->desc_b;
     info.block_layout = {1, blockLayout[1]};

@@ -121,6 +121,10 @@ const DMATransferInfo *DataCopyInfo::getDMATransfer(unsigned bytesPerLane) const
 llvm::StringRef HWSpecification::getLLVMArch() const {
     if (hwKind == HW_KIND_DCU && hwVersion == HW_VERSION_DCU_BW1000)
         return "gfx936";
+    if (hwKind == HW_KIND_NVIDIA && hwVersion == HW_VERSION_NV_A100)
+        return "sm_80";
+    if (hwKind == HW_KIND_NVIDIA && hwVersion == HW_VERSION_NV_H100)
+        return "sm_90";
     return {};
 }
 
@@ -153,10 +157,24 @@ bool HWSpecification::supportsMMA(int m, int n, int k, mlir::weft::WeftDType inp
 
 std::optional<BankConflictPhases> HWSpecification::getBankConflictPhases(
     unsigned bytesPerLane, ShmAccessKind kind) const {
+    if (bytesPerLane != 4 && bytesPerLane != 8 && bytesPerLane != 16)
+        return std::nullopt;
+    if (hwKind == HW_KIND_NVIDIA &&
+        (hwVersion == HW_VERSION_NV_A100 || hwVersion == HW_VERSION_NV_H100)) {
+        // NVIDIA 32-lane warp, 32 x 4B shared memory banks (128B per transaction).
+        BankConflictPhases phases;
+        unsigned lanesPerPhase = 128 / bytesPerLane;
+        for (unsigned start = 0; start < 32; start += lanesPerPhase) {
+            std::vector<unsigned> lanes;
+            for (unsigned i = 0; i < lanesPerPhase; ++i)
+                lanes.push_back(start + i);
+            phases.push_back(std::move(lanes));
+        }
+        return phases;
+    }
     // BW1000's existing 32-bank wave64 address model. Do not extrapolate this
     // table to other targets, DMA, read2's combined width, or matrix loads.
-    if (hwKind != HW_KIND_DCU || hwVersion != HW_VERSION_DCU_BW1000 ||
-        (bytesPerLane != 4 && bytesPerLane != 8 && bytesPerLane != 16))
+    if (hwKind != HW_KIND_DCU || hwVersion != HW_VERSION_DCU_BW1000)
         return std::nullopt;
     BankConflictPhases phases;
     if (bytesPerLane == 16 && kind == ShmAccessKind::Read) {
@@ -182,6 +200,34 @@ std::optional<BankConflictPhases> HWSpecification::getBankConflictPhases(
     return phases;
 }
 
+namespace {
+std::string &activeHWKindStorage() {
+    static std::string kind = HW_KIND_DCU;
+    return kind;
+}
+std::string &activeHWVersionStorage() {
+    static std::string version = HW_VERSION_DCU_BW1000;
+    return version;
+}
+} // namespace
+
+void setActiveHWTarget(std::string hwKind, std::string version) {
+    activeHWKindStorage() = std::move(hwKind);
+    activeHWVersionStorage() = std::move(version);
+}
+
+const std::string &getActiveHWKind() {
+    return activeHWKindStorage();
+}
+
+const std::string &getActiveHWVersion() {
+    return activeHWVersionStorage();
+}
+
+HWSpecification* GetActiveHWSpecification(mlir::MLIRContext* ctx) {
+    return GetHWSpecification(getActiveHWKind(), getActiveHWVersion(), ctx);
+}
+
 HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mlir::MLIRContext* ctx){
     using mlir::weft::weftMs;
     // Capabilities are target-specific; the first queried target must not win
@@ -204,6 +250,177 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
             s->syncGranularity.innerBlockLevelSync = true;
             s->syncGranularity.innerWarpgroupSync = false;
             s->syncGranularity.innerWarpLevelSync = true;
+
+            // Ampere cp.async.shared.global supports 4, 8, and 16 byte per-thread transfers.
+            s->dataCopyInfo.supportAsyncCopy = true;
+            s->dataCopyInfo.dmaTransfers = {{4, 4, 4}, {8, 8, 8}, {16, 16, 16}};
+            s->dataCopyInfo.asyncCopyAlignBytesNonSwizzle = 4;
+            s->dataCopyInfo.asyncCopyAlignBytesWithSwizzle = 16;
+
+            s->gemmInfo.isAsync = false;
+
+            // Ampere mma.sync.aligned.m16n8k{16,8}.row.col.<cTy>.<abTy>.<abTy>.<cTy>
+            // PTX ISA fragment layouts (groupID = laneId / 4, tidInGroup = laneId % 4):
+            //   A (16xK, row-major): warp_layout={8,4} order={1,0}, creg={1,2} order={1,0},
+            //                        warp_repeat={2, K/8} order={0,1}
+            //   B (Kx8, col-major):  warp_layout={4,8} order={0,1}, creg={2,1} order={0,1},
+            //                        warp_repeat={K/8, 1} order={0,1}
+            //   C (16x8, row-major): warp_layout={8,4} order={1,0}, creg={1,2} order={1,0},
+            //                        warp_repeat={2, 1} order={0,1}
+            auto get_nv_mma_inst = [](int m, int n, int k,
+                                      mlir::weft::WeftDType abTy,
+                                      mlir::weft::WeftDType cTy) -> MMAInstInfo {
+                MMAInstInfo info{};
+                info.m = m;
+                info.n = n;
+                info.k = k;
+                llvm::raw_string_ostream ss(info.asm_str);
+                ss << "nvvm.mma.sync.m" << m << "n" << n << "k" << k
+                   << ".row.col." << mlir::weft::WeftDTypeToString(cTy)
+                   << "." << mlir::weft::WeftDTypeToString(abTy)
+                   << "." << mlir::weft::WeftDTypeToString(abTy)
+                   << "." << mlir::weft::WeftDTypeToString(cTy);
+                info.constraints = "nvvm.mma.sync";
+
+                LinearLayout2DDesc &_a = info.desc_a;
+                LinearLayout2DDesc &_b = info.desc_b;
+                LinearLayout2DDesc &_c = info.desc_c;
+                for (auto *desc : {&_a, &_b, &_c}) {
+                    desc->memspace = weftMs::Local;
+                    desc->wg_layout = {1, 1};
+                    desc->wg_layout_order = {0, 1};
+                }
+                _a.elementType = abTy;
+                _b.elementType = abTy;
+                _c.elementType = cTy;
+
+                // A: [16, k]
+                _a.warp_layout = {8, 4};
+                _a.warp_layout_order = {1, 0};
+                _a.thread_creg = {1, 2};
+                _a.thread_creg_order = {1, 0};
+                _a.warp_repeat = {m / 8, k / 8};
+                _a.warp_repeat_order = {0, 1};
+
+                // B: [k, 8]
+                _b.warp_layout = {4, 8};
+                _b.warp_layout_order = {0, 1};
+                _b.thread_creg = {2, 1};
+                _b.thread_creg_order = {0, 1};
+                _b.warp_repeat = {k / 8, n / 8};
+                _b.warp_repeat_order = {0, 1};
+
+                // C/D: [16, 8]
+                _c.warp_layout = {8, 4};
+                _c.warp_layout_order = {1, 0};
+                _c.thread_creg = {1, 2};
+                _c.thread_creg_order = {1, 0};
+                _c.warp_repeat = {m / 8, n / 8};
+                _c.warp_repeat_order = {0, 1};
+                return info;
+            };
+
+            // Prefer m16n8k16 over m16n8k8 when K >= 16.
+            s->gemmInfo.validInsts.push_back(get_nv_mma_inst(
+                16, 8, 16, mlir::weft::WeftDType::f16, mlir::weft::WeftDType::f32));
+            s->gemmInfo.validInsts.push_back(get_nv_mma_inst(
+                16, 8, 8, mlir::weft::WeftDType::f16, mlir::weft::WeftDType::f32));
+            s->gemmInfo.validInsts.push_back(get_nv_mma_inst(
+                16, 8, 16, mlir::weft::WeftDType::f16, mlir::weft::WeftDType::f16));
+
+            // --------- NVIDIA ldmatrix.sync.aligned.m8n8.x{4,2}[.trans].shared.b16
+            // 1. ldmatrix.m8n8.x4.trans.b16: row-major [K=16, N=16] in SMEM -> 2x m16n8k16 B fragments
+            {
+                WarpMatrtixCopyShmToRegInfo ldmatrix_x4_trans{mlir::weft::WeftDType::f16};
+                ldmatrix_x4_trans.shape = {16, 16};
+                ldmatrix_x4_trans.m = 8;
+                ldmatrix_x4_trans.n = 8;
+                ldmatrix_x4_trans.alt = 4; // num = 4
+                ldmatrix_x4_trans.transpose = true;
+                ldmatrix_x4_trans.inShmLayout.warp_layout = {16, 2};
+                ldmatrix_x4_trans.inShmLayout.warp_layout_order = {0, 1};
+                ldmatrix_x4_trans.inShmLayout.thread_creg = {1, 8};
+                ldmatrix_x4_trans.inShmLayout.thread_creg_order = {1, 0};
+                ldmatrix_x4_trans.inShmLayout.warp_repeat = {1, 1};
+                ldmatrix_x4_trans.inShmLayout.warp_repeat_order = {0, 1};
+
+                ldmatrix_x4_trans.outRegLayout.warp_layout = {4, 8};
+                ldmatrix_x4_trans.outRegLayout.warp_layout_order = {0, 1};
+                ldmatrix_x4_trans.outRegLayout.thread_creg = {2, 1};
+                ldmatrix_x4_trans.outRegLayout.thread_creg_order = {0, 1};
+                ldmatrix_x4_trans.outRegLayout.warp_repeat = {2, 2};
+                ldmatrix_x4_trans.outRegLayout.warp_repeat_order = {0, 1};
+                s->matrixLoadInsts.push_back(ldmatrix_x4_trans);
+            }
+            // 2. ldmatrix.m8n8.x2.trans.b16: row-major [K=16, N=8] in SMEM -> 1x m16n8k16 B fragment
+            {
+                WarpMatrtixCopyShmToRegInfo ldmatrix_x2_trans{mlir::weft::WeftDType::f16};
+                ldmatrix_x2_trans.shape = {16, 8};
+                ldmatrix_x2_trans.m = 8;
+                ldmatrix_x2_trans.n = 8;
+                ldmatrix_x2_trans.alt = 2; // num = 2
+                ldmatrix_x2_trans.transpose = true;
+                ldmatrix_x2_trans.inShmLayout.warp_layout = {16, 1};
+                ldmatrix_x2_trans.inShmLayout.warp_layout_order = {0, 1};
+                ldmatrix_x2_trans.inShmLayout.thread_creg = {1, 8};
+                ldmatrix_x2_trans.inShmLayout.thread_creg_order = {1, 0};
+                ldmatrix_x2_trans.inShmLayout.warp_repeat = {1, 1};
+                ldmatrix_x2_trans.inShmLayout.warp_repeat_order = {0, 1};
+
+                ldmatrix_x2_trans.outRegLayout.warp_layout = {4, 8};
+                ldmatrix_x2_trans.outRegLayout.warp_layout_order = {0, 1};
+                ldmatrix_x2_trans.outRegLayout.thread_creg = {2, 1};
+                ldmatrix_x2_trans.outRegLayout.thread_creg_order = {0, 1};
+                ldmatrix_x2_trans.outRegLayout.warp_repeat = {2, 1};
+                ldmatrix_x2_trans.outRegLayout.warp_repeat_order = {0, 1};
+                s->matrixLoadInsts.push_back(ldmatrix_x2_trans);
+            }
+            // 3. ldmatrix.m8n8.x4.b16: row-major [M=16, K=16] in SMEM -> 1x m16n8k16 A fragment
+            {
+                WarpMatrtixCopyShmToRegInfo ldmatrix_x4{mlir::weft::WeftDType::f16};
+                ldmatrix_x4.shape = {16, 16};
+                ldmatrix_x4.m = 8;
+                ldmatrix_x4.n = 8;
+                ldmatrix_x4.alt = 4; // num = 4
+                ldmatrix_x4.transpose = false;
+                ldmatrix_x4.inShmLayout.warp_layout = {16, 2};
+                ldmatrix_x4.inShmLayout.warp_layout_order = {0, 1};
+                ldmatrix_x4.inShmLayout.thread_creg = {1, 8};
+                ldmatrix_x4.inShmLayout.thread_creg_order = {1, 0};
+                ldmatrix_x4.inShmLayout.warp_repeat = {1, 1};
+                ldmatrix_x4.inShmLayout.warp_repeat_order = {0, 1};
+
+                ldmatrix_x4.outRegLayout.warp_layout = {8, 4};
+                ldmatrix_x4.outRegLayout.warp_layout_order = {1, 0};
+                ldmatrix_x4.outRegLayout.thread_creg = {1, 2};
+                ldmatrix_x4.outRegLayout.thread_creg_order = {1, 0};
+                ldmatrix_x4.outRegLayout.warp_repeat = {2, 2};
+                ldmatrix_x4.outRegLayout.warp_repeat_order = {0, 1};
+                s->matrixLoadInsts.push_back(ldmatrix_x4);
+            }
+            // 4. ldmatrix.m8n8.x2.b16: col-major [K=16, N=8] (dim0 contiguous) -> 1x m16n8k16 B fragment
+            {
+                WarpMatrtixCopyShmToRegInfo ldmatrix_x2_col{mlir::weft::WeftDType::f16};
+                ldmatrix_x2_col.shape = {16, 8};
+                ldmatrix_x2_col.m = 8;
+                ldmatrix_x2_col.n = 8;
+                ldmatrix_x2_col.alt = 2; // num = 2
+                ldmatrix_x2_col.transpose = false;
+                ldmatrix_x2_col.inShmLayout.warp_layout = {2, 8};
+                ldmatrix_x2_col.inShmLayout.warp_layout_order = {1, 0};
+                ldmatrix_x2_col.inShmLayout.thread_creg = {8, 1};
+                ldmatrix_x2_col.inShmLayout.thread_creg_order = {0, 1};
+                ldmatrix_x2_col.inShmLayout.warp_repeat = {1, 1};
+                ldmatrix_x2_col.inShmLayout.warp_repeat_order = {0, 1};
+
+                ldmatrix_x2_col.outRegLayout.warp_layout = {4, 8};
+                ldmatrix_x2_col.outRegLayout.warp_layout_order = {0, 1};
+                ldmatrix_x2_col.outRegLayout.thread_creg = {2, 1};
+                ldmatrix_x2_col.outRegLayout.thread_creg_order = {0, 1};
+                ldmatrix_x2_col.outRegLayout.warp_repeat = {2, 1};
+                ldmatrix_x2_col.outRegLayout.warp_repeat_order = {0, 1};
+                s->matrixLoadInsts.push_back(ldmatrix_x2_col);
+            }
         }
     }
     else if(hwKind == HW_KIND_DCU){

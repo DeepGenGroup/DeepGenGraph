@@ -99,7 +99,8 @@ llvm::StringRef ReadMatrixFromShmOp::getIntrinsicName() {
     int64_t alt;
     const char *name;
   };
-  // Exact fixed-shape HCUDsReadMatrixIntrinsic entries in IntrinsicsHCU.log.
+  // Exact fixed-shape HCUDsReadMatrixIntrinsic entries in IntrinsicsHCU.log
+  // and NVIDIA Ampere ldmatrix.m8n8.x{1,2,4}[.trans].b16 instructions.
   static constexpr Instruction instructions[] = {
       {32,64,4,false,0,"llvm.hcu.ds.read.m32x64.b4"},
       {32,32,8,false,0,"llvm.hcu.ds.read.m32x32.b8"},
@@ -110,7 +111,13 @@ llvm::StringRef ReadMatrixFromShmOp::getIntrinsicName() {
       {64,16,8,false,4,"llvm.hcu.ds.read.m64x16.b8.alt4"},
       {16,16,32,false,0,"llvm.hcu.ds.read.m16x16.b32"},
       {16,16,32,true,0,"llvm.hcu.ds.read.mt16x16.b32"},
-      {16,32,16,true,2,"llvm.hcu.ds.read.mt16x32.b16.alt2"}};
+      {16,32,16,true,2,"llvm.hcu.ds.read.mt16x32.b16.alt2"},
+      {8,8,16,false,1,"nvvm.ldmatrix.m8n8.x1.b16"},
+      {8,8,16,false,2,"nvvm.ldmatrix.m8n8.x2.b16"},
+      {8,8,16,false,4,"nvvm.ldmatrix.m8n8.x4.b16"},
+      {8,8,16,true,1,"nvvm.ldmatrix.m8n8.x1.trans.b16"},
+      {8,8,16,true,2,"nvvm.ldmatrix.m8n8.x2.trans.b16"},
+      {8,8,16,true,4,"nvvm.ldmatrix.m8n8.x4.trans.b16"}};
   for (const auto &inst : instructions)
     if (getM() == inst.m && getN() == inst.n &&
         getElementBitWidth() == inst.bits && getTranspose() == inst.transpose &&

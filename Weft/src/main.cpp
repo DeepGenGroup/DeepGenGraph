@@ -102,6 +102,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -652,6 +653,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   StringRef inputIR = "weft.graph_ir";
   bool inputIRSpecified = false;
   bool emitBlockIR = false;
+  std::string hwKind = HW_KIND_DCU;
+  std::string hwVersion = HW_VERSION_DCU_BW1000;
+  bool targetSpecified = false;
   pipeline::ScheduleJSONOptions cpsat;
   bool cpsatStopAfter = false;
   // Named tuning options do not shift the historical positional interface.
@@ -755,6 +759,24 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
         return 1;
       }
       inputIRSpecified = true;
+      continue;
+    }
+    if (option.consume_front("--target=")) {
+      if (option == "dcu" || option == "dcu:bw1000" || option == "bw1000" ||
+          option == "rocm" || option == "gfx936") {
+        hwKind = HW_KIND_DCU;
+        hwVersion = HW_VERSION_DCU_BW1000;
+      } else if (option == "nvidia" || option == "nvidia:a100" || option == "a100" ||
+                 option == "nv-a100" || option == "nvidia-a100" || option == "cuda" ||
+                 option == "sm_80" || option == "sm_90") {
+        hwKind = HW_KIND_NVIDIA;
+        hwVersion = HW_VERSION_NV_A100;
+      } else {
+        llvm::errs() << "unknown --target: " << option
+                     << " (expected dcu:bw1000 or nvidia:a100)\n";
+        return 1;
+      }
+      targetSpecified = true;
       continue;
     }
     if (option.consume_front("--emit=")) {
@@ -1012,6 +1034,20 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     llvm::errs() << "pipeline must be 0 or 1\n";
     return 1;
   }
+  if (!targetSpecified) {
+    if (const char *envArch = std::getenv("GPU_ARCH")) {
+      StringRef arch(envArch);
+      if (arch.starts_with("sm_")) {
+        hwKind = HW_KIND_NVIDIA;
+        hwVersion = HW_VERSION_NV_A100;
+      }
+    }
+  }
+  setActiveHWTarget(hwKind, hwVersion);
+  const bool isCudaTarget = hwKind == HW_KIND_NVIDIA;
+  const weft::Target codegenTarget = isCudaTarget ? weft::Target::CUDA : weft::Target::ROCm;
+  const unsigned warpSize = isCudaTarget ? 32 : 64;
+
   const char *copyModeEnv = std::getenv("WEFT_GM_TO_SHM_MODE");
   // CP-SAT needs explicit block-level DMA tasks, before fragment lowering.
   // An explicitly selected legacy/sync mode still retains its own semantics.
@@ -1019,10 +1055,12 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   StringRef dmaPackMode = hasArgument(15) ? arguments[15] : "legacy";
   // gfx936's DTK rejects the wide HCU global-load intrinsic. Packed DMA
   // uses the hardware-validated buffer inline asm unless explicitly overridden.
+  // NVIDIA CUDA lowers cp.async directly via NVVM ops.
   StringRef dmaExport = hasArgument(16) ? arguments[16]
-                                : (copyMode == "async" || copyMode == "hybrid" ? "asm128" : "split32");
-  if (dmaExport != "split32" && dmaExport != "hcu128" && dmaExport != "asm128") {
-    llvm::errs() << "DMA export must be split32, hcu128, or asm128\n";
+                                : (isCudaTarget ? "nvvm"
+                                                : (copyMode == "async" || copyMode == "hybrid" ? "asm128" : "split32"));
+  if (dmaExport != "split32" && dmaExport != "hcu128" && dmaExport != "asm128" && dmaExport != "nvvm") {
+    llvm::errs() << "DMA export must be split32, hcu128, asm128, or nvvm\n";
     return 1;
   }
   if (dmaPackMode != "legacy" && dmaPackMode != "useKPack" && dmaPackMode != "noKPack") {
@@ -1082,13 +1120,12 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     return 1;
   }
   if (deferLaneSum != "off") {
-    // This lowering pipeline uses a wave64 ABI (thread/warp layouts use 64).
     // A contradictory explicit CLI contract is an error, never an override.
-    if (deferLaneSumOptions.waveSize && deferLaneSumOptions.waveSize != 64) {
-      llvm::errs() << "this lowering pipeline requires defer-lane-sum-wave-size=64\n";
+    if (deferLaneSumOptions.waveSize && deferLaneSumOptions.waveSize != warpSize) {
+      llvm::errs() << "this lowering pipeline requires defer-lane-sum-wave-size=" << warpSize << "\n";
       return 1;
     }
-    deferLaneSumOptions.waveSize = 64;
+    deferLaneSumOptions.waveSize = warpSize;
   }
   if (deferLaneSum == "approx" && mathMode != "approx") {
     llvm::errs() << "defer-lane-sum=approx requires math=approx\n";
@@ -1132,17 +1169,20 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   unsigned threads = 128;
   if (hasArgument(8) && (StringRef(arguments[8]).getAsInteger(10, threads) ||
-                  threads == 0 || threads > 1024 || threads % 64)) {
-    llvm::errs() << "threads must be a multiple of 64 in [64,1024]\n";
+                  threads == 0 || threads > 1024 || threads % warpSize)) {
+    llvm::errs() << "threads must be a multiple of " << warpSize << " in [" << warpSize << ",1024]\n";
     return 1;
   }
   SmallVector<int64_t> blockWarps;
   if (hasArgument(9)) {
     auto axes = StringRef(arguments[9]).split(',');
     unsigned m = 0, n = 0;
-    if (axes.first.getAsInteger(10, m) || axes.second.getAsInteger(10, n) ||
-        !m || !n || m > 16 || n > 16 || m * n != threads / 64) {
-      llvm::errs() << "block-warps must be M,N with M*N = threads/64\n";
+    bool validWarps = !axes.first.getAsInteger(10, m) && !axes.second.getAsInteger(10, n) &&
+                      m && n && m <= 16 && n <= 16 &&
+                      (m * n == threads / warpSize ||
+                       (isCudaTarget && m * n * 2 == threads / warpSize));
+    if (!validWarps) {
+      llvm::errs() << "block-warps must be M,N with M*N = threads/" << warpSize << "\n";
       return 1;
     }
     blockWarps = {int64_t(m), int64_t(n)};
@@ -1221,7 +1261,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   auto function = src->lookupSymbol<func::FuncOp>("Attn");
   if (!function) function = src->lookupSymbol<func::FuncOp>("Attn_p2");
   bool dynamicABI = function && function->hasAttr("weft.seq_len_args");
-  if (dmaExport == "asm128" && (!hasKernelSignature || dynamicABI)) {
+  if (!isCudaTarget && dmaExport == "asm128" && (!hasKernelSignature || dynamicABI)) {
     auto boundsOwner = dyn_cast_or_null<FunctionOpInterface>(
         !dynamicABI && attention ? attention : function.getOperation());
     if (!boundsOwner || boundsOwner.getNumArguments() < 3) {
@@ -1316,7 +1356,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     return 1;
 
   // Graph argument layouts are materialized during graph-to-block lowering.
-  if (dmaExport == "asm128" && dynamicDMABytesPerSeq.empty() && inputIR == "weft.graph_ir") {
+  if (!isCudaTarget && dmaExport == "asm128" && dynamicDMABytesPerSeq.empty() && inputIR == "weft.graph_ir") {
     auto kernel = src->lookupSymbol<func::FuncOp>("Attn_p2");
     if (kernel && failed(validateStaticDMAInputs(kernel.getArgumentTypes())))
       return 1;
@@ -1383,7 +1423,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // accesses describe the selected physical staging granularity. CLI axes
   // override hints independently. useKPack coarsens only unspecified axes.
   if (dmaPackMode == "useKPack") {
-    auto *hw = GetHWSpecification(HW_KIND_DCU, HW_VERSION_DCU_BW1000, ctx.get());
+    auto *hw = GetActiveHWSpecification(ctx.get());
     auto *dma = hw->dataCopyInfo.getMaxDMATransfer();
     int64_t fragmentBytes = 0;
     for (const auto &mma : hw->gemmInfo.validInsts)
@@ -1546,7 +1586,9 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     if (mathMode == "approx") tilingOptions += " ignore-mask-signed-zeros=true";
     tilingOptions += std::string(" async-direct-only=") + (copyMode == "hybrid" ? "true" : "false");
     tilingOptions += " dma-pack-mode=" + dmaPackMode.str() + swizzleOptions;
-    tilingOptions += dmaExport == "asm128" ? " dma-export-widths=4,8,16" : " dma-export-widths=4,16";
+    tilingOptions += (dmaExport == "asm128" || isCudaTarget)
+                         ? " dma-export-widths=4,8,16"
+                         : " dma-export-widths=4,16";
     std::string candidateCopyConstraints = sharedCopyConstraints;
     if (legacyDMAMode != "128") {
       if (!candidateCopyConstraints.empty()) candidateCopyConstraints += ",";
@@ -1721,7 +1763,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
 
   // FragmentIR owns LDS read-ahead. Finish the physical pairs and protect its
   // MMA anchors before later ThreadIR compute schedules can rearrange them.
-  bool hasLDSSchedule = (kLDSPrefetch || kTailPrefetch) &&
+  bool hasLDSSchedule = !isCudaTarget && (kLDSPrefetch || kTailPrefetch) &&
       llvm::any_of(src->getOps<func::FuncOp>(), [](func::FuncOp f) {
         return f->hasAttr(weft::FragmentLDSSchedule);
       });
@@ -1730,25 +1772,25 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     passes.addPass(weft::createThreadPrefetchPairedLDSPass(
         weft::PairedLDSPrefetchOptions{0, "fragment"}));
   }
-  if (threadScheduling && !cpsat.enabled()) {
+  if (!isCudaTarget && threadScheduling && !cpsat.enabled()) {
     passes.addPass(weft::createThreadScheduleLDSMMAPass());
   }
-  if (threadScheduling && !cpsat.enabled() && matrixWidth) {
+  if (!isCudaTarget && threadScheduling && !cpsat.enabled() && matrixWidth) {
     passes.addPass(weft::createThreadInterleaveMMAChainsPass(
         {matrixWidth, mmaSchedule.pvGuardGroup, "matrix", "none"}));
   }
 
-  if (threadScheduling && mmaSchedule.qkWidth) {
+  if (!isCudaTarget && threadScheduling && mmaSchedule.qkWidth) {
     // Required even when the optional standalone canonicalizer was disabled.
     if (failed(canonicalizeLDSAddresses())) return 1;
   }
   // Run after optional LDS dedup/pairing and before softmax schedules introduce
   // guards. QK respects existing pair/guard boundaries and never crosses DMA.
-  if (threadScheduling && !cpsat.enabled() && mmaSchedule.qkWidth) {
+  if (!isCudaTarget && threadScheduling && !cpsat.enabled() && mmaSchedule.qkWidth) {
     passes.addPass(weft::createThreadInterleaveMMAChainsPass({mmaSchedule.qkWidth,
         mmaSchedule.qkGuardGroup, "lds", "bounded", mmaSchedule.qkPrefetchWords}));
   }
-  if (threadScheduling && !cpsat.enabled() && (softmaxFragments != weft::SoftmaxFragmentMode::Off)) {
+  if (!isCudaTarget && threadScheduling && !cpsat.enabled() && (softmaxFragments != weft::SoftmaxFragmentMode::Off)) {
     passes.addPass(weft::createThreadScheduleSoftmaxFragmentsPass(softmaxFragments));
   }
 
@@ -1759,12 +1801,13 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // Storage planning and scheduling are complete. Expose wave setup before
   // firstLowering destroys affine loops; preserve all other high-level ops.
   passes.addPass(weft::createLowerWeftAsyncCopyPass(copyMode != "sync"));
-  passes.addPass(weft::createLowerGPUShuffleToROCDLPass());
+  if (!isCudaTarget)
+    passes.addPass(weft::createLowerGPUShuffleToROCDLPass());
   passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   bool waveCSEChanged;
   if (failed(runPending()) || failed(weft::runCSE(*src, waveCSEChanged)))
     return 1;
-  if (hoistLDSBases || hoistLaneShuffles) {
+  if (!isCudaTarget && (hoistLDSBases || hoistLaneShuffles)) {
     passes.addPass(weft::createHoistWaveInvariantsPass(hoistLDSBases, hoistLaneShuffles));
     if (failed(runPending()) || failed(weft::runCSE(*src, waveCSEChanged)))
       return 1;
@@ -1772,7 +1815,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // Lazy rebasing already changed the fragment graph before scheduling.
   // Select the RTZ narrowing edge after every ThreadIR schedule and rebase.
   // Target lowering materializes convert_pack and its lifetime boundaries.
-  if (softmaxCvtPack) {
+  if (!isCudaTarget && softmaxCvtPack) {
     passes.addPass(weft::createThreadSoftmaxCvtPackPass(
         true, mathMode == "approx" || mathMode == "mmac-exp2"));
   }
@@ -1781,7 +1824,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   // Bare-pointer lowering preserves the function symbol and argument order.
   // Keep an entry per actual allocation, including kernels besides Attn_p2.
   weft::StaticDMAInputSizes asmSourceBytes;
-  if (dmaExport == "asm128" && dynamicDMABytesPerSeq.empty()) {
+  if (!isCudaTarget && dmaExport == "asm128" && dynamicDMABytesPerSeq.empty()) {
     for (auto kernel : src->getOps<func::FuncOp>()) {
       auto &sizes = asmSourceBytes[kernel.getSymName()];
       for (Type type : kernel.getArgumentTypes())
@@ -1792,12 +1835,12 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   if (analyzeRegisterPressure)
     passes.addNestedPass<func::FuncOp>(weft::createAnalyzeRegisterPressurePass("thread"));
   // Erasing a dead user can make its producer dead for the next CSE sweep.
-  const bool runInitialCSE = waveCSEChanged || softmaxCvtPack;
+  const bool runInitialCSE = waveCSEChanged || (!isCudaTarget && softmaxCvtPack);
   weft::buildFirstLoweringPipeline(passes, runInitialCSE);
   // The second lowering materializes the ABI from the first stage's IR.
   if (failed(runPending()) ||
       failed(weft::buildSecondLoweringPipeline(
-          passes, mod, weft::Target::ROCm,
+          passes, mod, codegenTarget,
           mathMode == "approx" || mathMode == "mmac-exp2")) ||
       failed(runPending()))
     return 1;
@@ -1819,6 +1862,43 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   llvmModule->setSourceFileName(arguments[1]);
   dumpLLVMPass(*llvmModule, dumpLLVMPasses, "translateToLLVM");
+
+  if (isCudaTarget) {
+    llvmModule->setTargetTriple(llvm::Triple("nvptx64-nvidia-cuda"));
+    llvmModule->setDataLayout(
+        "e-p:64:64:64-p3:32:32:32-p6:32:32:32-i1:8:8-i8:8:8-i16:16:16-i32:32:32-"
+        "i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-"
+        "v64:64:64-v128:128:128-n16:32:64");
+    if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
+      llvm::errs() << "Invalid NVPTX LLVM IR after translation\n";
+      return 1;
+    }
+    if (optimizeLLVM && !cpsat.enabled()) {
+      runExportO3(*llvmModule);
+      if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
+        llvm::errs() << "Invalid NVPTX LLVM IR after export O3\n";
+        return 1;
+      }
+      dumpLLVMPass(*llvmModule, dumpLLVMPasses, "default<O3>");
+    }
+    std::error_code ec;
+    llvm::raw_fd_ostream os(outputPath, ec);
+    if (ec) {
+      llvm::errs() << "Failed to open LLVM IR output " << outputPath << ": "
+                   << ec.message() << "\n";
+      return 1;
+    }
+    llvmModule->print(os, /*AssemblyAnnotationWriter=*/nullptr);
+    os.close();
+    if (os.has_error()) {
+      llvm::errs() << "Failed to write LLVM IR output " << outputPath << "\n";
+      os.clear_error();
+      return 1;
+    }
+    llvm::outs() << "[d] llvmIR has been output to: " << outputPath << "\n";
+    llvm::outs().flush();
+    return 0;
+  }
   // Registered translation already supplies MMA and convert_pack anchor
   // contracts, including strict math and cleanup-disabled configurations.
   if (!cpsat.enabled() && mathMode != "strict" && (llvmCleanup == "both" || llvmCleanup == "early"))

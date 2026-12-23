@@ -20,8 +20,11 @@ struct LowerWeftSchedBarrierPass
     getOperation().walk([&](SchedBarrierOp op) { barriers.push_back(op); });
     if (barriers.empty()) return;
     if (target != Target::ROCm) {
-      barriers.front().emitOpError("lowering requires the ROCm target");
-      return signalPassFailure();
+      // NVPTX/CUDA relies on ptxas for instruction scheduling; drop AMDGCN
+      // scheduler barrier hints cleanly.
+      for (SchedBarrierOp op : barriers)
+        op.erase();
+      return;
     }
     if (failed(thread_schedule::checkGuard(getOperation())))
       return signalPassFailure();

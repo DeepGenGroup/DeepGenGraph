@@ -117,7 +117,8 @@ public:
     if (auto llvmFunc = op->template getParentOfType<LLVM::LLVMFuncOp>())
       function = llvmFunc;
     if constexpr (std::is_same_v<Op, gpu::ThreadIdOp> &&
-                  std::is_same_v<XOp, ROCDL::ThreadIdXOp>) {
+                  (std::is_same_v<XOp, ROCDL::ThreadIdXOp> ||
+                   std::is_same_v<XOp, NVVM::ThreadIdXOp>)) {
       // The launch contract is already known in ThreadIR. Export it on the
       // intrinsic itself, before the index extension and LLVM optimizations.
       if (auto range = getThreadIdRange(op, op.getDimension()))
@@ -129,7 +130,8 @@ public:
         unsigned axis = static_cast<unsigned>(op.getDimension());
         if (axis < attr.size() && attr[axis] > 0 && attr[axis] <= INT32_MAX) {
           int64_t maximum = attr[axis];
-          if constexpr (std::is_same_v<XOp, ROCDL::BlockIdXOp>)
+          if constexpr (std::is_same_v<XOp, ROCDL::BlockIdXOp> ||
+                        std::is_same_v<XOp, NVVM::BlockIdXOp>)
             newOp->setAttr("range", LLVM::ConstantRangeAttr::get(
                 context, 32, 0, maximum));
           else
@@ -384,87 +386,51 @@ struct GPUShuffleOpToNVVMLowering : public OpConversionPattern<gpu::ShuffleOp> {
   LogicalResult
   matchAndRewrite(gpu::ShuffleOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
     Location loc = op->getLoc();
+    Value initShflValue = adaptor.getValue();
+    Type valueType = initShflValue.getType();
+    if (!LLVM::isCompatibleType(valueType) ||
+        (!valueType.isIntOrFloat() && !isa<VectorType>(valueType)))
+      return rewriter.notifyMatchFailure(op, "expected an LLVM-compatible scalar or vector");
+    if (auto vector = dyn_cast<VectorType>(valueType); vector && vector.isScalable())
+      return rewriter.notifyMatchFailure(op, "scalable shuffle is unsupported");
 
-    auto valueTy = adaptor.getValue().getType();
-    auto int32Type = IntegerType::get(rewriter.getContext(), 64);
-    auto f32Type = Float32Type::get(rewriter.getContext());
-    auto predTy = IntegerType::get(rewriter.getContext(), 1);
+    auto i32Type = rewriter.getI32Type();
+    auto predTy = rewriter.getI1Type();
+    Value activeMask = rewriter.create<LLVM::ConstantOp>(loc, i32Type, -1);
+    Value thirtyTwo = rewriter.create<LLVM::ConstantOp>(loc, i32Type, 32);
+    Value eight = rewriter.create<LLVM::ConstantOp>(loc, i32Type, 8);
+    Value segMask = rewriter.create<LLVM::ShlOp>(
+        loc, i32Type, rewriter.create<LLVM::SubOp>(loc, i32Type, thirtyTwo, adaptor.getWidth()),
+        eight);
+    int32_t clampVal = (op.getMode() == gpu::ShuffleMode::UP) ? 0 : 31;
+    Value clamp = rewriter.create<LLVM::ConstantOp>(loc, i32Type, clampVal);
+    Value maskAndClamp = rewriter.create<LLVM::OrOp>(loc, i32Type, segMask, clamp);
 
-    // NVVM shfl.sync only supports 32-bit types (i32/f32).
-    // For sub-32-bit types like f16, promote to f32, shuffle, then truncate.
-    bool needF16Cast = isa<Float16Type>(valueTy);
-    Value shflInput = adaptor.getValue();
-    Type shflValueTy = valueTy;
-    if (needF16Cast) {
-      shflInput = rewriter.create<LLVM::FPExtOp>(loc, f32Type, shflInput);
-      shflValueTy = f32Type;
-    }
-
-    // Value one = rewriter.create<LLVM::ConstantOp>(loc, int32Type, 1);
-    Value minusOne = rewriter.create<LLVM::ConstantOp>(loc, int32Type, -1);
-    // Value thirtyTwo = rewriter.create<LLVM::ConstantOp>(loc, int32Type, 32);
-    // Value numLeadInactiveLane = rewriter.create<LLVM::SubOp>(loc, int32Type, thirtyTwo, adaptor.getWidth());
-    // Bit mask of active lanes: `(-1) >> (32 - activeWidth)`.
-    // Value activeMask = rewriter.create<LLVM::LShrOp>(loc, int32Type, minusOne, numLeadInactiveLane);
-    // Value maskAndClamp;
-    // if (op.getMode() == gpu::ShuffleMode::UP) {
-    //   // Clamp lane: `32 - activeWidth`
-    //   maskAndClamp = numLeadInactiveLane;
-    // } else {
-    //   // Clamp lane: `activeWidth - 1`
-    //   maskAndClamp = rewriter.create<LLVM::SubOp>(loc, int32Type, adaptor.getWidth(), one);
-    // }
-    Value segmaskAndClamp;
-    auto constOp = adaptor.getWidth().getDefiningOp<arith::ConstantOp>();
-    auto intAttr = mlir::dyn_cast<IntegerAttr>(constOp.getValue());
-    auto width = intAttr.getInt();
-    // llvm::outs() << "witdh: " << width;
-    if (width < 32) {
-      segmaskAndClamp = rewriter.create<LLVM::ConstantOp>(loc, int32Type, ((64 - width) << 8) + 31);
-    } else {
-      segmaskAndClamp = rewriter.create<LLVM::ConstantOp>(loc, int32Type, width - 1);;
-    }
-    
+    NVVM::ShflKind nvvmMode = convertShflKind(op.getMode());
     bool predIsUsed = !op->getResult(1).use_empty();
-    UnitAttr returnValueAndIsValidAttr = nullptr;
-    Type resultTy = shflValueTy;
-    if (predIsUsed) {
-      returnValueAndIsValidAttr = rewriter.getUnitAttr();
-      resultTy = LLVM::LLVMStructType::getLiteral(rewriter.getContext(), {shflValueTy, predTy});
+    UnitAttr returnValueAndIsValidAttr = predIsUsed ? rewriter.getUnitAttr() : nullptr;
+
+    SmallVector<Value> decomposed = decomposeValue(rewriter, loc, initShflValue, i32Type);
+    SmallVector<Value> swizzled;
+    Value isActiveSrcLane;
+    Type shflResultTy = predIsUsed
+                            ? Type(LLVM::LLVMStructType::getLiteral(rewriter.getContext(), {i32Type, predTy}))
+                            : Type(i32Type);
+    for (Value v : decomposed) {
+      Value shfl = rewriter.create<NVVM::ShflOp>(
+          loc, shflResultTy, activeMask, v, adaptor.getOffset(), maskAndClamp,
+          nvvmMode, returnValueAndIsValidAttr);
+      if (predIsUsed) {
+        swizzled.push_back(rewriter.create<LLVM::ExtractValueOp>(loc, shfl, 0));
+        isActiveSrcLane = rewriter.create<LLVM::ExtractValueOp>(loc, shfl, 1);
+      } else {
+        swizzled.push_back(shfl);
+      }
     }
-    NVVM::ShflKind nvvmMode;
-    switch (op.getMode()) {
-      case gpu::ShuffleMode::XOR:
-        nvvmMode = NVVM::ShflKind::bfly;
-        break;
-      case gpu::ShuffleMode::UP:
-        nvvmMode =  NVVM::ShflKind::up;
-        break;
-      case gpu::ShuffleMode::DOWN:
-        nvvmMode =  NVVM::ShflKind::down;
-        break;
-      case gpu::ShuffleMode::IDX:
-        nvvmMode =  NVVM::ShflKind::idx;
-        break;
-      default:
-        return failure();
-    }
-    // Value shfl = rewriter.create<NVVM::ShflOp>(loc, resultTy, activeMask, adaptor.getValue(), adaptor.getOffset(),
-        // maskAndClamp, nvvmMode, returnValueAndIsValidAttr);
-    Value shfl = rewriter.create<NVVM::ShflOp>(loc, resultTy, minusOne, shflInput, adaptor.getOffset(),
-        segmaskAndClamp, nvvmMode, returnValueAndIsValidAttr);
-    if (predIsUsed) {
-      Value shflValue = rewriter.create<LLVM::ExtractValueOp>(loc, shfl, 0);
-      if (needF16Cast)
-        shflValue = rewriter.create<LLVM::FPTruncOp>(loc, valueTy, shflValue);
-      Value isActiveSrcLane = rewriter.create<LLVM::ExtractValueOp>(loc, shfl, 1);
-      rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
-    } else {
-      Value result = shfl;
-      if (needF16Cast)
-        result = rewriter.create<LLVM::FPTruncOp>(loc, valueTy, result);
-      rewriter.replaceOp(op, {result, nullptr});
-    }
+    Value shflValue = composeValue(rewriter, loc, swizzled, valueType);
+    if (!isActiveSrcLane)
+      isActiveSrcLane = rewriter.create<LLVM::ConstantOp>(loc, predTy, 1);
+    rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
     return success();
   }
 };
@@ -673,6 +639,88 @@ struct NativeExp2Lowering : ConvertOpToLLVMPattern<math::Exp2Op> {
   }
 };
 
+// Lower NVIDIA ldmatrix collective reads directly to nvvm.ldmatrix.
+struct ReadMatrixFromShmToNVVMLowering
+    : ConvertOpToLLVMPattern<weft::ReadMatrixFromShmOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult matchAndRewrite(weft::ReadMatrixFromShmOp op,
+      OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    if (!op.getIntrinsicName().starts_with("nvvm.ldmatrix."))
+      return rewriter.notifyMatchFailure(op, "not an NVVM ldmatrix op");
+    auto loc = op.getLoc();
+    auto *ctx = rewriter.getContext();
+    auto resultType = dyn_cast_or_null<VectorType>(
+        getTypeConverter()->convertType(op.getResult().getType()));
+    if (!resultType || !LLVM::isCompatibleType(resultType))
+      return rewriter.notifyMatchFailure(op, "result vector is not LLVM-compatible");
+    int32_t num = static_cast<int32_t>(op.getAlt());
+    if (num != 1 && num != 2 && num != 4)
+      return op.emitOpError("nvvm.ldmatrix requires num in {1, 2, 4}");
+    auto i32 = rewriter.getI32Type();
+    Value pointer = getStridedElementPtr(rewriter, loc,
+        cast<MemRefType>(op.getSrc().getType()), adaptor.getSrc(),
+        adaptor.getIndices());
+    if (op.getOffset() != 0) {
+      Value byteOff = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI64Type(), op.getOffset());
+      pointer = rewriter.create<LLVM::GEPOp>(loc, pointer.getType(), rewriter.getI8Type(),
+                                             pointer, ValueRange{byteOff});
+    }
+    Type ldResultType = num == 1
+        ? Type(i32)
+        : Type(LLVM::LLVMStructType::getLiteral(ctx, SmallVector<Type>(num, i32)));
+    auto layout = op.getTranspose() ? NVVM::MMALayout::col : NVVM::MMALayout::row;
+    Value loaded = rewriter.create<NVVM::LdMatrixOp>(
+        loc, ldResultType, pointer, rewriter.getI32IntegerAttr(num),
+        NVVM::MMALayoutAttr::get(ctx, layout),
+        NVVM::LdStMatrixShapeAttr::get(ctx, static_cast<int>(op.getM()), static_cast<int>(op.getN())),
+        NVVM::LdStMatrixEltTypeAttr::get(ctx, NVVM::LdStMatrixEltType::B16));
+    auto vecI32Type = VectorType::get({num}, i32);
+    Value packed = rewriter.create<LLVM::PoisonOp>(loc, vecI32Type);
+    if (num == 1) {
+      Value idx = rewriter.create<LLVM::ConstantOp>(loc, i32, 0);
+      packed = rewriter.create<LLVM::InsertElementOp>(loc, vecI32Type, packed, loaded, idx);
+    } else {
+      for (int32_t i = 0; i < num; ++i) {
+        Value elem = rewriter.create<LLVM::ExtractValueOp>(loc, loaded, i);
+        Value idx = rewriter.create<LLVM::ConstantOp>(loc, i32, i);
+        packed = rewriter.create<LLVM::InsertElementOp>(loc, vecI32Type, packed, elem, idx);
+      }
+    }
+    if (packed.getType() != resultType)
+      packed = rewriter.create<LLVM::BitcastOp>(loc, resultType, packed);
+    rewriter.replaceOp(op, packed);
+    return success();
+  }
+};
+
+// Lower weft.convert_pack on CUDA via LLVM FPTrunc.
+struct ConvertPackToNVVMLowering : ConvertOpToLLVMPattern<weft::ConvertPackOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(weft::ConvertPackOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &r) const override {
+    Type resTy = getTypeConverter()->convertType(op.getType());
+    r.replaceOpWithNewOp<LLVM::FPTruncOp>(op, resTy, adaptor.getInput());
+    return success();
+  }
+};
+
+// Fast approximate exp2 on CUDA using nvvm.ex2 (ex2.approx.f32).
+struct NativeExp2ToNVVMLowering : ConvertOpToLLVMPattern<math::Exp2Op> {
+  explicit NativeExp2ToNVVMLowering(const LLVMTypeConverter &converter)
+      : ConvertOpToLLVMPattern(converter, /*benefit=*/20) {}
+
+  LogicalResult matchAndRewrite(math::Exp2Op op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    if (!op.getType().isF32())
+      return rewriter.notifyMatchFailure(op, "native exp2 requires scalar f32");
+    rewriter.replaceOpWithNewOp<NVVM::Ex2Op>(
+        op, adaptor.getOperand().getType(), adaptor.getOperand(),
+        rewriter.getBoolAttr(false));
+    return success();
+  }
+};
+
 // 将上述重写加到这个pass中
 struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GPUToROCDLOrNVVMPass)
@@ -689,6 +737,10 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
     "-p7:160:256:256:32-p8:128:128-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:"
     "32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:"
     "64-S32-A5-G1-ni:7:8:9";
+    StringRef nvptxDataLayout =
+    "e-p:64:64:64-p3:32:32:32-p6:32:32:32-i1:8:8-i8:8:8-i16:16:16-i32:32:32-"
+    "i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-"
+    "v128:128:128-n16:32:64";
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<ROCDL::ROCDLDialect>();
@@ -701,12 +753,13 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
     LowerToLLVMOptions options(&getContext());
     if (target == Target::ROCm) {
       options.dataLayout = llvm::DataLayout(amdgcnDataLayout);
+    } else if (target == Target::CUDA) {
+      options.dataLayout = llvm::DataLayout(nvptxDataLayout);
     }
     options.overrideIndexBitwidth(indexBitwidth);
     LLVMTypeConverter typeConverter(&getContext(), options);
 
     Codetarget.addIllegalDialect<gpu::GPUDialect>();
-    // No CUDA fallback: this collective's lane semantics are HCU-specific.
     Codetarget.addIllegalOp<weft::ReadMatrixFromShmOp, weft::ConvertPackOp>();
     Codetarget.addLegalDialect<LLVM::LLVMDialect, ROCDL::ROCDLDialect, NVVM::NVVMDialect>();
 
@@ -726,6 +779,9 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
       if (nativeExp2)
         patterns.add<NativeExp2Lowering>(typeConverter);
     } else if (target == Target::CUDA) {
+      Codetarget.addLegalDialect<arith::ArithDialect>();
+      patterns.add<ReadMatrixFromShmToNVVMLowering>(typeConverter);
+      patterns.add<ConvertPackToNVVMLowering>(typeConverter);
       // populateGpuToNVVMConversionPatterns(typeConverter, patterns, 10);
       patterns.add<GPUIndexIntrinsicOpLowering<gpu::BlockIdOp, NVVM::BlockIdXOp, 
                                                NVVM::BlockIdYOp, NVVM::BlockIdZOp>>(typeConverter, &getContext(), "range");
@@ -735,6 +791,8 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
       patterns.add<GPUShuffleOpToNVVMLowering>(typeConverter, &getContext());
       patterns.add<GPUBarrierToNVVMLowering>(&getContext());
       populateLibDeviceConversionPatterns(typeConverter, patterns, /*benefit*/10);  // 大部分只支持fp32/fp16
+      if (nativeExp2)
+        patterns.add<NativeExp2ToNVVMLowering>(typeConverter);
     }
 
     if (failed(applyPartialConversion(getOperation(), Codetarget, std::move(patterns)))){

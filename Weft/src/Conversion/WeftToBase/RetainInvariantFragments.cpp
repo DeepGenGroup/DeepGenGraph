@@ -27,6 +27,7 @@
 //
 // 只处理入口层循环：嵌套的保留范围生存期会重叠，预算不能简单相加。
 // ===========================================================================
+#include "Analysis/HardwareSpecification.h"
 #include "Conversion/WeftToBase/Passes.h"
 #include "Analysis/LivelinessAnalyze.h"
 #include "Analysis/ScheduleAttrs.h"
@@ -419,11 +420,17 @@ public:
     auto f = getOperation();
     auto threads = f->getAttrOfType<IntegerAttr>("thread_num");
     if (!maxWords || f.isExternal() || !threads || threads.getInt() <= 0) return;
+    auto *hw = GetActiveHWSpecification(f.getContext());
+    int64_t warpSize = hw->getWarpsize();
     auto warps = f->getAttrOfType<DenseI64ArrayAttr>("weft.block_warps");
     // Matrix-A values are replicated along the N wave axis. Only the Mx1
     // placement currently has the exact distributed budget used below.
-    if (!warps || warps.size() != 2 || warps[1] != 1 || threads.getInt() % 64 ||
-        warps[0] != threads.getInt() / 64) return;
+    int64_t expectedWarps = threads.getInt() / warpSize;
+    bool portableWave64 = hw->getKind() == HW_KIND_NVIDIA && warpSize == 32 &&
+                          warps && warps.size() == 2 && warps[1] == 1 &&
+                          warps[0] * 2 == expectedWarps;
+    if (!warps || warps.size() != 2 || warps[1] != 1 || threads.getInt() % warpSize ||
+        (warps[0] != expectedWarps && !portableWave64)) return;
     unsigned count = 0, reused = 0, peakBudget = 0;
     SmallVector<RetainedBlockInput> retained;
     for (auto loop : f.front().getOps<Loop>()) {

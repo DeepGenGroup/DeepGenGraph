@@ -25,6 +25,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/OpenACC/OpenACC.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -245,6 +246,142 @@ static LogicalResult lowerHCUMMAC(weft::WarpMmaRROp op,
   return success();
 }
 
+static LogicalResult lowerNVVMMmaSync(weft::WarpMmaRROp op,
+                                      ValueRange operands, StringRef instName,
+                                      ConversionPatternRewriter &rewriter) {
+  // Parse nvvm.mma.sync.m<M>n<N>k<K>.row.col.<cTy>.<abTy>.<abTy>.<cTy>
+  int64_t m = 0, n = 0, k = 0;
+  bool cIsF32 = true;
+  if (instName == "nvvm.mma.sync.m16n8k16.row.col.f32.f16.f16.f32") {
+    m = 16; n = 8; k = 16; cIsF32 = true;
+  } else if (instName == "nvvm.mma.sync.m16n8k8.row.col.f32.f16.f16.f32") {
+    m = 16; n = 8; k = 8; cIsF32 = true;
+  } else if (instName == "nvvm.mma.sync.m16n8k16.row.col.f16.f16.f16.f16") {
+    m = 16; n = 8; k = 16; cIsF32 = false;
+  } else {
+    return op.emitOpError("unsupported NVVM mma.sync instruction: ") << instName;
+  }
+
+  auto loc = op.getLoc();
+  auto *ctx = rewriter.getContext();
+  auto f16 = rewriter.getF16Type();
+  auto f32 = rewriter.getF32Type();
+  auto f16x2 = VectorType::get({2}, f16);
+
+  auto aType = dyn_cast<VectorType>(operands[0].getType());
+  auto bType = dyn_cast<VectorType>(operands[1].getType());
+  auto cType = dyn_cast<VectorType>(operands[2].getType());
+  auto resType = dyn_cast<VectorType>(op.getResult().getType());
+  if (!aType || !bType || !cType || !resType || aType.getElementType() != f16 ||
+      bType.getElementType() != f16 ||
+      cType.getElementType() != (cIsF32 ? Type(f32) : Type(f16)) ||
+      resType != cType)
+    return op.emitOpError("unexpected fragment element types for ") << instName;
+
+  int64_t aNumPairs = (m / 8) * (k / 8); // 4 for m16n8k16, 2 for m16n8k8
+  int64_t bNumPairs = (k / 8) * (n / 8); // 2 for m16n8k16, 1 for m16n8k8
+  if (aType.getNumElements() != aNumPairs * 2 ||
+      bType.getNumElements() != bNumPairs * 2 ||
+      cType.getNumElements() != 4)
+    return op.emitOpError("unexpected fragment element counts for ") << instName;
+
+  // Reshape operands to explicit 2D fragment coordinates [wr0*creg0, wr1*creg1]:
+  //   A: [2, k/4] (wr0=2 rows, wr1=k/8 x creg1=2 cols)
+  //   B: [k/4, 1] (wr0=k/8 x creg0=2 rows, 1 col)
+  //   C: [2, 2]   (wr0=2 rows, creg1=2 cols)
+  auto a2dType = VectorType::get({m / 8, (k / 8) * 2}, f16);
+  auto b1dType = VectorType::get({bNumPairs * 2}, f16);
+  auto c1dType = VectorType::get({4}, cIsF32 ? Type(f32) : Type(f16));
+
+  Value a2d = operands[0].getType() == a2dType
+                  ? operands[0]
+                  : rewriter.create<vector::ShapeCastOp>(loc, a2dType, operands[0]).getResult();
+  Value b1d = operands[1].getType() == b1dType
+                  ? operands[1]
+                  : rewriter.create<vector::ShapeCastOp>(loc, b1dType, operands[1]).getResult();
+  Value c1d = operands[2].getType() == c1dType
+                  ? operands[2]
+                  : rewriter.create<vector::ShapeCastOp>(loc, c1dType, operands[2]).getResult();
+
+  auto packPair = [&](Value v0, Value v1) -> Value {
+    Value vec = rewriter.create<arith::ConstantOp>(loc, f16x2, rewriter.getZeroAttr(f16x2));
+    vec = rewriter.create<vector::InsertOp>(loc, v0, vec, ArrayRef<int64_t>{0});
+    vec = rewriter.create<vector::InsertOp>(loc, v1, vec, ArrayRef<int64_t>{1});
+    return vec;
+  };
+
+  // Unpack A in warp_repeat_order = {0, 1} (wr0 faster than wr1):
+  //   a0 = A[0, 0:2], a1 = A[1, 0:2], a2 = A[0, 2:4], a3 = A[1, 2:4]
+  SmallVector<Value, 4> aRegs;
+  for (int64_t wr1 = 0; wr1 < k / 8; ++wr1) {
+    for (int64_t wr0 = 0; wr0 < m / 8; ++wr0) {
+      Value e0 = rewriter.create<vector::ExtractOp>(loc, a2d, ArrayRef<int64_t>{wr0, wr1 * 2});
+      Value e1 = rewriter.create<vector::ExtractOp>(loc, a2d, ArrayRef<int64_t>{wr0, wr1 * 2 + 1});
+      aRegs.push_back(packPair(e0, e1));
+    }
+  }
+
+  // Unpack B in warp_repeat_order = {0, 1}:
+  //   b0 = B[0:2], b1 = B[2:4]
+  SmallVector<Value, 2> bRegs;
+  for (int64_t p = 0; p < bNumPairs; ++p) {
+    Value e0 = rewriter.create<vector::ExtractOp>(loc, b1d, ArrayRef<int64_t>{p * 2});
+    Value e1 = rewriter.create<vector::ExtractOp>(loc, b1d, ArrayRef<int64_t>{p * 2 + 1});
+    bRegs.push_back(packPair(e0, e1));
+  }
+
+  // Unpack C: 4x f32 or 2x vector<2xf16>
+  SmallVector<Value, 4> cRegs;
+  Type resultStructType;
+  if (cIsF32) {
+    for (int64_t i = 0; i < 4; ++i)
+      cRegs.push_back(rewriter.create<vector::ExtractOp>(loc, c1d, ArrayRef<int64_t>{i}));
+    resultStructType = LLVM::LLVMStructType::getLiteral(ctx, {f32, f32, f32, f32});
+  } else {
+    for (int64_t p = 0; p < 2; ++p) {
+      Value e0 = rewriter.create<vector::ExtractOp>(loc, c1d, ArrayRef<int64_t>{p * 2});
+      Value e1 = rewriter.create<vector::ExtractOp>(loc, c1d, ArrayRef<int64_t>{p * 2 + 1});
+      cRegs.push_back(packPair(e0, e1));
+    }
+    resultStructType = LLVM::LLVMStructType::getLiteral(ctx, {f16x2, f16x2});
+  }
+
+  auto mmaOp = rewriter.create<NVVM::MmaOp>(
+      loc, resultStructType,
+      NVVM::MMAShapeAttr::get(ctx, m, n, k),
+      NVVM::MMAB1OpAttr{},
+      NVVM::MMAIntOverflowAttr{},
+      NVVM::MMALayoutAttr::get(ctx, NVVM::MMALayout::row),
+      NVVM::MMALayoutAttr::get(ctx, NVVM::MMALayout::col),
+      NVVM::MMATypesAttr::get(ctx, NVVM::MMATypes::f16),
+      NVVM::MMATypesAttr::get(ctx, NVVM::MMATypes::f16),
+      aRegs, bRegs, cRegs);
+  if (auto anchor = op->getAttr(weft::FragmentLDSAnchor))
+    mmaOp->setAttr(weft::FragmentLDSAnchor, anchor);
+
+  Value out1d = rewriter.create<arith::ConstantOp>(loc, c1dType, rewriter.getZeroAttr(c1dType));
+  if (cIsF32) {
+    for (int64_t i = 0; i < 4; ++i) {
+      Value elem = rewriter.create<LLVM::ExtractValueOp>(loc, mmaOp.getResult(), i);
+      out1d = rewriter.create<vector::InsertOp>(loc, elem, out1d, ArrayRef<int64_t>{i});
+    }
+  } else {
+    for (int64_t p = 0; p < 2; ++p) {
+      Value pair = rewriter.create<LLVM::ExtractValueOp>(loc, mmaOp.getResult(), p);
+      Value e0 = rewriter.create<vector::ExtractOp>(loc, pair, ArrayRef<int64_t>{0});
+      Value e1 = rewriter.create<vector::ExtractOp>(loc, pair, ArrayRef<int64_t>{1});
+      out1d = rewriter.create<vector::InsertOp>(loc, e0, out1d, ArrayRef<int64_t>{p * 2});
+      out1d = rewriter.create<vector::InsertOp>(loc, e1, out1d, ArrayRef<int64_t>{p * 2 + 1});
+    }
+  }
+
+  Value result = out1d.getType() == resType
+                     ? out1d
+                     : rewriter.create<vector::ShapeCastOp>(loc, resType, out1d).getResult();
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
 // warp mma op conversion
 struct WeftWarpMMAOpConversion : public OpConversionPattern<weft::WarpMmaRROp> {
   using OpConversionPattern::OpConversionPattern;
@@ -254,6 +391,8 @@ struct WeftWarpMMAOpConversion : public OpConversionPattern<weft::WarpMmaRROp> {
     if (!nameAttr || !constraintsAttr)
       return op.emitOpError("requires string inst_name and inst_constraints attributes");
     auto instName = nameAttr.getValue();
+    if (instName.starts_with("nvvm.mma.sync."))
+      return lowerNVVMMmaSync(op, adaptor.getOperands(), instName, rewriter);
     auto useIntrinsic = op->getParentOfType<ModuleOp>()
                             ->getAttrOfType<BoolAttr>("weft.use_hcu_mmac");
     StringRef intrinsic = getHCUMMACName(instName);
@@ -484,6 +623,7 @@ public:
       math::MathDialect,
       func::FuncDialect,
       LLVM::LLVMDialect,
+      NVVM::NVVMDialect,
       memref::MemRefDialect,
       scf::SCFDialect,
       gpu::GPUDialect,

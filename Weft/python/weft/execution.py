@@ -68,24 +68,25 @@ def run_kernel(kernel, *args, **kwargs):
 
 
 def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=None,
+               cubin=None, cubinpath=None,
                output_dir=None, compiler=None, codegen=None,
                timeout=600, opt_level=3, env=None, pipeline=None,
                llvm_dir=None, rocm_bc=None, gpu_arch=None, **kwargs):
     """Compile to LLVM, compile and execute, or execute a supplied binary.
 
     ``compile`` needs no tensors/GPU and returns the LLVM IR path.
-    ``compile-run`` builds HSACO and executes once. ``run`` requires only hsaco:
+    ``compile-run`` builds HSACO/CUBIN and executes once. ``run`` requires only hsaco/cubin:
     ABI/grid metadata is parsed from the DSL, without lowering the body or
-    invoking a compiler. No metadata file is read. Executing requires HIP.
+    invoking a compiler. No metadata file is read. Executing requires HIP or CUDA.
     Execution returns buffers declared by @kernel_global(outputs=...).
     Build controls are reserved keywords; colliding ABI names can be positional.
     """
     if stage not in ("compile", "compile-run", "run"):
         raise ValueError("stage must be compile, compile-run or run")
-    if hsacopath is not None:
-        if hsaco is not None:
-            raise ValueError("specify only one of hsaco and hsacopath")
-        hsaco = hsacopath
+    binary_specs = [x for x in (hsaco, hsacopath, cubin, cubinpath) if x is not None]
+    if len(binary_specs) > 1:
+        raise ValueError("specify only one of hsaco, hsacopath, cubin, cubinpath")
+    hsaco = binary_specs[0] if binary_specs else None
     if stage == "run":
         if hsaco is None:
             raise ValueError("stage='run' requires hsaco")

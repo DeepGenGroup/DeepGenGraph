@@ -1,6 +1,7 @@
 // Recognize annotated online-softmax after attention tiling, while complete
 // logical rows and output-column states are still explicit. No fragment scan
 // or analysis-only loop expansion is needed.
+#include "Analysis/HardwareSpecification.h"
 #include "Conversion/WeftToBase/Passes.h"
 #include "Conversion/MaskAddBypass.h"
 #include "Dialect/Weft/IR/WeftDialect.h"
@@ -518,14 +519,19 @@ public:
       f.emitError("lazy softmax threshold must be in (0,15]"); return signalPassFailure();
     }
     if (f.empty() || f->hasAttr(Marker) || mask_add_bypass::isProtected(f)) return;
+    auto *hw = GetActiveHWSpecification(f.getContext());
+    int64_t warpSize = hw->getWarpsize();
     auto threads = f->getAttrOfType<IntegerAttr>("thread_num");
-    if (!threads || threads.getInt() <= 0 || threads.getInt() > 1024 || threads.getInt() % 64) return;
+    if (!threads || threads.getInt() <= 0 || threads.getInt() > 1024 || threads.getInt() % warpSize) return;
     auto waves = f->getAttrOfType<DenseI64ArrayAttr>("weft.block_warps");
     // A row split between waves would require a workgroup vote. Do not
     // introduce the wave-owned predicate unless ownership is already known.
     if (waves) {
-      if (waves.size() != 2 || waves[1] != 1 || waves[0] != threads.getInt() / 64) return;
-    } else if (threads.getInt() > 192) {
+      int64_t expectedWarps = threads.getInt() / warpSize;
+      bool portableWave64 = hw->getKind() == HW_KIND_NVIDIA && warpSize == 32 &&
+                            waves.size() == 2 && waves[1] == 1 && waves[0] * 2 == expectedWarps;
+      if (waves.size() != 2 || waves[1] != 1 || (waves[0] != expectedWarps && !portableWave64)) return;
+    } else if (threads.getInt() > 3 * warpSize) {
       // The default square-factor placement is Mx1 for one to three waves.
       // Larger unconfigured workgroups conservatively retain exact rebasing.
       return;

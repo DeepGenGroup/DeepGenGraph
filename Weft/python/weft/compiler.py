@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_COMPILER = REPO_ROOT / "Weft/build/bin/weftc"
 LEGACY_COMPILER = REPO_ROOT / "Weft/build/src/weftc"
 DEFAULT_CODEGEN = REPO_ROOT / "Weft/GenHsaco.sh"
+DEFAULT_CUDA_CODEGEN = REPO_ROOT / "Weft/GenCubin.sh"
 
 
 class KernelBuildError(RuntimeError):
@@ -60,10 +61,14 @@ class CompiledKernel:
         """Keep the module loaded while repeatedly invoking the yielded closure."""
         from .runtime import build_launcher
         if self.hsaco is None:
-            raise KernelBuildError("No HSACO available; run llvmir_to_binary first. " +
+            raise KernelBuildError("No GPU binary (HSACO/CUBIN) available; run llvmir_to_binary first. " +
                                    "; ".join(self.skip_reasons))
         _check_artifact(self.hsaco)
         return build_launcher(self.metadata).launch_binary(self.hsaco, *args, **kwargs)
+
+    @property
+    def cubin(self):
+        return self.hsaco
 
     def save(self, **details):
         path = self.directory / "build.json"
@@ -199,10 +204,11 @@ def _resolve_compiler(compiler=None, *, env=None):
     return Path(found).resolve() if found else DEFAULT_COMPILER.resolve()
 
 
-def _resolve_codegen(codegen=None, *, env=None):
+def _resolve_codegen(codegen=None, *, env=None, is_cuda=False):
     environment = _environment(env)
     selected = codegen if codegen is not None else environment.get("WEFT_CODEGEN_PATH")
-    return Path(selected or DEFAULT_CODEGEN).expanduser().resolve()
+    default_script = DEFAULT_CUDA_CODEGEN if is_cuda else DEFAULT_CODEGEN
+    return Path(selected or default_script).expanduser().resolve()
 
 
 def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
@@ -246,8 +252,9 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
         return compiled
     llvm = compiled.directory / "kernel.ll"
     llvm.unlink(missing_ok=True)
+    target_flags = ["--target=nvidia:a100"] if str(target.get("GPU_ARCH", "")).startswith("sm_") else []
     _invoke([compiler, "--input_ir=weft.block_ir", f"--input={block}",
-             f"--output={llvm}", *config.flags(opt_level)], compiled.directory,
+             f"--output={llvm}", *target_flags, *config.flags(opt_level)], compiled.directory,
             "block-to-llvm.log", timeout, environment)
     _check_artifact(llvm)
     compiled.llvm_ir, compiled.completed_stage = llvm, "llvm"
@@ -255,37 +262,113 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
     return compiled
 
 
+def _detect_cuda_arch():
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            out = subprocess.check_output(
+                [nvidia_smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                stderr=subprocess.DEVNULL, text=True, timeout=5,
+            )
+            cap = out.strip().splitlines()[0].strip().replace(".", "")
+            if cap.isdigit():
+                return f"sm_{cap}"
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+    return "sm_80"
+
+
 @dataclass(frozen=True)
 class Toolchain:
     llvm_dir: Path | None
     rocm_bc: Path | None
     gpu_arch: str
+    nvcc: Path | None = None
+    ptxas: Path | None = None
+    libdevice_bc: Path | None = None
 
     def __post_init__(self):
-        for name in ("llvm_dir", "rocm_bc"):
+        for name in ("llvm_dir", "rocm_bc", "nvcc", "ptxas", "libdevice_bc"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, Path(value).expanduser().resolve())
-        if not isinstance(self.gpu_arch, str) or not self.gpu_arch.startswith("gfx") or not self.gpu_arch[3:].isalnum():
-            raise ValueError("gpu_arch must be an LLVM gfx target code, e.g. gfx936")
+        valid_gfx = (isinstance(self.gpu_arch, str) and self.gpu_arch.startswith("gfx")
+                     and self.gpu_arch[3:].isalnum())
+        valid_sm = (isinstance(self.gpu_arch, str) and self.gpu_arch.startswith("sm_")
+                    and self.gpu_arch[3:].isalnum())
+        if not (valid_gfx or valid_sm):
+            raise ValueError("gpu_arch must be an LLVM gfx or NVIDIA sm_ target code, e.g. gfx936, sm_80, sm_90")
+
+    @property
+    def is_cuda(self):
+        return self.gpu_arch.startswith("sm_")
 
     @classmethod
-    def detect(cls, *, llvm_dir=None, rocm_bc=None, gpu_arch=None, env=None):
+    def detect(cls, *, llvm_dir=None, rocm_bc=None, gpu_arch=None, nvcc=None, env=None):
         environment = _environment(env)
-        # Only use explicit paths or known DTK/ROCm installations. Arbitrary
-        # upstream LLVM on PATH need not understand the target GPU.
-        def locate(explicit, variable, candidates):
+        def locate_dir(explicit, variable, candidates):
             value = explicit or environment.get(variable)
             if value:
                 return Path(value).expanduser().resolve()
             return next((Path(p) for p in candidates if Path(p).is_dir()), None)
-        return cls(locate(llvm_dir, "LLVM_DIR", ("/workspace/deepgengraph/dtk/aillvm/bin",
-                                               "/opt/dtk/aillvm/bin", "/opt/rocm/llvm/bin")),
-                   locate(rocm_bc, "ROCM_BC", ("/opt/dtk/amdgcn/bitcode", "/opt/rocm/amdgcn/bitcode")),
-                   gpu_arch or environment.get("GPU_ARCH", "gfx936"))
+
+        def locate_file(explicit, variable, candidates):
+            value = explicit or environment.get(variable)
+            if value:
+                return Path(value).expanduser().resolve()
+            return next((Path(p) for p in candidates if p and Path(p).is_file()), None)
+
+        arch = gpu_arch or environment.get("GPU_ARCH")
+        detected_rocm_bc = locate_dir(rocm_bc, "ROCM_BC", ("/opt/dtk/amdgcn/bitcode", "/opt/rocm/amdgcn/bitcode"))
+        cuda_home = environment.get("CUDA_HOME")
+        detected_nvcc = locate_file(nvcc, "NVCC", (
+            "/data2/xsl/miniconda3/envs/heddle/bin/nvcc",
+            str(Path(cuda_home) / "bin/nvcc") if cuda_home else None,
+            "/usr/local/cuda/bin/nvcc",
+            shutil.which("nvcc", path=environment.get("PATH", os.defpath)),
+        ))
+
+        if arch is None:
+            if detected_rocm_bc is None and detected_nvcc is not None:
+                arch = _detect_cuda_arch()
+            else:
+                arch = "gfx936"
+
+        if arch.startswith("sm_"):
+            cuda_root = detected_nvcc.parent.parent if detected_nvcc is not None else (
+                Path(cuda_home) if cuda_home else Path("/usr/local/cuda"))
+            detected_ptxas = locate_file(None, "PTXAS", (
+                str(cuda_root / "bin/ptxas"),
+                "/data2/xsl/miniconda3/envs/heddle/bin/ptxas",
+                "/usr/local/cuda/bin/ptxas",
+                shutil.which("ptxas", path=environment.get("PATH", os.defpath)),
+            ))
+            detected_libdevice = locate_file(None, "LIBDEVICE_BC", (
+                str(cuda_root / "nvvm/libdevice/libdevice.10.bc"),
+                "/data2/xsl/miniconda3/envs/heddle/nvvm/libdevice/libdevice.10.bc",
+                "/usr/local/cuda/nvvm/libdevice/libdevice.10.bc",
+            ))
+            llc_on_path = shutil.which("llc", path=environment.get("PATH", os.defpath))
+            detected_llvm = locate_dir(llvm_dir, "LLVM_DIR", (
+                "/data2/xsl/install/bin",
+                str(Path(llc_on_path).parent) if llc_on_path else "/nonexistent",
+            ))
+            return cls(detected_llvm, None, arch, nvcc=detected_nvcc,
+                       ptxas=detected_ptxas, libdevice_bc=detected_libdevice)
+
+        return cls(locate_dir(llvm_dir, "LLVM_DIR", ("/workspace/deepgengraph/dtk/aillvm/bin",
+                                                   "/opt/dtk/aillvm/bin", "/opt/rocm/llvm/bin")),
+                   detected_rocm_bc, arch)
 
     def missing(self):
         missing = []
+        if self.is_cuda:
+            for tool in ("llvm-link", "opt", "llc"):
+                if self.llvm_dir is None or not os.access(self.llvm_dir / tool, os.X_OK):
+                    missing.append(f"LLVM_DIR/{tool}")
+            if self.ptxas is None or not os.access(self.ptxas, os.X_OK):
+                missing.append("PTXAS/ptxas")
+            return missing
         for tool in ("llvm-link", "opt", "llc", "ld.lld"):
             if self.llvm_dir is None or not os.access(self.llvm_dir / tool, os.X_OK):
                 missing.append(f"LLVM_DIR/{tool}")
@@ -304,12 +387,18 @@ class Toolchain:
             result["LLVM_DIR"] = str(self.llvm_dir)
         if self.rocm_bc is not None:
             result["ROCM_BC"] = str(self.rocm_bc)
+        if self.nvcc is not None:
+            result["NVCC"] = str(self.nvcc)
+        if self.ptxas is not None:
+            result["PTXAS"] = str(self.ptxas)
+        if self.libdevice_bc is not None:
+            result["LIBDEVICE_BC"] = str(self.libdevice_bc)
         return result
 
 
 def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
                      timeout=600, opt_level=3, env=None):
-    """Optionally produce HSACO; missing tools leave LLVM and a recorded reason.
+    """Optionally produce HSACO or CUBIN; missing tools leave LLVM and a recorded reason.
 
     An explicitly supplied alternative codegen script owns its own toolchain
     detection. A compiler failure is always an error, never a skipped stage.
@@ -318,32 +407,35 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
     if compiled.llvm_ir is None:
         raise ValueError("llvmir_to_binary requires a completed LLVM stage")
     _check_artifact(compiled.llvm_ir)
-    codegen = _resolve_codegen(codegen, env=env)
     if toolchain is None:
         manifest = compiled.directory / "build.json"
         saved = json.loads(manifest.read_text()) if manifest.exists() else {}
         toolchain = Toolchain.detect(gpu_arch=saved.get("target", {}).get("GPU_ARCH"), env=env)
+    codegen = _resolve_codegen(codegen, env=env, is_cuda=toolchain.is_cuda)
     environment = _environment(env)
     environment.update(toolchain.environment())
     compiled.hsaco, compiled.completed_stage = None, "llvm"
     compiled.skip_reasons.clear()
     compiled.save(codegen=str(codegen), opt_level=opt_level,
                   environment={k: environment[k] for k in
-                               ("LLVM_DIR", "ROCM_BC", "GPU_ARCH", "GPU_FEATURES", "DWARF_VERSION")
+                               ("LLVM_DIR", "ROCM_BC", "GPU_ARCH", "GPU_FEATURES", "DWARF_VERSION",
+                                "NVCC", "PTXAS", "LIBDEVICE_BC", "PTX_CPU", "PTX_FEATURES")
                                if k in environment})
-    missing = toolchain.missing() if codegen == DEFAULT_CODEGEN.resolve() else []
+    default_script = (DEFAULT_CUDA_CODEGEN if toolchain.is_cuda else DEFAULT_CODEGEN).resolve()
+    missing = toolchain.missing() if codegen == default_script else []
     if not codegen.is_file():
         missing.append(str(codegen))
     if missing:
         compiled.skip_reasons.append("binary generation skipped: missing " + ", ".join(missing))
         compiled.save()
         return compiled
-    binary = compiled.directory / "kernel.hsaco"
+    binary = compiled.directory / ("kernel.cubin" if toolchain.is_cuda else "kernel.hsaco")
+    log_name = "llvm-to-cubin.log" if toolchain.is_cuda else "llvm-to-hsaco.log"
     binary.unlink(missing_ok=True)
     _invoke(["bash", codegen, compiled.llvm_ir, str(opt_level), binary],
-            compiled.directory, "llvm-to-hsaco.log", timeout, environment)
+            compiled.directory, log_name, timeout, environment)
     _check_artifact(binary)
-    compiled.hsaco, compiled.completed_stage = binary, "hsaco"
+    compiled.hsaco, compiled.completed_stage = binary, ("cubin" if toolchain.is_cuda else "hsaco")
     compiled.save()
     return compiled
 
@@ -356,25 +448,25 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=None,
     Each build uses an isolated directory. Missing binary tools stop at LLVM;
     inspect completed_stage/skip_reasons to distinguish this from a full build.
     """
-    if stage not in ("graph_ir", "block_ir", "llvm", "hsaco"):
-        raise ValueError("stage must be graph_ir, block_ir, llvm or hsaco")
+    if stage not in ("graph_ir", "block_ir", "llvm", "hsaco", "cubin"):
+        raise ValueError("stage must be graph_ir, block_ir, llvm, hsaco or cubin")
     _validate_build(timeout, opt_level)
     if pipeline is None and isinstance(kernel, Kernel):
         pipeline = kernel.options.get("pipeline")
     config = PipelineConfig.load(pipeline)
     environment = _environment(env)
     environment.update(config.environment)
-    codegen = _resolve_codegen(codegen, env=environment)
+    toolchain = Toolchain.detect(llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch, env=env)
+    codegen = _resolve_codegen(codegen, env=environment, is_cuda=toolchain.is_cuda)
     compiled = ast_to_graphir(parse_and_get_ast(kernel), output_dir=output_dir)
     if Path(codegen).is_file():
-        shutil.copyfile(codegen, compiled.directory / "GenHsaco.sh")
-    toolchain = Toolchain.detect(llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch, env=env)
+        shutil.copyfile(codegen, compiled.directory / ("GenCubin.sh" if toolchain.is_cuda else "GenHsaco.sh"))
     compiled.save(stage=stage, pipeline=config.to_dict(), target=toolchain.environment())
     if stage == "graph_ir":
         return compiled
     graphir_to_llvmir(compiled, pipeline=config, stage="block_ir" if stage == "block_ir" else "llvm",
                      compiler=compiler, timeout=timeout, opt_level=opt_level, env=env)
-    if stage == "hsaco":
+    if stage in ("hsaco", "cubin"):
         llvmir_to_binary(compiled, codegen=codegen, timeout=timeout, opt_level=opt_level,
                          env=environment, toolchain=toolchain)
     return compiled
