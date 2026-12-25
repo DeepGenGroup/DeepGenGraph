@@ -21,6 +21,7 @@ add_weft_library(WeftAnalysis
   MLIRFunctionInterfaces
   MLIRLoopLikeInterface
   MLIRLLVMDialect
+  MLIRNVVMDialect
   MLIRROCDLDialect
   MLIRIR
   MLIRAffineDialect

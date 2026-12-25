@@ -687,9 +687,10 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
     // Determine the widest legal, exportable transfer *before* choosing XOR
     // bits. Keep the plain layout as a fallback and re-prove the inverse map.
     const auto &plain = gp.candidates.back();
-    if (!fixed && !explicitSwizzle && options.searchSwizzles && !matrixBytes &&
+    if (!fixed && !explicitSwizzle && options.searchSwizzles &&
+        (!matrixBytes || hw.getKind() == HW_KIND_NVIDIA) &&
         plain.legal && plain.exportable && !plain.copies.empty()) {
-      unsigned packetBytes = 0;
+      unsigned packetBytes = matrixBytes;
       for (const auto &copy : plain.copies)
         packetBytes = std::max(packetBytes, copy.bytesPerLane);
       if (!packetBytes) packetBytes = 16; // Synchronous vector copies.

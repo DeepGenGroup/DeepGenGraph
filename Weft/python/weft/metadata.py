@@ -1,4 +1,4 @@
-"""Serializable kernel declarations shared by compilation and HIP launch.
+"""Serializable kernel declarations shared by compilation and GPU launch.
 
 Dimension expressions are stored as trees, never evaluated as Python source.
 The exported ABI uses one pointer per buffer and signed i64 for index scalars.
@@ -88,8 +88,16 @@ class KernelMetadata:
     grid: tuple
     block: tuple
     outputs: tuple[str, ...] = ()
+    static_shared_bytes: int = 0
+    dynamic_shared_bytes: int = 0
+    gpu_arch: str | None = None
 
     def __post_init__(self):
+        if self.gpu_arch is not None and not isinstance(self.gpu_arch, str):
+            raise ValueError("gpu_arch must be a target string")
+        if any(type(n) is not int or not 0 <= n <= 0xffffffff
+               for n in (self.static_shared_bytes, self.dynamic_shared_bytes)):
+            raise ValueError("shared memory sizes must be nonnegative uint32 byte counts")
         names = [arg.name for arg in self.arguments]
         if not self.name.isidentifier() or any(not n.isidentifier() for n in names) or len(set(names)) != len(names):
             raise ValueError("kernel and argument names must be unique identifiers")
@@ -106,6 +114,10 @@ class KernelMetadata:
             raise ValueError("outputs must name distinct global buffer arguments")
         if any(parameters.get(name) != DType("index") for name in self.symbols):
             raise ValueError("dimensions must bind to same-named index arguments")
+
+    @property
+    def is_cuda(self):
+        return self.gpu_arch.startswith("sm_") if self.gpu_arch else self.dynamic_shared_bytes > 0
 
     @property
     def symbols(self):
@@ -131,21 +143,28 @@ class KernelMetadata:
         for arg in self.arguments:
             if isinstance(arg.type, BufferType) and any(evaluate(x, dimensions) <= 0 for x in arg.type.shape):
                 raise ValueError(f"buffer {arg.name} has a nonpositive runtime extent")
-        return {"kernel": self.name, "gridDims": grid, "blockDims": list(self.block)}
+        return {"kernel": self.name, "gridDims": grid, "blockDims": list(self.block),
+                "sharedMemBytes": self.dynamic_shared_bytes}
 
     def to_dict(self):
         return {"version": 1, "kernel": self.name,
                 "arguments": [arg.to_dict() for arg in self.arguments],
                 "grid": [_encode(x) for x in self.grid], "block": list(self.block),
-                "outputs": list(self.outputs)}
+                "outputs": list(self.outputs), "gpu_arch": self.gpu_arch,
+                "shared_memory": {"static_bytes": self.static_shared_bytes,
+                                  "dynamic_bytes": self.dynamic_shared_bytes}}
 
     @classmethod
     def from_dict(cls, data):
         if data.get("version") != 1:
             raise ValueError("unsupported kernel metadata version")
+        shared = data.get("shared_memory", {})
+        if not isinstance(shared, dict):
+            raise ValueError("shared_memory must be an object")
         return cls(data["kernel"], tuple(map(KernelArgument.from_dict, data["arguments"])),
                    tuple(map(_decode, data["grid"])), tuple(data["block"]),
-                   tuple(data.get("outputs", ())))
+                   tuple(data.get("outputs", ())), shared.get("static_bytes", 0),
+                   shared.get("dynamic_bytes", 0), data.get("gpu_arch"))
 
     def write(self, path):
         path = Path(path)

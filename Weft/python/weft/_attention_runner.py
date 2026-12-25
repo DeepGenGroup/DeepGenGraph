@@ -8,7 +8,7 @@ from statistics import median
 
 from .language.types import BufferType, DimExpr
 from .metadata import KernelMetadata, evaluate
-from .runtime import Launcher, benchmark_attention, require_hip
+from .runtime import Launcher, benchmark_attention, require_gpu
 
 
 def timing_summary(samples):
@@ -83,8 +83,11 @@ def attention_layout(metadata, q_len, kv_len, batch=None):
 
 def attention_main(metadata_data, test_spec, argv=None):
     """Load an existing binary, compare SDPA and record GPU event timings."""
-    parser = argparse.ArgumentParser(description='Run an existing attention HSACO; no compiler or Weft install needed')
-    parser.add_argument('--hsaco', type=Path, default=Path(__file__).with_name('kernel.hsaco'))
+    metadata = KernelMetadata.from_dict(metadata_data)
+    binary_type = 'cubin' if metadata.is_cuda else 'hsaco'
+    parser = argparse.ArgumentParser(description='Run an existing attention HSACO or CUBIN')
+    parser.add_argument('--hsaco', '--cubin', dest='binary', type=Path,
+                        default=Path(__file__).with_name(f'kernel.{binary_type}'))
     parser.add_argument('--batch', type=int, help='batch size (default: 1 for dynamic kernels)')
     parser.add_argument('--q-len', type=int, default=test_spec['q_len'])
     parser.add_argument('--kv-len', type=int)
@@ -94,7 +97,7 @@ def attention_main(metadata_data, test_spec, argv=None):
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--atol', type=float, default=1e-2)
     parser.add_argument('--rtol', type=float, default=1e-2)
-    parser.add_argument('--result', type=Path, help='Defaults to test-result.json next to HSACO')
+    parser.add_argument('--result', type=Path, help='Defaults to test-result.json next to the binary')
     parser.add_argument('--describe', action='store_true', help='Print resolved ABI/shapes/grid without importing torch or HIP')
     args = parser.parse_args(argv)
     if args.kv_len is None:
@@ -103,18 +106,18 @@ def attention_main(metadata_data, test_spec, argv=None):
         parser.error('device/warmup must be nonnegative; repeat must be positive')
     if any(not math.isfinite(value) or value < 0 for value in (args.atol, args.rtol)):
         parser.error('atol and rtol must be finite and nonnegative')
-    metadata = KernelMetadata.from_dict(metadata_data)
     roles, dimensions, shapes, config = attention_layout(metadata, args.q_len, args.kv_len, args.batch)
     report = dict(kernel=metadata.name, batch=shapes['q'][0], q_len=args.q_len, kv_len=args.kv_len,
                   shapes=shapes, causal=test_spec['causal'], window=test_spec['window'],
+                  shared_memory=metadata.to_dict()['shared_memory'], gpu_arch=metadata.gpu_arch,
                   grid=config['gridDims'], block=config['blockDims'],
                   abi=[{'name': arg.name, 'type': arg.abi} for arg in metadata.arguments])
     if args.describe:
         print(json.dumps(report, indent=2))
         return report
-    if not args.hsaco.is_file():
-        raise FileNotFoundError(args.hsaco)
-    torch = require_hip()
+    if not args.binary.is_file():
+        raise FileNotFoundError(args.binary)
+    torch = require_gpu()
     if args.device >= torch.cuda.device_count():
         raise ValueError(f'GPU device {args.device} is unavailable')
     with torch.cuda.device(args.device), torch.inference_mode():
@@ -136,7 +139,7 @@ def attention_main(metadata_data, test_spec, argv=None):
             return torch.nn.functional.scaled_dot_product_attention(
                 q, kr, vr, attn_mask=mask, dropout_p=0.0,
                 is_causal=False)
-        with Launcher(metadata).launch_binary(args.hsaco, **values) as launch:
+        with Launcher(metadata).launch_binary(args.binary, **values) as launch:
             # Check the first launch too, before repeated launches could hide
             # missing stores by leaving values from a previous invocation.
             launch()
@@ -160,24 +163,25 @@ def attention_main(metadata_data, test_spec, argv=None):
                       kernel_stats_ms=kernel_stats, sdpa_stats_ms=sdpa_stats,
                       kernel_samples_ms=kernel_ms, sdpa_samples_ms=baseline_ms,
                       device=torch.cuda.get_device_name(args.device), pytorch=str(torch.__version__),
-                      hip=torch.version.hip, hsaco=str(args.hsaco.resolve()),
-                      hsaco_sha256=hashlib.sha256(args.hsaco.read_bytes()).hexdigest(),
+                      hip=torch.version.hip, cuda=torch.version.cuda,
                       metadata_sha256=hashlib.sha256(json.dumps(metadata_data, sort_keys=True).encode()).hexdigest())
+        report[binary_type] = str(args.binary.resolve())
+        report[binary_type + '_sha256'] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     for name in ('max_abs_error', 'mean_abs_error'):
         if not math.isfinite(report[name]):
             report[name] = None
-    result = args.result or args.hsaco.with_name('test-result.json')
+    result = args.result or args.binary.with_name('test-result.json')
     result.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     print(f"{'PASS' if passed else 'FAIL'}: max_abs_error={report['max_abs_error']}; "
-          f"HSACO={report['kernel_median_ms']:.6f} ms; SDPA={report['sdpa_median_ms']:.6f} ms")
+          f"{binary_type.upper()}={report['kernel_median_ms']:.6f} ms; SDPA={report['sdpa_median_ms']:.6f} ms")
     print(f'Benchmark: warmup={args.warmup}, repeat={args.repeat}, alternating order')
-    for name, stats in (('HSACO', kernel_stats), ('PyTorch SDPA', sdpa_stats)):
+    for name, stats in ((binary_type.upper(), kernel_stats), ('PyTorch SDPA', sdpa_stats)):
         print(f"{name} (ms): min={stats['min']:.6f}, median={stats['median']:.6f}, "
               f"p90={stats['p90']:.6f}, max={stats['max']:.6f}")
     if report['acc'] is None:
-        print('acc=unavailable (HSACO median is zero)')
+        print('acc=unavailable (kernel median is zero)')
     else:
-        print(f"acc={report['acc']:.6f}x (SDPA median / HSACO median)")
+        print(f"acc={report['acc']:.6f}x (SDPA median / {binary_type.upper()} median)")
     print(f'Report: {result.resolve()}')
     if not passed:
         raise RuntimeError(f'Attention differs from SDPA; see {result}')

@@ -59,7 +59,7 @@ class StagedCompilerTests(unittest.TestCase):
         self.assertIsNone(reopened.module)
         self.assertEqual(reopened.metadata, compiled.metadata)
         self.assertEqual(reopened.launch_config(qLen=129, kvLen=11, batch=3)['gridDims'],
-                         [2, self.example['H'], 3])
+                         [2 * self.example['H'] * 3, 1, 1])
         self.assertTrue((compiled.directory / 'kernel.ast.txt').is_file())
 
     def test_pipeline_json_and_rebuild_failure_invalidates_artifacts(self):
@@ -102,6 +102,51 @@ class StagedCompilerTests(unittest.TestCase):
             flags = PipelineConfig({'math': mode}).flags(3)
             self.assertFalse(any(flag.endswith('=approx') for flag in flags))
 
+    def test_a100_causal_lazy_rebase_preserves_row_ownership(self):
+        if not compiler.DEFAULT_COMPILER.is_file():
+            self.skipTest('requires weftc')
+        # With 128 rows on four warps, block_repeat and warp_inst_unroll
+        # can both produce a 4x1 register tile but assign different rows.
+        built = compiler.compile_kernel(self.kernel, stage='llvm', gpu_arch='sm_80',
+                                        compiler=compiler.DEFAULT_COMPILER,
+                                        output_dir=self.directory)
+        log = (built.directory / 'block-to-llvm.log').read_text()
+        self.assertRegex(log, r'Block lazy softmax base: scaled-state=[1-9]')
+        self.assertIn('@llvm.nvvm.vote.any.sync', built.llvm_ir.read_text())
+        self.assertGreater(built.metadata.dynamic_shared_bytes, 0)
+        self.assertLessEqual(built.metadata.dynamic_shared_bytes,
+                             self.kernel.options['shm_max_budget'])
+
+    def test_shared_memory_tracks_final_storage_across_targets(self):
+        if not compiler.DEFAULT_COMPILER.is_file():
+            self.skipTest('requires weftc')
+        kernel = runpy.run_path(str(EXAMPLE.with_name('gemm_dyn_shape.py')))['Gemm']
+        for arch, override, budget, static, dynamic in (
+                ('sm_80', {}, 131072, 0, 16384),
+                ('sm_80', {}, 8192, 0, 8192),  # Reject double buffering, then retry.
+                ('sm_80', {'dynamic-shm': False}, 131072, 16384, 0),
+                ('gfx936', {}, 131072, 16384, 0)):
+            with self.subTest(arch=arch, override=override, budget=budget):
+                kernel.options['shm_max_budget'] = budget
+                config = PipelineConfig.load(kernel.options['pipeline'])
+                config.options.update({'dump-llvm-passes': False, **override})
+                built = compiler.compile_kernel(kernel, stage='llvm', gpu_arch=arch,
+                                               pipeline=config, output_dir=self.directory)
+                metadata = CompiledKernel.load(built.directory).metadata
+                self.assertEqual(metadata, built.metadata)
+                self.assertEqual(metadata.gpu_arch, arch)
+                self.assertEqual(metadata.dynamic_shared_bytes, dynamic)
+                self.assertEqual(metadata.static_shared_bytes, static)
+                ir = built.llvm_ir.read_text()
+                self.assertIn('!weft.shared_memory', ir)
+                if dynamic:
+                    self.assertRegex(ir, r'@__weft_dynamic_shared = external .*addrspace\(3\) global \[0 x i8\]')
+                    self.assertIn('@__weft_dynamic_shared_bytes', ir)
+                    self.assertNotIn('@shm_', ir)
+                else:
+                    self.assertIn('@shm_', ir)
+                    self.assertNotIn('@__weft_dynamic_shared', ir)
+
     def test_pass_managed_scheduling(self):
         internal = {'prefetch-packets', 'retain-fragment-words',
                     'pv-interleave', 'lazy-softmax-base', 'local-reduce-tree',
@@ -127,9 +172,12 @@ class StagedCompilerTests(unittest.TestCase):
         if not weftc.is_file():
             self.skipTest('requires weftc')
         # Stop at FragmentIR to check the early reorder path without GPU codegen.
-        built = compiler.compile_kernel(self.kernel, stage='block_ir', compiler=weftc,
+        # The causal example now computes its own flattened workgroup order.
+        path = EXAMPLE.with_name('mha_noncausal_dynshape.py')
+        kernel = runpy.run_path(str(path))[path.stem]
+        built = compiler.compile_kernel(kernel, stage='block_ir', compiler=weftc,
                                         output_dir=self.directory, gpu_arch='gfx936')
-        config = PipelineConfig.load(self.kernel.options['pipeline'])
+        config = PipelineConfig.load(kernel.options['pipeline'])
         dump = self.directory / 'fragment.mlir'
         result = subprocess.run(
             [weftc, '--input_ir=weft.block_ir', f'--input={built.block_ir}',

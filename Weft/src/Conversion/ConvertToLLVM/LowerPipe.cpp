@@ -47,6 +47,53 @@ struct LDSLoadToLLVM : ConvertOpToLLVMPattern<LDSLoadOp> {
   }
 };
 
+struct AlignedVectorStoreToLLVM : ConvertOpToLLVMPattern<vector::StoreOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(vector::StoreOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &r) const override {
+    auto alignAttr = op->getAttrOfType<IntegerAttr>("weft.alignment");
+    auto vecTy = op.getVectorType();
+    auto memTy = op.getMemRefType();
+    if (!alignAttr || alignAttr.getInt() <= 0 ||
+        !llvm::isPowerOf2_64(alignAttr.getInt()) ||
+        vecTy.getRank() != 1 || vecTy.isScalable() ||
+        !memTy.isLastDimUnitStride())
+      return failure();
+    Type llvmVecTy = getTypeConverter()->convertType(vecTy);
+    if (!llvmVecTy)
+      return failure();
+    Value dataPtr = getStridedElementPtr(r, op.getLoc(), memTy,
+                                         adaptor.getBase(), adaptor.getIndices());
+    r.replaceOpWithNewOp<LLVM::StoreOp>(
+        op, adaptor.getValueToStore(), dataPtr,
+        static_cast<unsigned>(alignAttr.getInt()));
+    return success();
+  }
+};
+
+struct AlignedVectorLoadToLLVM : ConvertOpToLLVMPattern<vector::LoadOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(vector::LoadOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &r) const override {
+    auto alignAttr = op->getAttrOfType<IntegerAttr>("weft.alignment");
+    auto vecTy = op.getVectorType();
+    auto memTy = op.getMemRefType();
+    if (!alignAttr || alignAttr.getInt() <= 0 ||
+        !llvm::isPowerOf2_64(alignAttr.getInt()) ||
+        vecTy.getRank() != 1 || vecTy.isScalable() ||
+        !memTy.isLastDimUnitStride())
+      return failure();
+    Type llvmVecTy = getTypeConverter()->convertType(vecTy);
+    if (!llvmVecTy)
+      return failure();
+    Value dataPtr = getStridedElementPtr(r, op.getLoc(), memTy,
+                                         adaptor.getBase(), adaptor.getIndices());
+    r.replaceOpWithNewOp<LLVM::LoadOp>(
+        op, llvmVecTy, dataPtr, static_cast<unsigned>(alignAttr.getInt()));
+    return success();
+  }
+};
+
 // LLVM represents an n-D vector as nested arrays of 1-D vectors.  Array
 // indices on llvm.extractvalue/insertvalue have to be constants, so the
 // standard Vector-to-LLVM patterns cannot lower a scalar access with a
@@ -261,6 +308,8 @@ struct VectorToLLVMPass : public PassWrapper<VectorToLLVMPass, OperationPass<Mod
     LLVMTypeConverter converter(&getContext(), options);
     RewritePatternSet patterns(&getContext());
     patterns.add<LDSLoadToLLVM>(converter);
+    patterns.add<AlignedVectorStoreToLLVM, AlignedVectorLoadToLLVM>(
+        converter, PatternBenefit(2));
     mlir::vector::populateVectorTransferLoweringPatterns(patterns);
     patterns.add<VectorTypeCastOpIndexBitwidthConversion>(
         converter, PatternBenefit(2));

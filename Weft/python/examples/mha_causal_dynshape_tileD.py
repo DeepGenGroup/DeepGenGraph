@@ -42,7 +42,7 @@ VType = wl.global_mem(
     (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v", alignment=16
 )
 OType = wl.global_mem(
-    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), alignment=16
 )
 
 @kernel_global(

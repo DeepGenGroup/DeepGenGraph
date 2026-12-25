@@ -79,8 +79,8 @@ class LanguageTests(unittest.TestCase):
         self.assertIn("weftgraph.dim_args = {batch = 6 : i64, kvLen = 5 : i64, qLen = 4 : i64}", text)
         self.assertIn("weftgraph.buffer_bindings", text)
         self.assertIn("0xFF800000 : f32", text)
-        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097, batch=3)["gridDims"], [33, 32, 3])
-        self.assertEqual(module.launch_config(qLen=1, kvLen=1, batch=1)["gridDims"], [1, 32, 1])
+        self.assertEqual(module.launch_config(qLen=4100, kvLen=4097, batch=3)["gridDims"], [33 * 32 * 3, 1, 1])
+        self.assertEqual(module.launch_config(qLen=1, kvLen=1, batch=1)["gridDims"], [32, 1, 1])
         with self.assertRaisesRegex(ValueError, "missing runtime"):
             module.launch_config(qLen=32, kvLen=32)
         with self.assertRaisesRegex(ValueError, "positive integer"):

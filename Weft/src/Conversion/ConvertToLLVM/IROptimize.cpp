@@ -30,6 +30,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -305,6 +306,7 @@ struct IssueNode {
   Value buffer;
   bool write = false;
   bool mma = false;
+  bool matrixRead = false;
   SmallVector<unsigned, 4> successors, predecessors;
   unsigned pending = 0;
   unsigned readyAt = 0;
@@ -318,12 +320,13 @@ struct IssueNode {
 static bool isSchedulableRegisterMMA(Operation *op) {
   // The validated instruction contract determines scheduling eligibility;
   // has_side_effects only controls generic MLIR side-effect reasoning.
-  return thread_schedule::mma(op);
+  return thread_schedule::mma(op) || isa<NVVM::MmaOp>(op);
 }
 
 // 把 op 分类成调度节点。LDS 合并和调度都用这里的分类。
 static IssueNode classifyIssue(Operation *op,
-                               bool preserveFragmentSchedule = false) {
+                               bool preserveFragmentSchedule = false,
+                               bool allowMatrixRead = false) {
   IssueNode node{op, IssueKind::Boundary, {}};
   node.mma = isSchedulableRegisterMMA(op);
   // Keep the logical read-ahead boundary while scalar LDS accesses are being
@@ -338,6 +341,17 @@ static IssueNode classifyIssue(Operation *op,
   if (node.mma) {
     node.kind = IssueKind::Compute;
     return node;
+  }
+  if (allowMatrixRead) {
+    if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(op);
+        read && !read.isBlockForm() &&
+        isa<BaseMemRefType>(read.getSrc().getType())) {
+      node.kind = IssueKind::Memory;
+      node.buffer = read.getSrc();
+      node.write = false;
+      node.matrixRead = true;
+      return node;
+    }
   }
   // Only ordinary synchronous accesses: no masked transfers, async copies,
   // atomics, volatile LLVM loads, calls or opaque assembly.
@@ -666,6 +680,14 @@ static uint64_t registerDataBits(Type type) {
     return std::min<uint64_t>(4096, vector.getNumElements() *
                                   registerDataBits(vector.getElementType()));
   }
+  if (auto st = dyn_cast<LLVM::LLVMStructType>(type)) {
+    if (st.isOpaque())
+      return 0;
+    uint64_t total = 0;
+    for (Type elem : st.getBody())
+      total = std::min<uint64_t>(4096, total + registerDataBits(elem));
+    return total;
+  }
   if (auto number = dyn_cast<FloatType>(type))
     return number.getWidth();
   if (auto number = dyn_cast<IntegerType>(type))
@@ -679,13 +701,15 @@ static uint64_t registerDataBits(Type type) {
 static void scheduleIssueWindow(SmallVectorImpl<IssueNode> &nodes,
                                 bool preserveFragmentSchedule) {
   bool hasMemory = false, hasCompute = false, hasMMA = false,
-       hasOtherCompute = false;
+       hasOtherCompute = false, hasFragmentAnchor = false;
   for (const auto &node : nodes) {
     hasMemory |= node.kind == IssueKind::Memory;
     hasCompute |= node.kind == IssueKind::Compute;
     hasMMA |= node.mma;
     hasOtherCompute |= node.kind == IssueKind::Compute && !node.mma;
+    hasFragmentAnchor |= node.op->hasAttr(FragmentLDSAnchor);
   }
+  bool fixedLDSOrder = preserveFragmentSchedule && hasFragmentAnchor;
   // Prefetched operands may all precede the final anchor. A register-only
   // tail still has useful MMA/reduction overlap even with no remaining load.
   if (!hasCompute || (!hasMemory &&
@@ -703,7 +727,8 @@ static void scheduleIssueWindow(SmallVectorImpl<IssueNode> &nodes,
   // previousFixed：上一条 MMA；有 Fragment 计划时也包含内存操作。
   // pairs：依赖检查次数，超过预算就放弃调度，此时还没有移动任何 IR。
   SmallVector<unsigned> accesses;
-  std::optional<unsigned> previousFixed;
+  SmallVector<unsigned, 16> pendingNonMMACompute;
+  std::optional<unsigned> previousFixed, previousMatrixRead;
   uint64_t pairs = 0;
   for (auto [index, node] : llvm::enumerate(nodes)) {
     llvm::SmallDenseSet<unsigned, 8> definitions;
@@ -714,10 +739,20 @@ static void scheduleIssueWindow(SmallVectorImpl<IssueNode> &nodes,
     }
     for (unsigned from : definitions)
       edge(from, index);
+    if (node.kind == IssueKind::Compute && !node.mma)
+      pendingNonMMACompute.push_back(index);
+    if (node.matrixRead) {
+      for (unsigned prev : pendingNonMMACompute)
+        edge(prev, index);
+      pendingNonMMACompute.clear();
+      if (previousMatrixRead)
+        edge(*previousMatrixRead, index);
+      previousMatrixRead = index;
+    }
     // The fragment pass already chose the LDS issue slots. Preserve the whole
     // memory/MMA subsequence, not just MMA order, while scheduling ready scalar
     // consumers around it. Coalescing still treats anchors as hard boundaries.
-    if (node.mma || (preserveFragmentSchedule && node.kind == IssueKind::Memory)) {
+    if (node.mma || (!node.matrixRead && fixedLDSOrder && node.kind == IssueKind::Memory)) {
       if (previousFixed)
         edge(*previousFixed, index);
       previousFixed = index;
@@ -893,7 +928,8 @@ static void reorderUnrolledOperations(func::FuncOp function) {
     for (Operation &op : *block)
       operations.push_back(&op);
     for (Operation *op : operations) {
-      IssueNode node = classifyIssue(op, preserveFragmentSchedule);
+      IssueNode node = classifyIssue(op, preserveFragmentSchedule,
+                                     /*allowMatrixRead=*/true);
       if (node.kind == IssueKind::Boundary) {
         flush();
         continue;

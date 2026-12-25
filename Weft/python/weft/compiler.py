@@ -4,11 +4,12 @@ No torch/HIP dependency is needed until a compiled kernel is launched.
 HSACO generation uses Weft/GenHsaco.sh and its LLVM_DIR, ROCM_BC,
 GPU_ARCH, GPU_FEATURES and DWARF_VERSION environment variables.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import ast
 import json
 import math
 import os
+import re
 import signal
 import shutil
 from pathlib import Path
@@ -211,6 +212,19 @@ def _resolve_codegen(codegen=None, *, env=None, is_cuda=False):
     return Path(selected or default_script).expanduser().resolve()
 
 
+def _shared_memory_bytes(llvm_ir):
+    """Read weftc's final physical allocation, independent of the DSL budget."""
+    text = llvm_ir.read_text()
+    ref = re.search(r'^!weft\.shared_memory = !\{!(\d+)\}$', text, re.M)
+    if ref:
+        sizes = re.search(r'^!' + ref[1] + r' = !\{i32 (\d+), i32 (\d+)\}$', text, re.M)
+        if sizes:
+            return int(sizes[1]), int(sizes[2])
+    if '!weft.shared_memory' in text or '@__weft_dynamic_shared' in text:
+        raise KernelBuildError(f"invalid shared memory metadata in {llvm_ir}")
+    return 0, 0  # Legacy compiler without launch metadata, static storage only.
+
+
 def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
                      timeout=600, opt_level=3, env=None):
     """Run GraphIR -> BlockIR -> LLVM using the selected JSON pass options."""
@@ -236,6 +250,9 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
     _check_artifact(compiled.graph_ir)
     # Invalidate later stages before rebuilding so failures cannot reuse binaries.
     compiled.block_ir = compiled.llvm_ir = compiled.hsaco = None
+    compiled.metadata = replace(compiled.metadata, static_shared_bytes=0, dynamic_shared_bytes=0,
+                                gpu_arch=None)
+    compiled.metadata.write(compiled.directory / "metadata.json")
     compiled.completed_stage = "graph_ir"
     compiled.skip_reasons.clear()
     compiled.save(compiler=str(compiler), pipeline=config.to_dict(), target=target, opt_level=opt_level,
@@ -257,6 +274,10 @@ def graphir_to_llvmir(compiled, *, pipeline=None, stage="llvm", compiler=None,
              f"--output={llvm}", *target_flags, *config.flags(opt_level)], compiled.directory,
             "block-to-llvm.log", timeout, environment)
     _check_artifact(llvm)
+    static, dynamic = _shared_memory_bytes(llvm)
+    compiled.metadata = replace(compiled.metadata, static_shared_bytes=static,
+                                dynamic_shared_bytes=dynamic, gpu_arch=target["GPU_ARCH"])
+    compiled.metadata.write(compiled.directory / "metadata.json")
     compiled.llvm_ir, compiled.completed_stage = llvm, "llvm"
     compiled.save()
     return compiled
@@ -435,6 +456,9 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
     _invoke(["bash", codegen, compiled.llvm_ir, str(opt_level), binary],
             compiled.directory, log_name, timeout, environment)
     _check_artifact(binary)
+    if compiled.metadata.gpu_arch != toolchain.gpu_arch:
+        compiled.metadata = replace(compiled.metadata, gpu_arch=toolchain.gpu_arch)
+        compiled.metadata.write(compiled.directory / "metadata.json")
     compiled.hsaco, compiled.completed_stage = binary, ("cubin" if toolchain.is_cuda else "hsaco")
     compiled.save()
     return compiled

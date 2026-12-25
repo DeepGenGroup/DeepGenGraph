@@ -1,6 +1,7 @@
 """Portable runners must work without Weft, torch, HIP or a compiler at export."""
 import ast
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 from pathlib import Path
 import runpy
@@ -37,7 +38,7 @@ class ExportTests(unittest.TestCase):
 
     def test_four_variants_export_and_describe_without_dependencies(self):
         for name, causal, window, heads, grid_1d in (
-                ('mha_causal_dynshape.py', True, None, 32, False),
+                ('mha_causal_dynshape.py', True, None, 32, True),
                 ('mha_noncausal_dynshape.py', False, None, 32, False),
                 ('gqa_attention_causal_dynshape.py', True, None, 8, True),
                 ('swa_attention_causal_dynshape.py', True, 512, 32, True)):
@@ -51,7 +52,7 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(report['shapes']['k'], [batch, heads, 131, 128])
                 expected_grid = [2 * 32 * batch, 1, 1] if grid_1d else [2, 32, batch]
                 self.assertEqual(report['grid'], expected_grid)
-                self.assertEqual(report['block'], [256, 1, 1])
+                self.assertEqual(report['block'], list(metadata.block))
                 self.assertEqual(report['window'], window)
                 self.assertIs(report['causal'], causal)
                 defaults = self.describe()
@@ -62,6 +63,16 @@ class ExportTests(unittest.TestCase):
                         self.assertEqual(node.level, 0)
                         self.assertFalse(node.module.startswith('weft'))
                 self.assertTrue((self.directory / 'GenHsaco.sh').is_file())
+
+    def test_cuda_standalone_contains_dynamic_launch_support(self):
+        metadata = replace(self.metadata('mha_causal_dynshape_tileD.py'), gpu_arch='sm_80',
+                           dynamic_shared_bytes=16384)
+        export_attention_runner(metadata, self.output, causal=True)
+        report = self.describe()
+        self.assertEqual(report['shared_memory'], {'static_bytes': 0, 'dynamic_bytes': 16384})
+        self.assertEqual(report['gpu_arch'], 'sm_80')
+        self.assertTrue((self.directory / 'GenCubin.sh').is_file())
+        self.assertIn('_CUDA', runpy.run_path(str(self.output)))
 
     def test_reordered_signature_and_standalone_launcher_binding(self):
         original = self.metadata('gqa_attention_causal_dynshape.py')

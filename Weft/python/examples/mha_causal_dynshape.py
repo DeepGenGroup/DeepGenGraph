@@ -1,10 +1,11 @@
 """动态因果 attention：用户在 run 中选择模式、准备输入并校验。
 
 CPU 编译：PYTHONPATH=Weft/python python3 本文件 --stage compile
-完整执行：--stage compile-run --batch 4；仅执行：--stage run --hsacopath kernel.hsaco
+完整执行：--stage compile-run --kernel tileD --batch 4；仅执行：--stage run --hsacopath kernel.hsaco
 调用形式：mha_causal_dynshape[dict(stage=stage)](q, k, v, o, qlen, kvlen, batch)
 compile 返回 LLVM IR 路径；执行模式返回 O；metadata 均自动从 DSL 解析生成。
-GPU baseline 使用 FA_SO_PATH 指定的 flash_attn_2_cuda.fwd。
+离线 CUDA：--stage run --cubin Weft/ktest.cubin（自动识别 tileD 入口）。
+CUDA 默认对比 NVIDIA cuDNN；设置 FA_SO_PATH 时同时对比 flash_attn_2_cuda.fwd。
 causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
 全局缓冲区使用连续 BHSD 物理布局，尾块用 mask 处理。
 """
@@ -12,13 +13,21 @@ causal 使用右下对齐：kj <= qi + kvLen - qLen；全遮蔽行输出零。
 from pathlib import Path
 
 import weft.language as wl
-from weft import kernel_global
-from weft.language import _BlockIdx, _ThreadIdx
+from weft import PipelineConfig, kernel_global
+from weft.language import _BlockIdx
 
 
 H, D = 32, 128
-BM, BN = 128, 128
+BM, BN = 64, 64
 B, SQ, SK = wl.dim("batch"), wl.dim("qLen"), wl.dim("kvLen")  # 运行期维度，不是 constexpr
+
+# 一维 grid 已在 DSL 中重排，避免后端再次重排。
+PIPELINE = PipelineConfig.load(Path(__file__).with_name("attention.causal.pipeline.json"))
+PIPELINE.options.update({
+    "workgroup-group-size": 0,
+    "workgroup-reverse": False,
+    "workgroup-flatten-batch": False,
+})
 
 QType = wl.global_mem(
     (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), role="q",alignment=16
@@ -30,32 +39,56 @@ VType = wl.global_mem(
     (B, H, SK, D), wl.f16, strides=(H * SK * D, SK * D, D, 1), role="v",alignment=16
 )
 OType = wl.global_mem(
-    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1)
+    (B, H, SQ, D), wl.f16, strides=(H * SQ * D, SQ * D, D, 1), alignment=16
 )
 
 @kernel_global(
-    grid=(wl.cdiv(SQ, BM), H, B),
-    block=(256, 1, 1),
+    grid=(wl.cdiv(SQ, BM) * H * B, 1, 1),
+    block=(128, 1, 1),
     query_tile=BM,
     finite_scores=True,
-    attention_tiles=(32, 32),
+    attention_tiles=False,
     block_warps=(4, 1),
-    pipeline=Path(__file__).with_name("attention.causal.pipeline.json"),
+    pipeline=PIPELINE,
     outputs=("O",),
-    shm_max_budget=16384,  # bytes：pipeline 化后的 shared buffer 总预算。
+    shm_max_budget= D*BN*4*2,  # bytes：pipeline 化后的 shared buffer 总预算。
 )
 def mha_causal_dynshape(Q: QType, K: KType, V: VType, O: OType,
             qLen: wl.index, kvLen: wl.index, batch: wl.index):
-    # 属性访问按需生成 gpu.block_id / gpu.thread_id，均为 index 类型。
-    # 若需要全部六个索引：bx, by, bz = _BlockIdx(); tx, ty, tz = _ThreadIdx()
-    bz = _BlockIdx().z
-    by = _BlockIdx().y
+    # 仅使用一维 bx，在 DSL 中由用户自由定义 bx -> (q_bid, by, bz) 的映射：
+    # 示例按 seqlen (num_q) 自适应选择分组宽度，同 head 连续分组提升 L2 命中，并反转 causal query 顺序。
     bx = _BlockIdx().x
+    num_q = wl.cdiv(qLen, BM)
+    # 按 num_q（即 seqlen 分块数）分档选择 group_size = 1 << group_shift（无分支 arith.select）：
+    #   num_q <= 4  (qLen <= 512)  -> shift=0 (group_size=1)  ：短序列不分组，优先铺满各 head/batch
+    #   num_q <= 16 (qLen <= 2048) -> shift=2 (group_size=4)  ：中等序列兼顾 L2 复用与 causal 均衡
+    #   num_q < 32  (qLen < 4096)  -> shift=3 (group_size=8)  ：中长序列过渡档位
+    #   num_q >= 32 (qLen >= 4096) -> shift=4 (group_size=16) ：长序列大分组，提升 K/V 的 L2 命中
+    # 用无符号 udiv + 减法替代 sdiv+urem 组合，避免 prologue 展开 4 套 64 位软件除法。
+    group_shift = wl.select(
+        num_q <= 4, 0,
+        wl.select(
+            num_q <= 16, 2,
+            wl.select(num_q < 32, 3, 4),
+        ),
+    )
+    group_size = wl.constant(1, wl.index) << group_shift
+    group_span = (H * batch) << group_shift
+    group_id = wl.udiv(bx >> (group_shift + 5), batch)
+    group_start = group_id << group_shift
+    within_group = bx - group_id * group_span
+    group_width = wl.umin(group_size, num_q - group_start)
+    hb = wl.udiv(within_group, group_width)
+    q_in_group = within_group - hb * group_width
+    q_bid = wl.in_bounds((num_q - 1) - (group_start + q_in_group), num_q)
+    by = hb % H
+    bz = wl.in_bounds(wl.udiv(hb, H), batch)
+
     scale = wl.cast(wl.constant(0.127531052, wl.f32), wl.f16)
     neg_inf = wl.constant(float("-inf"), wl.f32)
     zero = wl.constant(0.0, wl.f32)
     zero_half = wl.constant(0.0, wl.f16)
-    q0 = bx * BM
+    q0 = q_bid * BM
     causal_offset = kvLen - qLen
 
     q_mask = wl.mem_mask(starts=(q0, 0), limits=(qLen, D), shape=(BM, D))
@@ -67,11 +100,12 @@ def mha_causal_dynshape(Q: QType, K: KType, V: VType, O: OType,
 
     # 用户只携带 tile 状态；转换为 vector 和状态写回由 lowering 处理。
     q = wl.load(
-        Q, starts=(bz, by, bx * BM, 0), shape=(BM, D),
+        Q, starts=(bz, by, q0, 0), shape=(BM, D),
         mask=q_mask, other=zero_half,
     )
+    q_scaled = wl.mul(q, scale)
     # 右下对齐后的块末端；上界 <= 0 的块不读 KV，直接写零。
-    for kv0 in wl.PipelinedFor(0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN):
+    for kv0 in wl.PipelinedFor(0, wl.minimum(q0 + BM + causal_offset, kvLen), step=BN, num_stages=2 ):
         k_mask = wl.mem_mask(starts=(0, kv0), limits=(D, kvLen), shape=(D, BN))
         v_mask = wl.mem_mask(starts=(kv0, 0), limits=(kvLen, D), shape=(BN, D))
         k = wl.load(
@@ -79,7 +113,6 @@ def mha_causal_dynshape(Q: QType, K: KType, V: VType, O: OType,
             mask=k_mask, other=zero_half,
         )
 
-        q_scaled = wl.mul(q, scale)
         # 注解可省略；这里只表达逻辑 shape/dtype，不指定 shared/register。
         scores: wl.tile[(BM, BN), wl.f32] = wl.gemm(
             q_scaled, k, wl.zeros((BM, BN), wl.f32), transA=False, transB=False
@@ -116,16 +149,97 @@ def mha_causal_dynshape(Q: QType, K: KType, V: VType, O: OType,
     result = wl.div(acc, denominator)
     wl.store(
         O, wl.cast(result, wl.f16),
-        starts=(bz, by, bx * BM, 0), mask=q_mask,
+        starts=(bz, by, q0, 0), mask=q_mask,
     )
+
+
+def _select_kernel(variant, cubin):
+    """GenCubin.sh 保存 ELF 的 .text.<entry>，用对应的 DSL 解析入口和 block。"""
+    import runpy
+
+    if variant == "auto" and cubin:
+        binary = Path(cubin).expanduser().read_bytes()
+        if (b".text.mha_causal_dynshape_tileD\0" in binary
+                and b".text.mha_causal_dynshape\0" not in binary):
+            variant = "tileD"
+    if variant == "tileD":
+        source = Path(__file__).with_name("mha_causal_dynshape_tileD.py")
+        return runpy.run_path(str(source))["mha_causal_dynshape_tileD"]
+    return mha_causal_dynshape
+
+
+def _flash_baseline(path, q, k, v):
+    import sys
+
+    extension_path = Path(path).expanduser().resolve(strict=True)
+    sys.path.insert(0, str(extension_path.parent))
+    try:
+        import flash_attn_2_cuda
+    finally:
+        sys.path.pop(0)
+    if not extension_path.samefile(flash_attn_2_cuda.__file__):
+        raise ValueError(f"FlashAttention extension mismatch: {flash_attn_2_cuda.__file__}")
+
+    def baseline():
+        return flash_attn_2_cuda.fwd(
+            q, k, v, None, None, 0.0, D ** -0.5, True, -1, -1,
+            0.0, False, None, True, None, 0.0)[0]
+
+    return baseline
+
+
+def _sdpa_baseline(q, k, v):
+    import torch
+    from weft._attention_runner import attention_mask
+
+    # SDPA 的 is_causal 对非方阵按左上对齐，需显式构造右下对齐的 mask。
+    qlen, kvlen = q.shape[-2], k.shape[-2]
+    mask = None if qlen == kvlen else attention_mask(qlen, kvlen, causal=True, device=q.device)
+
+    def baseline():
+        return torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=mask is None, scale=D ** -0.5)
+
+    return baseline
+
+
+def _compare(name, baseline, invoke, first, out, args, params):
+    import torch
+    from weft._attention_runner import timing_summary
+
+    print(f"baseline={name}, causal_alignment=bottom-right", flush=True)
+    first_passed = torch.allclose(first, baseline(), atol=1e-2, rtol=1e-2)
+    oref, baseline_ms, ours_ms = invoke.benchmark(
+        baseline, warmup=args.warmup, repeat=args.repeat)
+    passed = first_passed and torch.allclose(out, oref, atol=1e-2, rtol=1e-2)
+    print("==== Pass =====" if passed else "==== Fail =====")
+    maxerror = (out.float() - oref.float()).abs().max().item()
+    print(f"maxerror={maxerror:.8g} (max absolute error)")
+    ours_stats, baseline_stats = timing_summary(ours_ms), timing_summary(baseline_ms)
+    for label, stats in (("ours", ours_stats), ("baseline", baseline_stats)):
+        print(f"{label} (ms): min={stats['min']:.6f}, median={stats['median']:.6f}, "
+              f"p90={stats['p90']:.6f}, max={stats['max']:.6f}")
+    ours, reference = ours_stats["median"], baseline_stats["median"]
+    acc = reference / ours if ours > 0 else None
+    print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}, {params}, baseline={name}")
+    return passed
+
 
 def run(argv=None):
     """用户控制输入、模式、baseline 和校验；装饰器负责编译和启动。"""
     import argparse
+    import os
+    from contextlib import nullcontext
 
     parser = argparse.ArgumentParser(description="Dynamic causal Weft attention")
     parser.add_argument("--stage", choices=("compile", "compile-run", "run"), default="compile-run")
-    parser.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
+    binary = parser.add_mutually_exclusive_group()
+    binary.add_argument("--hsacopath", "--hsaco", dest="hsacopath")
+    binary.add_argument("--cubin", "--cubinpath", help="CUDA binary from GenCubin.sh")
+    parser.add_argument("--kernel", choices=("auto", "main", "tileD"), default="auto",
+                        help="auto: detect tileD in --cubin, otherwise use the main kernel")
+    parser.add_argument("--baseline", choices=("auto", "cudnn", "fa", "both", "sdpa"), default="auto",
+                        help="auto: cuDNN on CUDA, plus FlashAttention if FA_SO_PATH is set")
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--q-len", type=int, default=4100)
     parser.add_argument("--kv-len", type=int, default=2048)
@@ -136,7 +250,7 @@ def run(argv=None):
     parser.add_argument("--output-dir")
     parser.add_argument("--pipeline")
     parser.add_argument("--compiler", help="weftc path; overrides WEFT_EXE_PATH")
-    parser.add_argument("--codegen", help="HSACO script; overrides WEFT_CODEGEN_PATH")
+    parser.add_argument("--codegen", help="HSACO/CUBIN script; overrides WEFT_CODEGEN_PATH")
     parser.add_argument("--llvm-dir")
     parser.add_argument("--rocm-bc")
     parser.add_argument("--gpu-arch")
@@ -149,14 +263,30 @@ def run(argv=None):
         raise ValueError("batch, q_len and kv_len must be positive signed i64 integers")
     if args.device < 0 or args.warmup < 0 or args.repeat <= 0:
         raise ValueError("device/warmup must be nonnegative; repeat must be positive")
-    if stage == "run" and args.hsacopath is None:
-        parser.error("--stage run requires --hsacopath")
-    if stage != "run" and args.hsacopath is not None:
-        parser.error("--hsacopath requires --stage run")
+    if stage == "run" and args.hsacopath is None and args.cubin is None:
+        parser.error("--stage run requires --hsacopath or --cubin")
+    if stage != "run" and (args.hsacopath is not None or args.cubin is not None):
+        parser.error("--hsacopath and --cubin require --stage run")
+
+    kernel = _select_kernel(args.kernel, args.cubin)
 
     q = k = v = o = None  # compile 只依赖 DSL 声明，不需要 torch 或 GPU。
     if stage in ("compile-run", "run"):
         import torch
+        from weft.runtime import _is_cuda_runtime
+
+        cuda = _is_cuda_runtime(torch)
+        fa_path = os.environ.get("FA_SO_PATH")
+        if args.baseline == "auto":
+            baselines = (["cudnn"] if cuda else []) + (["fa"] if fa_path else [])
+            if not baselines:
+                baselines = ["sdpa"]
+        else:
+            baselines = ["cudnn", "fa"] if args.baseline == "both" else [args.baseline]
+        if "fa" in baselines and not fa_path:
+            parser.error("FlashAttention requires FA_SO_PATH")
+        if (args.cubin or "cudnn" in baselines) and not cuda:
+            parser.error("--cubin and cuDNN require CUDA PyTorch")
         if args.device >= torch.cuda.device_count():
             raise ValueError(f"GPU device {args.device} is unavailable")
         with torch.cuda.device(args.device):
@@ -168,62 +298,43 @@ def run(argv=None):
 
     # [] 选择模式与编译参数，() 只传 kernel 参数；grid 从 metadata 自动计算。
     # Python 下标不支持 [stage=...]，因此使用 [dict(stage=...)]。
-    invoke = mha_causal_dynshape[dict(
-        stage=stage, hsacopath=args.hsacopath,
+    invoke = kernel[dict(
+        stage=stage, hsacopath=args.hsacopath, cubin=args.cubin,
         compiler=args.compiler, codegen=args.codegen,
         output_dir=args.output_dir, pipeline=args.pipeline, timeout=args.timeout,
         opt_level=args.opt_level, llvm_dir=args.llvm_dir, rocm_bc=args.rocm_bc,
         gpu_arch=args.gpu_arch,
     )]
     result = invoke(q, k, v, o, qlen, kvlen, batch)
-    # llvm_path = mha_causal_dynshape[dict(stage="compile")]()
-    # o = mha_causal_dynshape[dict(stage="run", hsacopath="kernel.hsaco")](q, k, v, o, qlen, kvlen, batch)
-    params = (f"op=MHA, B={batch}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
+    op = "MHA" if kernel is mha_causal_dynshape else "MHA-tileD"
+    params = (f"op={op}, B={batch}, H={H}, S_q={qlen}, S_kv={kvlen}, D={D}, "
               f"dtype=fp16, causal=True, BM={BM}, BN={BN}")
     if stage == "compile":
         print(params)
         print(f"LLVM IR 路径 = {result}")
         return result
-    o = result
-
-    # baseline、正确性策略和计时由用户定义，不封装进 kernel_global。
-    import os
-    import sys
-    from weft._attention_runner import timing_summary
-
-    extension_path = Path(os.environ["FA_SO_PATH"])
-    sys.path.insert(0, str(extension_path.parent))
-    import flash_attn_2_cuda
-    if not extension_path.samefile(flash_attn_2_cuda.__file__):
-        raise ValueError(f"FlashAttention extension mismatch: {flash_attn_2_cuda.__file__}")
-
-    def baseline():
-        return flash_attn_2_cuda.fwd(
-            q, k, v, None, None, 0.0, D ** -0.5, True, -1, -1,
-            0.0, False, None, True, None, 0.0)[0]
-
-    print("baseline=FlashAttention, causal_alignment=bottom-right")
-
+    failed = []
     with torch.cuda.device(args.device), torch.inference_mode():
-        # 先校验首次执行，防止重复执行掩盖未写入的输出。
-        first_passed = torch.allclose(o, baseline(), atol=1e-2, rtol=1e-2)
-        # 复用已编译的模块，计时区间只包含 kernel 执行。
-        oref, baseline_ms, ours_ms = invoke.benchmark(
-            baseline, warmup=args.warmup, repeat=args.repeat)
-        passed = first_passed and torch.allclose(o, oref, atol=1e-2, rtol=1e-2)
-        print("==== Pass =====" if passed else "==== Fail =====")
-        # 转为 FP32 后计算最大绝对误差，避免 FP16 减法损失精度。
-        maxerror = (o.float() - oref.float()).abs().max().item()
-        print(f"maxerror={maxerror:.8g} (max absolute error)")
-        ours_stats, baseline_stats = timing_summary(ours_ms), timing_summary(baseline_ms)
-        for name, stats in (("ours", ours_stats), ("baseline", baseline_stats)):
-            print(f"{name} (ms): min={stats['min']:.6f}, median={stats['median']:.6f}, "
-                  f"p90={stats['p90']:.6f}, max={stats['max']:.6f}")
-        ours, reference = ours_stats["median"], baseline_stats["median"]
-        acc = reference / ours if ours > 0 else None
-        print(f"ours_ms={ours:.6f}, baseline_ms={reference:.6f}, acc={acc}, {params}")
-        if not passed:
-            raise RuntimeError("Attention result differs from FlashAttention")
+        # 计时会覆盖输出；两个参考实现都要检查首次执行有无漏写。
+        first = result.clone() if len(baselines) > 1 else result
+        for backend in baselines:
+            context = nullcontext()
+            if backend == "fa":
+                name = "FlashAttention"
+                baseline = _flash_baseline(fa_path, q, k, v)
+            else:
+                name = "PyTorch SDPA"
+                baseline = _sdpa_baseline(q, k, v)
+                if backend == "cudnn":
+                    from torch.nn.attention import SDPBackend, sdpa_kernel
+                    name = "NVIDIA cuDNN"
+                    # 强制使用 cuDNN，避免将自动回退的其他实现计为 NVIDIA 库。
+                    context = sdpa_kernel(SDPBackend.CUDNN_ATTENTION)
+            with context:
+                if not _compare(name, baseline, invoke, first, result, args, params):
+                    failed.append(name)
+    if failed:
+        raise RuntimeError(f"Attention result differs from {', '.join(failed)}")
     return result
 
 

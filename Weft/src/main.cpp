@@ -92,6 +92,8 @@
 #include "mlir/Target/LLVMIR/Export.h"       // 包含 translateModuleToLLVMIR
 #include "mlir/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -105,11 +107,70 @@
 #include "llvm/TargetParser/Triple.h"
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <string>
 
 using namespace mlir;
 
 namespace {
+
+// The pipeline has already assigned lifetimes, slots and offsets. Only replace
+// physical allocations here, never reconstruct storage from logical tiles.
+static bool exportSharedMemory(llvm::Module &module, bool dynamic) {
+  auto &ctx = module.getContext();
+  auto &layout = module.getDataLayout();
+  auto *i8 = llvm::Type::getInt8Ty(ctx);
+  auto *i32 = llvm::Type::getInt32Ty(ctx);
+  SmallVector<std::pair<llvm::GlobalVariable *, uint64_t>> buffers;
+  llvm::Align baseAlign(16);
+  uint64_t bytes = 0;
+  for (auto &global : module.globals()) {
+    if (global.getAddressSpace() != 3 || global.isDeclaration() ||
+        !global.getName().starts_with("shm_"))
+      continue;
+    auto *type = global.getValueType();
+    auto alignment = global.getAlign().value_or(layout.getABITypeAlign(type));
+    baseAlign = std::max(baseAlign, alignment);
+    bytes = llvm::alignTo(bytes, alignment);
+    auto size = layout.getTypeAllocSize(type);
+    if (size.isScalable() || bytes > UINT32_MAX ||
+        size.getFixedValue() > UINT32_MAX - bytes) {
+      llvm::errs() << "Invalid shared memory size for " << global.getName() << "\n";
+      return false;
+    }
+    buffers.emplace_back(&global, bytes);
+    bytes += size.getFixedValue();
+  }
+
+  if (dynamic && bytes) {
+    // All extern .shared symbols alias the same per-block base on NVPTX.
+    // Give unpooled buffers distinct, aligned slices of that single allocation.
+    auto *base = new llvm::GlobalVariable(
+        module, llvm::ArrayType::get(i8, 0), false,
+        llvm::GlobalValue::ExternalLinkage, nullptr, "__weft_dynamic_shared",
+        nullptr, llvm::GlobalVariable::NotThreadLocal, 3);
+    base->setAlignment(baseAlign);
+    for (auto [buffer, offset] : buffers) {
+      auto *ptr = llvm::ConstantExpr::getGetElementPtr(
+          i8, base, llvm::ConstantInt::get(i32, offset));
+      buffer->replaceAllUsesWith(ptr);
+      buffer->eraseFromParent();
+    }
+    // A detached cubin must be launchable without its build directory.
+    new llvm::GlobalVariable(
+        module, i32, true, llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantInt::get(i32, bytes), "__weft_dynamic_shared_bytes",
+        nullptr, llvm::GlobalVariable::NotThreadLocal, 4);
+  }
+
+  auto integer = [&](uint64_t n) {
+    return llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, n));
+  };
+  module.getOrInsertNamedMetadata("weft.shared_memory")->addOperand(
+      llvm::MDNode::get(ctx, {integer(dynamic ? 0 : bytes),
+                              integer(dynamic ? bytes : 0)}));
+  return true;
+}
 
 LogicalResult annotateAttentionSeqLenPipeline(ModuleOp module) {
   auto attention = module.lookupSymbol<func::FuncOp>("Attn_p2");
@@ -656,6 +717,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   std::string hwKind = HW_KIND_DCU;
   std::string hwVersion = HW_VERSION_DCU_BW1000;
   bool targetSpecified = false;
+  std::optional<bool> dynamicShm;
   pipeline::ScheduleJSONOptions cpsat;
   bool cpsatStopAfter = false;
   // Named tuning options do not shift the historical positional interface.
@@ -777,6 +839,14 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
         return 1;
       }
       targetSpecified = true;
+      continue;
+    }
+    if (option.consume_front("--dynamic-shm=")) {
+      if (option != "0" && option != "1") {
+        llvm::errs() << "use --dynamic-shm=0|1\n";
+        return 1;
+      }
+      dynamicShm = option == "1";
       continue;
     }
     if (option.consume_front("--emit=")) {
@@ -1045,6 +1115,10 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   setActiveHWTarget(hwKind, hwVersion);
   const bool isCudaTarget = hwKind == HW_KIND_NVIDIA;
+  if (dynamicShm.value_or(false) && !isCudaTarget) {
+    llvm::errs() << "--dynamic-shm=1 requires an NVIDIA target\n";
+    return 1;
+  }
   const weft::Target codegenTarget = isCudaTarget ? weft::Target::CUDA : weft::Target::ROCm;
   const unsigned warpSize = isCudaTarget ? 32 : 64;
 
@@ -1112,6 +1186,11 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   bool reorderEnabled = !hasArgument(4) || StringRef(arguments[4]) == "1";
   bool packSharedEnabled = !isAblated("block-layout") &&
       (!hasArgument(5) || StringRef(arguments[5]) == "1");
+  if (isCudaTarget && packSharedEnabled) {
+    canonicalizeLDS = true;
+    if (StringRef(swizzleOptions).find("swizzle-v=") == StringRef::npos)
+      swizzleOptions = " swizzle-v=auto" + swizzleOptions;
+  }
   StringRef wmmaLayout = hasArgument(6) ? arguments[6] : "shuffle";
   StringRef mathMode = hasArgument(7) ? arguments[7] : "strict";
   if (isAblated("causal-mask")) causalMask = "off";
@@ -1869,6 +1948,8 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
         "e-p:64:64:64-p3:32:32:32-p6:32:32:32-i1:8:8-i8:8:8-i16:16:16-i32:32:32-"
         "i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-"
         "v64:64:64-v128:128:128-n16:32:64");
+    if (!exportSharedMemory(*llvmModule, dynamicShm.value_or(true)))
+      return 1;
     if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
       llvm::errs() << "Invalid NVPTX LLVM IR after translation\n";
       return 1;
@@ -1899,6 +1980,8 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
     llvm::outs().flush();
     return 0;
   }
+  if (!exportSharedMemory(*llvmModule, false))
+    return 1;
   // Registered translation already supplies MMA and convert_pack anchor
   // contracts, including strict math and cleanup-disabled configurations.
   if (!cpsat.enabled() && mathMode != "strict" && (llvmCleanup == "both" || llvmCleanup == "early"))
@@ -1982,6 +2065,7 @@ int main(int argc, char** argv) {
                  << "--qk-guard-group=-1|0..32 (default 2), "
                  << "--qk-prefetch-words=N (default 32 words/thread)\n";
     llvm::errs() << "usage: " << argv[0] << " <input.mlir> [pipeline:0|1] [output.ll] [reorder:0|1] [pack-shared:0|1] [wmma-layout:3.1|3.2|3.3|3.4] [math:strict|mmac|mmac-exp2|mmac-recip|approx] [threads:128] [block-warps:M,N] [register-lifetimes:1] [legacy-slot-11] [legacy-slot-12] [fuse-mask-add:1] [lds-reuse-words:0] [dma-pack:legacy|useKPack|noKPack] [dma-export:split32|hcu128|asm128] [qk-tile:0=auto] [vo-tile:0=auto] [--llvm-opt=0|3 (default:3)] [--llvm-cleanup=both|early|late|none (default:both; strict skips cleanup)] [--pipeline-optimize=true|false|1|0 (default true)] [--auto-pipeline-slots=0] [--auto-pipeline-distance=-1] [--shared-copy-constraints=arg:bytes[:src:dst],...] [--k-dma=128|64|64-swizzle] [--k-dma-arg=1] [--causal-mask=auto|off|i32|finite] [--hoist-lds-bases=1] [--hoist-lane-shuffles=1] [--simplify-loop-control=1] [--swizzle-q/k/v=auto|off|on|src:dst] [--swizzle-q/k/v-arg=N] [--workgroup-group-size=0] [--workgroup-reverse=false]\n";
+    llvm::errs() << "Shared memory: --dynamic-shm=0|1 (default NVIDIA 1, DCU 0)\n";
     llvm::errs() << "Attention options (default 0): --workgroup-flatten-batch=0|1\n";
     llvm::errs() << "Softmax FP16 conversion: --rounding=rne|rtz (default: rne, rtz requires --math=approx or mmac-exp2)\n";
     llvm::errs() << "Mask defaults: --causal-mask=auto --relative-mask-immediates=0|1 (default 1, target checked)\n";

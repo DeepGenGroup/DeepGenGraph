@@ -2,6 +2,7 @@
 // SharedMemoryPlan has already proved slot ownership for next-iteration DMA.
 #include "Conversion/ConvertToLLVM/Passes.h"
 #include "Analysis/LivelinessAnalyze.h"
+#include "Pipeline/LoopBufferPlan.h"
 #include "Pipeline/SharedPipelinePlan.h"
 #include "ThreadScheduleUtils.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -34,18 +35,27 @@ struct ThreadElideBackedgeBarrierPass
   }
   void runOnOperation() final {
     auto function = getOperation();
-    auto marker = function->getAttrOfType<StringAttr>(CrossMarker);
     if (function.isExternal() || !llvm::hasSingleElement(function.getBody()) ||
-        !marker || marker.getValue() != "shared-plan-v1" ||
         thread_schedule::protectedFunction(function)) return;
+    auto marker = function->getAttrOfType<StringAttr>(CrossMarker);
+    bool hasSharedCrossPlan = marker && marker.getValue() == "shared-plan-v1";
+    auto isAutoPrefetched = [](Operation *op) {
+      auto dist = op->getAttrOfType<IntegerAttr>("pipeline.prefetch_distance");
+      auto slots = op->getAttrOfType<IntegerAttr>("pipeline.slots");
+      return op->hasAttr(pipeline::bufferVersionedAttr) &&
+             dist && dist.getInt() >= 1 && slots && slots.getInt() >= 2;
+    };
     SmallVector<Operation *> loops;
     function.walk([&](Operation *op) {
       if (pipeline::isOuterPipelineLoop(op)) loops.push_back(op);
     });
+    if (!hasSharedCrossPlan && !llvm::any_of(loops, isAutoPrefetched)) return;
     for (Operation *op : loops) {
       Operation &loop = *op;
       Block *body = loopBody(&loop);
-      if (!body || !loop.hasAttr(CrossMarker)) continue;
+      bool loopEligible = (hasSharedCrossPlan && loop.hasAttr(CrossMarker)) ||
+                          isAutoPrefetched(&loop);
+      if (!body || !loopEligible) continue;
       auto skip = [&](StringRef why) {
         llvm::errs() << "Thread elide backedge barrier: skipped, function="
                      << function.getSymName() << ": " << why << '\n';
@@ -74,10 +84,17 @@ struct ThreadElideBackedgeBarrierPass
       // In particular, zero trips and the last iteration must retain the
       // planner's explicit drain. Never infer that a completed token makes its
       // block barrier redundant: it also releases readers before later users.
-      Operation *after = loop.getNextNode();
-      while (after && registerOnly(after)) after = after->getNextNode();
-      auto drain = dyn_cast_or_null<WaitBufferReadyOp>(after);
-      if (!drain || drain.getToken() != loop.getResult(task.getArgNumber() - 1)) {
+      Value expectedExitToken = loop.getResult(task.getArgNumber() - 1);
+      WaitBufferReadyOp drain;
+      for (Operation *after = loop.getNextNode(); after; after = after->getNextNode()) {
+        if (registerOnly(after)) continue;
+        if (auto wait = dyn_cast<WaitBufferReadyOp>(after)) {
+          if (wait.getToken() == expectedExitToken) { drain = wait; break; }
+          continue;
+        }
+        break;
+      }
+      if (!drain) {
         skip("requires the matching exit drain before memory effects"); continue;
       }
       tail->erase();

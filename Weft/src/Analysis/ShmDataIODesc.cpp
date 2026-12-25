@@ -152,15 +152,31 @@ bool legalXor(const ShmDataIODesc &io, int source, int target) {
       io.shape[0] <= std::numeric_limits<int64_t>::max() / io.shape[1] / io.elementBytes &&
       (io.shape[0] * io.shape[1] * io.elementBytes) % period == 0;
 }
-AffineExpr applyXor(AffineExpr p, int source, int target, int64_t elementBytes) {
+using XorBits = std::pair<int, int>;
+
+AffineExpr applyXors(AffineExpr p, ArrayRef<XorBits> bits, int64_t elementBytes,
+                     bool inverse = false) {
+  if (bits.empty()) return p;
+  // Independent bit flips all read the original packet. Nesting the whole
+  // affine expression for each bit makes map composition grow exponentially.
+  // Keep sequential semantics when a later operation reads a modified bit.
+  unsigned used = 0;
+  int low = 4;
+  for (auto [source, target] : bits) {
+    unsigned mask = (1u << source) | (1u << target);
+    if (used & mask) {
+      for (size_t i = 0; i < bits.size(); ++i)
+        p = applyXors(p, bits.slice(inverse ? bits.size() - 1 - i : i, 1), elementBytes);
+      return p;
+    }
+    used |= mask;
+    low = std::min({low, source, target});
+  }
   // Keep the unchanged low bits outside the nonlinear expression, allowing
   // scalar-to-vector coalescing to prove adjacent elements.
   // Keep the legacy 16B granule even when more low bits are unchanged. A
   // larger divisor obscures cancellation of offsets inside a 16B vector.
-  int low = std::min({4, source, target});
   int64_t packet = (int64_t(1) << low) / elementBytes;
-  int64_t src = int64_t(1) << (source - low);
-  int64_t dst = int64_t(1) << (target - low);
   unsigned dims = 0, symbols = 0;
   p.walk([&](AffineExpr e) {
     if (auto d = dyn_cast<AffineDimExpr>(e)) dims = std::max(dims, d.getPosition() + 1);
@@ -168,8 +184,14 @@ AffineExpr applyXor(AffineExpr p, int source, int target, int64_t elementBytes) 
   });
   auto simplify = [&](AffineExpr e) { return simplifyAffineExpr(e, dims, symbols); };
   auto high = simplify(p.floorDiv(packet));
-  auto a = simplify(high.floorDiv(src) % 2), b = simplify(high.floorDiv(dst) % 2);
-  return (high - b * dst + ((a + b) % 2) * dst) * packet + simplify(p % packet);
+  auto result = high;
+  for (auto [source, target] : bits) {
+    int64_t src = int64_t(1) << (source - low);
+    int64_t dst = int64_t(1) << (target - low);
+    auto a = simplify(high.floorDiv(src) % 2), b = simplify(high.floorDiv(dst) % 2);
+    result = result - b * dst + ((a + b) % 2) * dst;
+  }
+  return result * packet + simplify(p % packet);
 }
 } // namespace
 
@@ -194,13 +216,12 @@ bool ShmDataIODesc::hasSwizzle() const {
   return swizzleSourceBit >= 0 || !xorSwizzles.empty();
 }
 AffineExpr ShmDataIODesc::swizzleElementOffset(AffineExpr p) const {
-  if (swizzleSourceBit >= 0) p = applyXor(p, swizzleSourceBit, swizzleTargetBit, elementBytes);
-  for (auto [src, dst] : xorSwizzles) p = applyXor(p, src, dst, elementBytes);
-  return p;
+  if (swizzleSourceBit >= 0) p = applyXors(p, {{swizzleSourceBit, swizzleTargetBit}}, elementBytes);
+  return applyXors(p, xorSwizzles, elementBytes);
 }
 AffineExpr ShmDataIODesc::unswizzleElementOffset(AffineExpr p) const {
-  for (auto [src, dst] : llvm::reverse(xorSwizzles)) p = applyXor(p, src, dst, elementBytes);
-  if (swizzleSourceBit >= 0) p = applyXor(p, swizzleSourceBit, swizzleTargetBit, elementBytes);
+  p = applyXors(p, xorSwizzles, elementBytes, /*inverse=*/true);
+  if (swizzleSourceBit >= 0) p = applyXors(p, {{swizzleSourceBit, swizzleTargetBit}}, elementBytes);
   return p;
 }
 

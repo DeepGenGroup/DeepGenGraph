@@ -47,8 +47,11 @@ int main() {
         !hw->supportsMMA(16, 16, 16, WeftDType::f32, WeftDType::f32),
         "BW1000 matrix load and MMA capabilities match the instruction tables");
   auto *unknown = GetHWSpecification(HW_KIND_DCU, "unknown", &ctx);
+  check(unknown->getLLVMArch().empty() && nv->getLLVMArch() == "sm_80" &&
+        nv->supportsMMA(16, 8, 16, WeftDType::f16, WeftDType::f32),
+        "A100 has its own target and MMA instruction");
   for (const auto *other : {nv, unknown})
-    check(other->getLLVMArch().empty() && !other->supportsVMovB64() &&
+    check(!other->supportsVMovB64() &&
           !other->supportsInlineMaskOffsets() &&
           !other->supportsMatrixLoad(32, 16, WeftDType::f16) &&
           !other->supportsMMA(16, 16, 16, WeftDType::f16, WeftDType::f32),
@@ -75,8 +78,11 @@ int main() {
   check((*read128)[0] == std::vector<unsigned>({0,1,2,3,20,21,22,23}) &&
         (*write128)[0] == std::vector<unsigned>({0,1,2,3,4,5,6,7}),
         "b128 reads and writes use different lane groups");
+  auto nvRead = nv->getBankConflictPhases(8, ShmAccessKind::Read);
+  check(nvRead && nvRead->size() == 2 && nvRead->front().size() == 16,
+        "A100 8-byte reads use two 16-lane phases");
   check(!hw->getBankConflictPhases(12, ShmAccessKind::Read) &&
-        !nv->getBankConflictPhases(8, ShmAccessKind::Read),
+        !unknown->getBankConflictPhases(8, ShmAccessKind::Read),
         "unknown rules are not treated as conflict-free");
 
   for (int64_t element : {1, 2, 4})
@@ -117,6 +123,18 @@ int main() {
   check(composed.appendXorSwizzle(8,6) && composed.appendXorSwizzle(6,3), "dependent XORs");
   checkBijection(composed, ctx);
   check(!composed.appendXorSwizzle(4,0), "cannot split a multi-byte element");
+
+  auto rows = *ShmDataIODesc::getPacked({128, 128}, 2, 1, 8);
+  for (int bit = 4; bit <= 6; ++bit)
+    check(rows.appendXorSwizzle(bit + 4, bit), "three-bit row swizzle");
+  auto offset = getAffineDimExpr(0, &ctx);
+  auto forward = AffineMap::get(1, 0, rows.swizzleElementOffset(offset));
+  auto inverse = AffineMap::get(1, 0, rows.unswizzleElementOffset(offset));
+  for (int64_t p = 0; p < 128 * 128; ++p) {
+    int64_t expected = p ^ ((p >> 4) & 0x38); // byte bits 4..6 in f16 units
+    check(forward.compose({p})[0] == expected, "row swizzle address");
+    check(inverse.compose({expected})[0] == p, "row swizzle inverse");
+  }
 
   auto q = *ShmDataIODesc::getPacked({128,32}, 2, 1, 4);
   auto wide = *ShmDataIODesc::getPacked({128,32}, 2, 1, 8);

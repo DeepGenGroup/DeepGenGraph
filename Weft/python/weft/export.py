@@ -1,4 +1,4 @@
-"""Export a readable standalone attention HSACO launcher/test from metadata.
+"""Export a standalone attention HSACO/CUBIN launcher and test from metadata.
 
 No compiler, torch or HIP is loaded while exporting. The output embeds the
 metadata and copies the existing validated runtime implementation as source.
@@ -50,8 +50,9 @@ def export_attention_runner(metadata, output, *, causal, window=None, q_len=4100
     kv_len = q_len if kv_len is None else kv_len
     attention_layout(metadata, q_len, kv_len)
     root = Path(__file__).resolve().parent
-    runtime_names = {'_torch', 'require_hip', '_scalar', 'Launcher', '_HIP', '_dimensions',
-                     'loaded_hsaco', 'benchmark_attention'}
+    runtime_names = {'_torch', 'require_hip', 'require_cuda', '_is_cuda_runtime', 'require_gpu',
+                     '_scalar', 'Launcher', '_HIP', '_CUDA', '_dimensions', 'loaded_hsaco',
+                     'benchmark_attention'}
     sections = [('language/types.py', None), ('metadata.py', None),
                 ('runtime.py', runtime_names), ('_attention_runner.py', None)]
     source = '#!/usr/bin/env python3\n'
@@ -68,8 +69,9 @@ def export_attention_runner(metadata, output, *, causal, window=None, q_len=4100
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(source)
-    codegen = _resolve_codegen()
-    destination = output.parent / 'GenHsaco.sh'
+    cuda = metadata.is_cuda
+    codegen = _resolve_codegen(is_cuda=cuda)
+    destination = output.parent / ('GenCubin.sh' if cuda else 'GenHsaco.sh')
     if codegen.is_file() and codegen.resolve() != destination.resolve():
         shutil.copyfile(codegen, destination)
     return output

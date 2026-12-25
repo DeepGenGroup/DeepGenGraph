@@ -1794,12 +1794,16 @@ LogicalResult lowerCheckedGlobalIO(func::FuncOp kernel) {
       auto guard = b.create<scf::IfOp>(loc,
           a.stored ? TypeRange{} : TypeRange{valueType}, valid, true);
       {
+        auto align = a.op->getAttrOfType<IntegerAttr>("weft.alignment");
         OpBuilder::InsertionGuard insertion(b);
         b.setInsertionPointToStart(&guard.getThenRegion().front());
-        if (a.stored) b.create<vector::StoreOp>(loc, a.stored, a.buffer, a.indices);
-        else {
-          Value value = b.create<vector::LoadOp>(loc, vector, a.buffer, a.indices);
-          b.create<scf::YieldOp>(loc, value);
+        if (a.stored) {
+          auto st = b.create<vector::StoreOp>(loc, a.stored, a.buffer, a.indices);
+          if (align) st->setAttr("weft.alignment", align);
+        } else {
+          auto ld = b.create<vector::LoadOp>(loc, vector, a.buffer, a.indices);
+          if (align) ld->setAttr("weft.alignment", align);
+          b.create<scf::YieldOp>(loc, ld.getResult());
         }
         b.setInsertionPointToStart(&guard.getElseRegion().front());
         Value packet;

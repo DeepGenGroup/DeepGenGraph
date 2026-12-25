@@ -247,6 +247,13 @@ struct Access {
 };
 
 Value getThreadLDSLoadBuffer(Operation *op) {
+  if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(op)) {
+    if (read.isBlockForm() || !read.getIntrinsicName().starts_with("nvvm.ldmatrix."))
+      return {};
+    auto space = dyn_cast_or_null<IntegerAttr>(
+        cast<MemRefType>(read.getSrc().getType()).getMemorySpace());
+    return space && space.getInt() == 3 ? read.getSrc() : Value();
+  }
   if (!isa<memref::LoadOp, vector::LoadOp, affine::AffineLoadOp>(op))
     return {};
   // Each of these ops takes the memref first, followed by its index/map operands.
@@ -272,15 +279,18 @@ struct CanonicalizeThreadLDSAddressesPass
       if (!buffer) return;
       auto operands = op->getOperands().drop_front();
       Access access{op, buffer, {operands.begin(), operands.end()}, {}, {}};
+      bool isMatrixRead = isa<weft::ReadMatrixFromShmOp>(op);
       if (auto load = dyn_cast<vector::LoadOp>(op)) {
         if (load.getVectorType().getRank() != 1 || load.getVectorType().isScalable()) return;
       } else if (auto load = dyn_cast<affine::AffineLoadOp>(op)) {
         access.map = load.getAffineMap();
       }
       // Do not discard a caller's unrecognized memory contract.
-      for (NamedAttribute attr : op->getAttrs())
-        if (attr.getName() != "alignment" && attr.getName() != "nontemporal" &&
-            attr.getName() != "map") return;
+      if (!isMatrixRead) {
+        for (NamedAttribute attr : op->getAttrs())
+          if (attr.getName() != "alignment" && attr.getName() != "nontemporal" &&
+              attr.getName() != "map") return;
+      }
       auto type = cast<MemRefType>(access.buffer.getType());
       if (!type.getElementType().isIntOrFloat()) return;
       unsigned bits = type.getElementTypeBitWidth();
@@ -306,6 +316,8 @@ struct CanonicalizeThreadLDSAddressesPass
       for (auto [index, stride] : llvm::zip(indices, strides))
         access.offset = access.offset + index * stride;
       access.offset = addresses.simplify(access.offset * (bits / 8));
+      if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(op))
+        access.offset = addresses.simplify(access.offset + read.getOffset());
       if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment"))
         access.alignment = alignment.getInt();
       if (auto nt = op->getAttrOfType<BoolAttr>("nontemporal")) access.nontemporal = nt.getValue();
@@ -330,7 +342,8 @@ struct CanonicalizeThreadLDSAddressesPass
         break;
       }
       if (anchorIndex == i && anchors.size() < 128) anchors.push_back(i);
-      if (anchorIndex != i || alignment > access.alignment)
+      bool isMatrix = isa<weft::ReadMatrixFromShmOp>(access.op);
+      if (anchorIndex != i || (!isMatrix && alignment > access.alignment))
         rewrites.push_back({unsigned(i), anchorIndex, offset, alignment});
     }
 
@@ -352,6 +365,18 @@ struct CanonicalizeThreadLDSAddressesPass
       auto &access = accesses[rewrite.load];
       auto &anchor = accesses[rewrite.anchor];
       OpBuilder b(access.op);
+      if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(access.op)) {
+        auto newRead = b.create<weft::ReadMatrixFromShmOp>(
+            read.getLoc(), read.getResult().getType(), anchor.buffer,
+            anchorIndices[rewrite.anchor], read.getM(), read.getN(),
+            read.getElementBitWidth(), read.getTranspose(), read.getAlt(),
+            rewrite.offset);
+        if (auto tiled = read->getAttr("tiled"))
+          newRead->setAttr("tiled", tiled);
+        read.getResult().replaceAllUsesWith(newRead.getResult());
+        read.erase();
+        continue;
+      }
       auto load = b.create<weft::LDSLoadOp>(access.op->getLoc(), access.op->getResult(0).getType(),
           anchor.buffer, anchorIndices[rewrite.anchor], b.getI64IntegerAttr(rewrite.offset),
           b.getI64IntegerAttr(rewrite.alignment), b.getBoolAttr(access.nontemporal));

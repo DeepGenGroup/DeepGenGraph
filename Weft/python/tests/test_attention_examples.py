@@ -15,6 +15,59 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
 
 class AttentionExampleTests(unittest.TestCase):
+    def test_cubin_uses_matching_entry_and_block(self):
+        example = runpy.run_path(str(EXAMPLES / 'mha_causal_dynshape.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'kernel.cubin'
+            for suffix, threads in (('', 128), ('_tileD', 256)):
+                name = 'mha_causal_dynshape' + suffix
+                binary.write_bytes(b'\x7fELF\0.text.' + name.encode() + b'\0')
+                metadata = example['_select_kernel']('auto', binary).metadata
+                self.assertEqual(metadata.name, name)
+                launch = metadata.launch_config(qLen=129, kvLen=11, batch=3)
+                self.assertEqual(launch['gridDims'], [192, 1, 1])
+                self.assertEqual(launch['blockDims'], [threads, 1, 1])
+
+    def test_cubin_compares_cudnn_and_configured_flash_attention(self):
+        run = runpy.run_path(str(EXAMPLES / 'mha_causal_dynshape.py'))['run']
+        with tempfile.TemporaryDirectory() as directory:
+            extension = Path(directory) / 'flash_attn_2_cuda.so'
+            extension.touch()
+            cubin = Path(directory) / 'kernel.cubin'
+            cubin.write_bytes(b'.text.mha_causal_dynshape\0')
+            out = MagicMock()
+            (out.float() - out.float()).abs().max().item.return_value = 0.
+            flash = SimpleNamespace(__file__=str(extension), fwd=Mock(return_value=(out,)))
+            sdpa = Mock(return_value=out)
+            attention = SimpleNamespace(SDPBackend=SimpleNamespace(CUDNN_ATTENTION='cudnn'),
+                                        sdpa_kernel=Mock(return_value=nullcontext()))
+            torch = SimpleNamespace(
+                version=SimpleNamespace(cuda='12', hip=None),
+                cuda=SimpleNamespace(device_count=lambda: 1, device=lambda _: nullcontext()),
+                nn=SimpleNamespace(functional=SimpleNamespace(scaled_dot_product_attention=sdpa)),
+                float16='half', manual_seed=Mock(), inference_mode=nullcontext,
+                rand=Mock(side_effect=lambda shape, **_: SimpleNamespace(shape=shape)),
+                rand_like=Mock(), full_like=Mock(return_value=out), allclose=Mock(return_value=True),
+            )
+            invoke = Mock(return_value=out)
+            invoke.benchmark.side_effect = lambda baseline, **_: (baseline(), [2.], [1.])
+            kernel = MagicMock()
+            kernel.__getitem__.return_value = invoke
+            modules = {'torch': torch, 'torch.nn.attention': attention, 'flash_attn_2_cuda': flash}
+            with patch.dict(run.__globals__, mha_causal_dynshape=kernel), \
+                 patch.dict(sys.modules, modules), patch.dict(os.environ, FA_SO_PATH=str(extension)), \
+                 redirect_stdout(io.StringIO()) as output:
+                run(['--stage', 'run', '--cubin', str(cubin), '--q-len', '32', '--kv-len', '32'])
+            self.assertEqual(kernel.__getitem__.call_args.args[0]['cubin'], str(cubin))
+            attention.sdpa_kernel.assert_called_once_with('cudnn')
+            self.assertTrue(sdpa.call_args.kwargs['is_causal'])
+            self.assertIsNone(sdpa.call_args.kwargs['attn_mask'])
+            self.assertEqual(sdpa.call_count, 2)
+            self.assertEqual(flash.fwd.call_count, 2)
+            self.assertEqual(invoke.benchmark.call_count, 2)
+            self.assertIn('baseline=NVIDIA cuDNN', output.getvalue())
+            self.assertIn('baseline=FlashAttention', output.getvalue())
+
     def test_execution_modes_and_flash_attention_arguments(self):
         variants = (
             ('mha_causal_dynshape.py', 32, True, -1, -1),
@@ -139,6 +192,18 @@ class AttentionExampleTests(unittest.TestCase):
 
 
 class AttentionMaskTests(unittest.TestCase):
+    def test_mha_sdpa_bottom_right_alignment(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('CPU torch is required for numerical validation')
+        baseline = runpy.run_path(str(EXAMPLES / 'mha_causal_dynshape.py'))['_sdpa_baseline']
+        for m, n, expected in ((4, 2, [0., 0., 1., 1.5]), (2, 4, [2., 2.5]), (2, 2, [1., 1.5])):
+            q, k = (torch.zeros(1, 1, length, 128) for length in (m, n))
+            v = torch.arange(1., n + 1).view(1, 1, n, 1).expand_as(k)
+            result = baseline(q, k, v)()
+            torch.testing.assert_close(result[0, 0, :, 0], torch.tensor(expected))
+
     def test_bottom_right_masks_and_empty_rows(self):
         try:
             import torch

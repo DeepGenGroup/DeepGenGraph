@@ -1,5 +1,6 @@
 """CPU tests of the build pipeline and HIP ABI/lifetime/stream contracts."""
 from contextlib import nullcontext
+from dataclasses import replace
 import ctypes
 from pathlib import Path
 import runpy
@@ -8,7 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from weft import compiler, runtime
 
@@ -46,7 +47,7 @@ class BuildTests(unittest.TestCase):
                 second = compiler.compile_kernel(self.example[EXAMPLE.stem], stage='block_ir',
                     output_dir=directory, compiler=tool)
             self.assertNotEqual(compiled.directory, second.directory)
-            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11, batch=BATCH)['gridDims'], [2, 32, BATCH])
+            self.assertEqual(compiled.launch_config(qLen=129, kvLen=11, batch=BATCH)['gridDims'], [2 * 32 * BATCH, 1, 1])
             self.assertIn('--input_ir=weft.graph_ir', commands[0][0])
             self.assertIn('--emit=block-ir', commands[0][0])
             self.assertIn('--input_ir=weft.block_ir', commands[1][0])
@@ -162,12 +163,15 @@ class RuntimeTests(unittest.TestCase):
                 module._obj.value = 7
                 return 0
             def hipModuleGetFunction(self, function, module, name):
+                self.name = name
                 owner.events.append('lookup')
                 function._obj.value = 8
                 return 0
             def hipModuleLaunchKernel(self, fn, gx, gy, gz, bx, by, bz, shm, stream, params, extra):
                 owner.events.append('launch')
-                owner.assertEqual((gx, gy, gz, bx, by, bz, shm), (1, 32, owner.inputs[0].shape[0], 256, 1, 1, 0))
+                expected = ((1, 32, 1, 256, 1, 1, 0) if self.name == b'Attn_p2' else
+                            (32 * owner.inputs[0].shape[0], 1, 1, 128, 1, 1, 0))
+                owner.assertEqual((gx, gy, gz, bx, by, bz, shm), expected)
                 owner.assertEqual(stream.value, 1234)
                 pointers = [ctypes.cast(params[i], ctypes.POINTER(ctypes.c_void_p)).contents.value
                             for i in range(4)]
@@ -232,6 +236,53 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f'{name} requires 16-byte pointer alignment'):
                     launcher.bind(*self.inputs, 17, 11, BATCH)
 
+    def test_dynamic_metadata_and_legacy_launch(self):
+        from weft import KernelMetadata
+        metadata = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem].metadata
+        saved = metadata.to_dict()
+        saved.pop('shared_memory')
+        saved.pop('gpu_arch')
+        self.assertEqual(KernelMetadata.from_dict(saved), metadata)
+        for size in (-1, True, 2**32):
+            with self.assertRaisesRegex(ValueError, 'shared memory'):
+                replace(metadata, dynamic_shared_bytes=size)
+        dynamic = replace(metadata, dynamic_shared_bytes=98304, gpu_arch='sm_80')
+        launcher = runtime.build_launcher(dynamic.to_dict())
+        with patch.object(runtime, 'loaded_hsaco') as load:
+            launcher.launch_binary(self.hsaco, *self.inputs, 17, 11, BATCH)
+            self.assertEqual(load.call_args.kwargs['shared_mem_bytes'], 98304)
+
+    def test_cuda_opt_in_and_detached_cubin(self):
+        def lookup(address, size, module, symbol):
+            self.assertEqual(symbol, b'__weft_dynamic_shared_bytes')
+            size._obj.value = 4
+            return 0
+
+        def copy(value, address, size):
+            value._obj.value = 98304
+            return 0
+
+        def get_limit(value, attr, function):
+            value._obj.value = 49152
+            return 0
+
+        cuda = runtime._CUDA.__new__(runtime._CUDA)
+        cuda.lib = SimpleNamespace(cuModuleGetGlobal_v2=lookup, cuMemcpyDtoH_v2=copy,
+                                   cuModuleGetFunction=Mock(return_value=0),
+                                   cuFuncGetAttribute=get_limit,
+                                   cuFuncSetAttribute=Mock(return_value=0))
+        cuda.module_get_function(None, 7, b'kernel')
+        self.assertEqual(cuda.configure_shared_memory(8, 0), 98304)
+        self.assertEqual(cuda.configure_shared_memory(8, 98304), 98304)
+        cuda.lib.cuFuncSetAttribute.assert_called_once_with(8, 8, 98304)
+        with self.assertRaisesRegex(ValueError, 'mismatch'):
+            cuda.configure_shared_memory(8, 16384)
+        cuda.lib.cuModuleGetGlobal_v2 = Mock(return_value=500)
+        cuda.module_get_function(None, 7, b'legacy')
+        self.assertEqual(cuda.configure_shared_memory(8, 0), 0)
+        self.assertEqual(cuda.configure_shared_memory(8, 16384), 16384)
+        self.assertEqual(cuda.lib.cuFuncSetAttribute.call_count, 1)
+
     def test_launch_from_saved_metadata_and_physical_k_layout(self):
         kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         metadata = compiler.parse_and_get_ast(kernel).metadata
@@ -286,7 +337,7 @@ class RuntimeTests(unittest.TestCase):
              patch.object(compiler, '_invoke', side_effect=AssertionError('must not invoke tools')):
             offline = kernel[dict(stage='run', hsacopath=self.hsaco)]
             self.assertIs(offline(q, k, v, out, 17, 11, BATCH), out)
-            self.assertEqual(kernel.metadata, built.metadata)
+            self.assertEqual(replace(kernel.metadata, gpu_arch=built.metadata.gpu_arch), built.metadata)
             self.assertIs(offline(q, k, v, out, 17, 11, BATCH), out)
             compiled(q, k, v, out, 17, 11, BATCH)
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'sync', 'unload'] * 3)
@@ -304,9 +355,9 @@ class RuntimeTests(unittest.TestCase):
             for q_len, kv_len, batch in ((17, 11, 1), (129, 131, 3), (4100, 4097, 2)):
                 q, k, v, out = [Tensor(length=n, batch=batch) for n in (q_len, kv_len, kv_len, q_len)]
                 invoke(q, k, v, out, q_len, kv_len, batch)
-        self.assertEqual(launches, [([1, 32, 1], [256, 1, 1], 17, 11, 1),
-                                    ([2, 32, 3], [256, 1, 1], 129, 131, 3),
-                                    ([33, 32, 2], [256, 1, 1], 4100, 4097, 2)])
+        self.assertEqual(launches, [([32, 1, 1], [128, 1, 1], 17, 11, 1),
+                                    ([192, 1, 1], [128, 1, 1], 129, 131, 3),
+                                    ([2112, 1, 1], [128, 1, 1], 4100, 4097, 2)])
 
     def test_run_ignores_stale_or_invalid_metadata_file(self):
         kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
@@ -342,7 +393,6 @@ class RuntimeTests(unittest.TestCase):
             invoke.benchmark(lambda: None)
 
     def test_outputs_return_none_single_tensor_or_tuple_in_declared_order(self):
-        from dataclasses import replace
         from weft import load_kernel, KernelMetadata
         kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
         q, k, v, out = self.inputs

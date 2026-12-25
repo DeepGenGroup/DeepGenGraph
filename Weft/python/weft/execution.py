@@ -49,7 +49,7 @@ class KernelInvocation:
 
 
 def load_kernel(hsaco, *, metadata=None):
-    """Load an existing HSACO plus metadata.json, without accessing the compiler.
+    """Load an existing HSACO or CUBIN plus metadata.json, without a compiler.
 
     The returned object is callable with the kernel's positional/keyword ABI
     arguments. Grid and block are evaluated from metadata on every call.
@@ -58,8 +58,9 @@ def load_kernel(hsaco, *, metadata=None):
     _check_artifact(binary)
     metadata = build_launcher(metadata if metadata is not None else
                               binary.parent / "metadata.json").metadata
+    stage = "cubin" if metadata.is_cuda or binary.suffix == ".cubin" else "hsaco"
     return CompiledKernel(module=None, directory=binary.parent, graph_ir=None,
-                          metadata=metadata, hsaco=binary, completed_stage="hsaco")
+                          metadata=metadata, hsaco=binary, completed_stage=stage)
 
 
 def run_kernel(kernel, *args, **kwargs):
@@ -76,8 +77,8 @@ def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=Non
 
     ``compile`` needs no tensors/GPU and returns the LLVM IR path.
     ``compile-run`` builds HSACO/CUBIN and executes once. ``run`` requires only hsaco/cubin:
-    ABI/grid metadata is parsed from the DSL, without lowering the body or
-    invoking a compiler. No metadata file is read. Executing requires HIP or CUDA.
+    ABI/grid metadata comes from the DSL. NVIDIA shared memory requirements
+    are embedded in the cubin. No compiler or metadata file is needed.
     Execution returns buffers declared by @kernel_global(outputs=...).
     Build controls are reserved keywords; colliding ABI names can be positional.
     """
@@ -89,11 +90,11 @@ def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=Non
     hsaco = binary_specs[0] if binary_specs else None
     if stage == "run":
         if hsaco is None:
-            raise ValueError("stage='run' requires hsaco")
+            raise ValueError("stage='run' requires hsaco or cubin")
         compiled = load_kernel(hsaco, metadata=kernel.metadata)
     else:
         if hsaco is not None:
-            raise ValueError("hsaco is only supported with stage='run'")
+            raise ValueError("hsaco or cubin is only supported with stage='run'")
         from . import compile_kernel
         compiled = compile_kernel(
             kernel, stage="llvm" if stage == "compile" else "hsaco",

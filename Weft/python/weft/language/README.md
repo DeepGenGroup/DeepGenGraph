@@ -147,6 +147,30 @@ the backup. Standalone storage/scheduling passes retain conservative early
 checks because they do not own the complete lowering transaction. Omit the
 option (`None`) for existing behavior; nonnegative signed i64 values are accepted.
 
+NVIDIA targets (`gpu_arch="sm_80"`, for example) use dynamic shared memory by
+default. The DCU backend keeps static LDS. After lifetime reuse and pipeline
+scheduling, NVIDIA export maps the remaining allocations to aligned offsets in
+one external shared buffer. Set `"dynamic-shm": false` in the pipeline options
+or pass `--dynamic-shm=0` to weftc to use static storage on NVIDIA.
+
+At the LLVM stage, `metadata.json` records `gpu_arch` and the actual per-block
+byte counts under `shared_memory.static_bytes` and `shared_memory.dynamic_bytes`.
+The launcher's `sharedMemBytes` is the dynamic count only. The compiler still
+enforces any explicit `shm_max_budget` during scheduling. A larger budget does
+not reserve additional memory at launch. To inspect a compiled kernel:
+
+```python
+compiled = compile_kernel(kernel, stage="llvm", gpu_arch="sm_80")
+print(compiled.metadata.to_dict()["shared_memory"])
+```
+
+The cubin also carries the dynamic byte count in `__weft_dynamic_shared_bytes`.
+With the original DSL, `kernel[dict(stage="run", cubin="kernel.cubin")](...)`
+works without a sidecar. The CUDA driver launcher opts into larger per-block
+allocations when necessary before the first launch. Older static cubins without
+this symbol and metadata without shared memory fields default to zero dynamic
+bytes.
+
 Copy promotion is independent: `WEFT_GM_TO_SHM_MODE=async` enables the
 promotion pass, which creates explicit async issues and immediate waits without
 requiring a loop hint. `legacy` skips that pass. Storage versioning preserves

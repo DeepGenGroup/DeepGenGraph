@@ -1771,7 +1771,7 @@ public:
   template <typename Callback>
   // body 接收片段起点和当前累积值，返回更新后的值；空 initial 表示仅有副作用。
   // initial 非空时通过 iter_args/yield 串起各次更新，避免生成脱离 SSA 的可变值。
-  Value emitFragments(Value initial, Callback body) {
+  Value emitFragments(Value initial, Callback body, bool colMajor = false) {
     int64_t count = 1;
     for (auto [size, width] : llvm::zip(shape, fragment)) {
       assert(width > 0 && size % width == 0);
@@ -1795,13 +1795,20 @@ public:
     // 例如 T=2x32、F=1x4：origin=[iv/8, (iv%8)*4]。
     SmallVector<Value> origins(shape.size());
     int64_t stride = 1;
-    for (int dim = shape.size() - 1; dim >= 0; --dim) {
+    auto assignOrigin = [&](int dim) {
       int64_t extent = shape[dim] / fragment[dim];
       origins[dim] = extent == 1 ? createIndexConstant(builder, loc, 0)
           : composeAccessIndex(builder, loc,
               (builder.getAffineDimExpr(0).floorDiv(stride) % extent) * fragment[dim],
               loop.getInductionVar());
       stride *= extent;
+    };
+    if (colMajor) {
+      for (int dim = 0; dim < static_cast<int>(shape.size()); ++dim)
+        assignOrigin(dim);
+    } else {
+      for (int dim = shape.size() - 1; dim >= 0; --dim)
+        assignOrigin(dim);
     }
     Value result = body(origins, initial ? loop.getRegionIterArgs()[0] : Value{});
     if (initial) {
@@ -2437,6 +2444,15 @@ public:
     if (isTiled(op))
       return failure();
     auto info = findLowerInfoForValue(op.getResult(), op);
+    // Lazy rebase is wave-local. A separately inferred layout for the row
+    // scale can move rows across warps, even when both tile shapes match.
+    // Keep the producer's ownership for both the exp2 and its output bridge.
+    if (auto branch = op->getParentOfType<scf::IfOp>();
+        branch && branch->hasAttr("weft.lazy_rebase")) {
+      if (auto producer = adaptor.getOperand().getDefiningOp<FromThreadTileOp>())
+        if (auto layout = readTileLayout(adaptor.getOperand(), producer->getAttrDictionary()))
+          info = *layout;
+    }
     if (!info)
       return rewriter.notifyMatchFailure(op, "missing exp2 layout");
     auto type = getFullThreadTileType(op.getResult(), *info);
@@ -4374,6 +4390,11 @@ public:
     // origin: row packets may move independently across instruction tiles.
     LowerInfo physical = *info;
     physical.logicalTransform = {};
+    AffineMap physicalTileMap = effectiveThreadTileMap(
+        physical, cast<ShapedType>(op.getResult().getType()), *type,
+        rewriter.getContext());
+    bool colMajor = s_hw->getKind() == HW_KIND_NVIDIA && info->mmaInst &&
+        info->base_layout.warp_layout == info->mmaInst->desc_b.warp_layout;
     Value result = FragmentTileLoopNest(rewriter, loc, type->getShape(),
         {"tiled", "matrix_load"}, fragment).emitFragments(initial,
         [&](ArrayRef<Value> origins, Value current) {
@@ -4404,36 +4425,90 @@ public:
         Value packed = rewriter.create<arith::ConstantOp>(loc, fragmentType,
                                                         rewriter.getZeroAttr(fragmentType));
         const auto &out = inst->outRegLayout;
+        std::array<AffineExpr, 2> regs, repeats;
+        for (unsigned dim = 0; dim < 2; ++dim) {
+          auto coordinate = rewriter.getAffineDimExpr(dim) % inst->shape[dim];
+          regs[dim] = coordinate % out.thread_creg[dim];
+          repeats[dim] = coordinate.floorDiv(out.get_warp_widths()[dim]);
+        }
+        auto flatten = [](const std::array<AffineExpr, 2> &xy,
+                          coordXY_t shape, coordXY_t order) {
+          return xy[order[0]] + xy[order[1]] * shape[order[0]];
+        };
+        auto reg = flatten(regs, out.thread_creg, out.thread_creg_order) +
+            flatten(repeats, out.warp_repeat, out.warp_repeat_order) *
+                flat_size(out.thread_creg);
+        AffineMap regFromTile = simplifyAffineMap(
+            AffineMap::get(2, 0, reg, rewriter.getContext()).compose(physicalTileMap));
+        int64_t threadDomain =
+            physical.warp_threads * physical.warpIdDivisor * flat_size(physical.block_layout);
+        if (auto fn = op->getParentOfType<func::FuncOp>())
+          if (auto attr = fn->getAttrOfType<IntegerAttr>("thread_num"))
+            threadDomain = std::max(threadDomain, attr.getInt());
         for (int64_t row = 0; row < fragment[0]; ++row)
           for (int64_t col = 0; col < fragment[1]; ++col) {
-            SmallVector<Value> tileIndices{
-                composeAccessIndex(rewriter, loc, d + row, origins[0]),
-                composeAccessIndex(rewriter, loc, d + col, origins[1])};
-            auto logical = buildMappedAccessIndices(rewriter, loc, physical, tid, tileIndices, 2);
-            std::array<AffineExpr, 2> regs, repeats;
-            for (unsigned dim = 0; dim < 2; ++dim) {
-              auto coordinate = rewriter.getAffineDimExpr(dim) % inst->shape[dim];
-              regs[dim] = coordinate % out.thread_creg[dim];
-              repeats[dim] = coordinate.floorDiv(out.get_warp_widths()[dim]);
+            SmallVector<int64_t, 4> distinctRegs;
+            bool exactDomain = threadDomain > 0 &&
+                threadDomain * (type->getDimSize(0) / fragment[0]) *
+                    (type->getDimSize(1) / fragment[1]) <= 262144;
+            for (int64_t o0 = 0; exactDomain && o0 < type->getDimSize(0); o0 += fragment[0])
+              for (int64_t o1 = 0; exactDomain && o1 < type->getDimSize(1); o1 += fragment[1])
+                for (int64_t t = 0; t < threadDomain; ++t) {
+                  SmallVector<Attribute, 1> folded;
+                  if (failed(regFromTile.constantFold(
+                          {rewriter.getIndexAttr(t),
+                           rewriter.getIndexAttr(o0 + row),
+                           rewriter.getIndexAttr(o1 + col)},
+                          folded)) ||
+                      folded.size() != 1) {
+                    exactDomain = false;
+                    break;
+                  }
+                  int64_t r = cast<IntegerAttr>(folded[0]).getInt();
+                  if (r < 0 || r >= elements) {
+                    exactDomain = false;
+                    break;
+                  }
+                  if (!llvm::is_contained(distinctRegs, r))
+                    distinctRegs.push_back(r);
+                }
+            Value element;
+            if (exactDomain && distinctRegs.size() == 1) {
+              element = rewriter.create<vector::ExtractOp>(
+                  loc, flat,
+                  ArrayRef<OpFoldResult>{rewriter.getIndexAttr(distinctRegs[0])});
+            } else {
+              SmallVector<Value> tileIndices{
+                  composeAccessIndex(rewriter, loc, d + row, origins[0]),
+                  composeAccessIndex(rewriter, loc, d + col, origins[1])};
+              auto logical = buildMappedAccessIndices(rewriter, loc, physical, tid, tileIndices, 2);
+              Value index = composeAccessIndex(rewriter, loc,
+                  AffineMap::get(2, 0, reg, rewriter.getContext()), logical);
+              if (exactDomain && distinctRegs.size() > 1 && distinctRegs.size() <= 4) {
+                element = rewriter.create<vector::ExtractOp>(
+                    loc, flat,
+                    ArrayRef<OpFoldResult>{rewriter.getIndexAttr(distinctRegs.back())});
+                for (size_t i = distinctRegs.size() - 1; i-- > 0;) {
+                  Value match = rewriter.create<arith::CmpIOp>(
+                      loc, arith::CmpIPredicate::eq, index,
+                      createIndexConstant(rewriter, loc, distinctRegs[i]));
+                  Value candidate = rewriter.create<vector::ExtractOp>(
+                      loc, flat,
+                      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(distinctRegs[i])});
+                  element = rewriter.create<arith::SelectOp>(loc, match, candidate, element);
+                }
+              } else {
+                element = rewriter.create<vector::ExtractOp>(loc, flat,
+                    ArrayRef<OpFoldResult>{index});
+              }
             }
-            auto flatten = [](const std::array<AffineExpr, 2> &xy,
-                              coordXY_t shape, coordXY_t order) {
-              return xy[order[0]] + xy[order[1]] * shape[order[0]];
-            };
-            auto reg = flatten(regs, out.thread_creg, out.thread_creg_order) +
-                flatten(repeats, out.warp_repeat, out.warp_repeat_order) *
-                    flat_size(out.thread_creg);
-            Value index = composeAccessIndex(rewriter, loc,
-                AffineMap::get(2, 0, reg, rewriter.getContext()), logical);
-            Value element = rewriter.create<vector::ExtractOp>(loc, flat,
-                ArrayRef<OpFoldResult>{index});
             packed = rewriter.create<vector::InsertOp>(loc, element, packed,
                 ArrayRef<OpFoldResult>{rewriter.getIndexAttr(row), rewriter.getIndexAttr(col)});
           }
         return packed;
       }();
       return transferFragment(rewriter, loc, current, fragmentType, origins, loaded);
-    });
+    }, colMajor);
     rewriter.replaceOp(op, fromThreadTile(result, op.getResult().getType(), *info,
                                          rewriter, loc));
     return success();
@@ -5173,6 +5248,15 @@ public:
         stored = store.getValueToStore();
         map = store.getAffineMap();
         indices.assign(store.getMapOperands().begin(), store.getMapOperands().end());
+      } else if (auto vload = dyn_cast<vector::LoadOp>(user)) {
+        if (vload.getBase() != buffer)
+          continue;
+        indices.assign(vload.getIndices().begin(), vload.getIndices().end());
+      } else if (auto vstore = dyn_cast<vector::StoreOp>(user)) {
+        if (vstore.getBase() != buffer)
+          continue;
+        stored = vstore.getValueToStore();
+        indices.assign(vstore.getIndices().begin(), vstore.getIndices().end());
       } else if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(user)) {
         if (read.isBlockForm() || read.getSrc() != buffer) continue;
         indices.assign(read.getIndices().begin(), read.getIndices().end());
@@ -5192,6 +5276,16 @@ public:
         rewriter.replaceOpWithNewOp<weft::ReadMatrixFromShmOp>(read,
             read.getResult().getType(), buffer, indices, read.getM(), read.getN(),
             read.getElementBitWidth(), read.getTranspose(), read.getAlt(), read.getOffset());
+      } else if (auto vstore = dyn_cast<vector::StoreOp>(user)) {
+        auto align = vstore->getAttrOfType<IntegerAttr>("weft.alignment");
+        auto replaced = rewriter.replaceOpWithNewOp<vector::StoreOp>(
+            vstore, stored, buffer, indices);
+        if (align) replaced->setAttr("weft.alignment", align);
+      } else if (auto vload = dyn_cast<vector::LoadOp>(user)) {
+        auto align = vload->getAttrOfType<IntegerAttr>("weft.alignment");
+        auto replaced = rewriter.replaceOpWithNewOp<vector::LoadOp>(
+            vload, vload.getVectorType(), buffer, indices);
+        if (align) replaced->setAttr("weft.alignment", align);
       } else if (stored) {
         if (map)
           rewriter.replaceOpWithNewOp<affine::AffineStoreOp>(
@@ -6101,20 +6195,140 @@ public:
         Value tid;
         if (access.map) tid = b.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
         auto start = origins(store.getIndices());
-        for (int64_t reg = 0; reg < registers.getNumElements(); ++reg) {
-          int64_t remaining = reg;
-          SmallVector<OpFoldResult> local(registers.getRank());
-          SmallVector<Value> coords(registers.getRank());
-          for (int d = registers.getRank() - 1; d >= 0; --d) {
-            int64_t offset = remaining % registers.getDimSize(d);
-            remaining /= registers.getDimSize(d);
-            local[d] = b.getIndexAttr(offset);
-            coords[d] = offset == 0 ? start[d] : composeAccessIndex(b, loc, b.getAffineDimExpr(0) + offset, start[d]);
+        int64_t vecWidth = 1;
+        int64_t provenAlign = 0;
+        unsigned elemBits = memory.getElementTypeBitWidth();
+        if (memory.getMemorySpaceAsInt() == int(weftMs::Global) &&
+            memory.isLastDimUnitStride() &&
+            memory.getElementType().isIntOrFloat() &&
+            (elemBits == 8 || elemBits == 16 || elemBits == 32) &&
+            registers.getRank() >= 1) {
+          int64_t elemBytes = elemBits / 8;
+          int64_t lastDim = registers.getShape().back();
+          for (int64_t cand : {int64_t(8), int64_t(4), int64_t(2)}) {
+            if (cand > lastDim || lastDim % cand != 0 || cand * elemBytes > 16)
+              continue;
+            bool contiguous = false;
+            bool alignedCol = false;
+            if (!access.map) {
+              contiguous = true;
+              alignedCol = true;
+            } else if (registers.getRank() == 2 && access.ignoreDim == -1 &&
+                       access.widths[1] % cand == 0 &&
+                       access.widths[0] * access.widths[1] <= 32) {
+              auto *ctx = b.getContext();
+              SmallVector<AffineExpr, 7> dims6;
+              for (unsigned i = 0; i < 6; ++i)
+                dims6.push_back(getAffineDimExpr(i, ctx));
+              dims6.push_back(getAffineConstantExpr(0, ctx));
+              auto rowExpr = access.map.getResult(0);
+              auto colExpr = access.map.getResult(1);
+              auto makeFlatReg = [&](int64_t r0, int64_t r1) {
+                return access.regOrder[0] == 0
+                    ? r0 + r1 * access.widths[0]
+                    : r1 + r0 * access.widths[1];
+              };
+              contiguous = true;
+              alignedCol = true;
+              for (int64_t r0 = 0; contiguous && r0 < access.widths[0]; ++r0) {
+                for (int64_t r1Base = 0; contiguous && r1Base < access.widths[1];
+                     r1Base += cand) {
+                  auto baseDims = dims6;
+                  baseDims[6] = getAffineConstantExpr(makeFlatReg(r0, r1Base), ctx);
+                  auto row0 = rowExpr.replaceDimsAndSymbols(baseDims, {});
+                  auto col0 = colExpr.replaceDimsAndSymbols(baseDims, {});
+                  for (int64_t lane = 1; lane < cand; ++lane) {
+                    auto laneDims = dims6;
+                    laneDims[6] = getAffineConstantExpr(
+                        makeFlatReg(r0, r1Base + lane), ctx);
+                    auto rowL = rowExpr.replaceDimsAndSymbols(laneDims, {});
+                    auto colL = colExpr.replaceDimsAndSymbols(laneDims, {});
+                    auto cRow = dyn_cast<AffineConstantExpr>(
+                        simplifyAffineExpr(rowL - row0, 6, 0));
+                    auto cCol = dyn_cast<AffineConstantExpr>(
+                        simplifyAffineExpr(colL - col0, 6, 0));
+                    if (!cRow || cRow.getValue() != 0 ||
+                        !cCol || cCol.getValue() != lane) {
+                      contiguous = false;
+                      break;
+                    }
+                  }
+                  if (contiguous && alignedCol) {
+                    auto cRem = dyn_cast<AffineConstantExpr>(
+                        simplifyAffineExpr(col0 % cand, 6, 0));
+                    if (!cRem || cRem.getValue() != 0)
+                      alignedCol = false;
+                  }
+                }
+              }
+            }
+            if (!contiguous) continue;
+            vecWidth = cand;
+            if (alignedCol) {
+              int64_t originAlign = tileOriginAlignment(store.getDestination()).guaranteed;
+              Value rootVal = store.getDestination();
+              while (auto view = rootVal.getDefiningOp<BufferViewOp>())
+                rootVal = view.getSource();
+              auto rootTy = cast<MemRefType>(rootVal.getType());
+              SmallVector<int64_t> rootStrides;
+              int64_t rootOffset = 0;
+              int64_t rowAlign = elemBytes;
+              if (succeeded(rootTy.getStridesAndOffset(rootStrides, rootOffset)) &&
+                  rootStrides.size() >= 2) {
+                int64_t rowStride = rootStrides[rootStrides.size() - 2];
+                if (!ShapedType::isDynamic(rowStride) && rowStride > 0)
+                  rowAlign = std::gcd<int64_t>(16, rowStride * elemBytes);
+              }
+              provenAlign = std::gcd<int64_t>(
+                  originAlign, std::gcd<int64_t>(rowAlign, vecWidth * elemBytes));
+            }
+            break;
           }
-          Value scalar = b.create<vector::ExtractOp>(loc, op->getOperand(0), local);
-          auto indices = access.indices(b, loc, tid, coords, memory);
-          auto lowered = b.create<affine::AffineStoreOp>(loc, scalar, store.getDestination(), indices);
-          markTiled(lowered, b);
+        }
+        if (vecWidth > 1) {
+          auto vecTy = VectorType::get({vecWidth}, registers.getElementType());
+          for (int64_t reg = 0; reg < registers.getNumElements(); reg += vecWidth) {
+            int64_t remaining = reg;
+            SmallVector<Value> coords(registers.getRank());
+            SmallVector<int64_t> baseOffsets(registers.getRank());
+            for (int d = registers.getRank() - 1; d >= 0; --d) {
+              int64_t offset = remaining % registers.getDimSize(d);
+              remaining /= registers.getDimSize(d);
+              baseOffsets[d] = offset;
+              coords[d] = offset == 0 ? start[d]
+                  : composeAccessIndex(b, loc, b.getAffineDimExpr(0) + offset, start[d]);
+            }
+            SmallVector<Value, 8> elems;
+            for (int64_t lane = 0; lane < vecWidth; ++lane) {
+              SmallVector<OpFoldResult> local(registers.getRank());
+              for (int d = 0; d < registers.getRank(); ++d)
+                local[d] = b.getIndexAttr(
+                    baseOffsets[d] + (d + 1 == registers.getRank() ? lane : 0));
+              elems.push_back(b.create<vector::ExtractOp>(loc, op->getOperand(0), local));
+            }
+            Value packet = b.create<vector::FromElementsOp>(loc, vecTy, elems);
+            auto indices = access.indices(b, loc, tid, coords, memory);
+            auto lowered = b.create<vector::StoreOp>(loc, packet, store.getDestination(), indices);
+            if (provenAlign > static_cast<int64_t>(elemBits / 8))
+              lowered->setAttr("weft.alignment", b.getI64IntegerAttr(provenAlign));
+            markTiled(lowered, b);
+          }
+        } else {
+          for (int64_t reg = 0; reg < registers.getNumElements(); ++reg) {
+            int64_t remaining = reg;
+            SmallVector<OpFoldResult> local(registers.getRank());
+            SmallVector<Value> coords(registers.getRank());
+            for (int d = registers.getRank() - 1; d >= 0; --d) {
+              int64_t offset = remaining % registers.getDimSize(d);
+              remaining /= registers.getDimSize(d);
+              local[d] = b.getIndexAttr(offset);
+              coords[d] = offset == 0 ? start[d] : composeAccessIndex(b, loc, b.getAffineDimExpr(0) + offset, start[d]);
+            }
+            Value scalar = b.create<vector::ExtractOp>(loc, op->getOperand(0), local);
+            auto indices = access.indices(b, loc, tid, coords, memory);
+            auto lowered = b.create<affine::AffineStoreOp>(loc, scalar, store.getDestination(), indices);
+            markTiled(lowered, b);
+          }
         }
         ++stores;
       } else if (auto gemm = dyn_cast<GemmFragOp>(op)) {

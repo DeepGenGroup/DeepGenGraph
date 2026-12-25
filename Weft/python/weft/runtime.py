@@ -1,4 +1,4 @@
-"""HIP module launch and attention helpers, adapted from launchKernel_ds.py.
+"""HIP and CUDA module launch and attention helpers.
 
 Torch and libamdhip64 are loaded lazily; importing the DSL stays CPU-only.
 """
@@ -202,8 +202,9 @@ class Launcher:
 
     def launch_binary(self, binary, *args, **kwargs):
         arguments, config = self.bind(*args, **kwargs)
+        options = {"shared_mem_bytes": config["sharedMemBytes"]} if config["sharedMemBytes"] else {}
         return loaded_hsaco(binary, self.metadata.name, arguments,
-                            config["gridDims"], config["blockDims"])
+                            config["gridDims"], config["blockDims"], **options)
 
 
 def build_launcher(metadata):
@@ -267,6 +268,9 @@ class _HIP:
 
 
 class _CUDA:
+    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+    CUDA_ERROR_NOT_FOUND = 500
+
     def __init__(self):
         self.lib = ctypes.CDLL("libcuda.so.1")
         pointer = ctypes.c_void_p
@@ -274,6 +278,11 @@ class _CUDA:
             "cuInit": [ctypes.c_uint],
             "cuModuleLoad": [ctypes.POINTER(pointer), ctypes.c_char_p],
             "cuModuleGetFunction": [ctypes.POINTER(pointer), pointer, ctypes.c_char_p],
+            "cuModuleGetGlobal_v2": [ctypes.POINTER(ctypes.c_uint64),
+                                     ctypes.POINTER(ctypes.c_size_t), pointer, ctypes.c_char_p],
+            "cuMemcpyDtoH_v2": [pointer, ctypes.c_uint64, ctypes.c_size_t],
+            "cuFuncGetAttribute": [ctypes.POINTER(ctypes.c_int), ctypes.c_int, pointer],
+            "cuFuncSetAttribute": [pointer, ctypes.c_int, ctypes.c_int],
             "cuModuleUnload": [pointer],
             "cuLaunchKernel": [pointer, *([ctypes.c_uint] * 7), pointer,
                                ctypes.POINTER(pointer), ctypes.POINTER(pointer)],
@@ -295,8 +304,43 @@ class _CUDA:
     def module_load(self, module_ptr, path_bytes):
         self.check(self.lib.cuModuleLoad(module_ptr, path_bytes))
 
+    def _embedded_shared_bytes(self, module):
+        # The DSL alone cannot know the final size after scheduling and reuse.
+        address, size = ctypes.c_uint64(), ctypes.c_size_t()
+        status = self.lib.cuModuleGetGlobal_v2(
+            ctypes.byref(address), ctypes.byref(size), module, b"__weft_dynamic_shared_bytes")
+        if status == self.CUDA_ERROR_NOT_FOUND:
+            return 0  # Static or pre-dynamic-shared-memory cubin.
+        self.check(status)
+        value = ctypes.c_uint32()
+        if size.value != ctypes.sizeof(value):
+            raise RuntimeError("Invalid Weft shared memory metadata in cubin")
+        self.check(self.lib.cuMemcpyDtoH_v2(ctypes.byref(value), address, size))
+        return value.value
+
     def module_get_function(self, func_ptr, module, name_bytes):
         self.check(self.lib.cuModuleGetFunction(func_ptr, module, name_bytes))
+        self.dynamic_bytes = self._embedded_shared_bytes(module)
+        self.configured_bytes = 0
+
+    def configure_shared_memory(self, function, requested):
+        if requested and self.dynamic_bytes and requested != self.dynamic_bytes:
+            raise ValueError(f"Shared memory mismatch: metadata={requested}, cubin={self.dynamic_bytes}")
+        count = requested or self.dynamic_bytes
+        if count > self.configured_bytes:
+            attr = self.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+            limit = ctypes.c_int()
+            self.check(self.lib.cuFuncGetAttribute(ctypes.byref(limit), attr, function))
+            if count > limit.value:
+                # Opt in to larger allocations before launching, outside the timed loop.
+                if count > 0x7fffffff:
+                    raise ValueError("Dynamic shared memory size exceeds CUDA's signed int range")
+                try:
+                    self.check(self.lib.cuFuncSetAttribute(function, attr, count))
+                except RuntimeError as exc:
+                    raise RuntimeError(f"Cannot opt in to {count} dynamic shared bytes per block: {exc}") from exc
+            self.configured_bytes = max(count, limit.value)
+        return count
 
     def module_unload(self, module):
         self.check(self.lib.cuModuleUnload(module))
@@ -357,6 +401,8 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
         else:
             backend, function = Launcher._load_function(local, path, kernel_name, use_cuda=use_cuda)
             local.callback(stream.synchronize)
+        if use_cuda:
+            shared_mem_bytes = backend.configure_shared_memory(function, shared_mem_bytes)
         alive = True
         try:
             def launch():

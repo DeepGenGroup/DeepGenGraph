@@ -103,6 +103,7 @@ fi
 
 PTX_CPU=${PTX_CPU:-sm_80}
 PTX_FEATURES=${PTX_FEATURES:-+ptx80}
+PTX_TRIPLE=${PTX_TRIPLE:-nvptx64-nvidia-cuda-shortptr}
 
 if [[ -z "${LLVM_DIR:-}" || ! -x "${LLVM_DIR}/llc" || ! -x "${LLVM_DIR}/opt" ]]; then
     echo "Error: LLVM_DIR with opt/llc not found (LLVM_DIR=${LLVM_DIR:-})" >&2
@@ -145,7 +146,7 @@ fi
 # ------------------------------------------------------------
 "${LLVM_DIR}/opt" \
     --strip-debug \
-    -mtriple=nvptx64-nvidia-cuda \
+    -mtriple="${PTX_TRIPLE}" \
     -mcpu="${PTX_CPU}" \
     -mattr="${PTX_FEATURES}" \
     -passes="${IR_OPT_PIPELINE}" \
@@ -156,7 +157,7 @@ fi
 # 3. LLVM IR -> PTX assembly
 # ------------------------------------------------------------
 "${LLVM_DIR}/llc" \
-    -mtriple=nvptx64-nvidia-cuda \
+    -mtriple="${PTX_TRIPLE}" \
     -mcpu="${PTX_CPU}" \
     -mattr="${PTX_FEATURES}" \
     "${LLVM_CODEGEN_OPT}" \
