@@ -99,8 +99,13 @@ static bool collect(const SharedBufferAliases &aliases, SmallVectorImpl<Access> 
       bool isNvLdMatrix = read.getM() == 8 && read.getN() == 8 &&
                           read.getElementBitWidth() == 16 &&
                           (read.getAlt() == 1 || read.getAlt() == 2 || read.getAlt() == 4);
-      if (read.isBlockForm() || !axisInt || axisInt.getInt() != 1 || !width ||
-          width.getInt() * type.getElementTypeBitWidth() != 128 ||
+      bool isRowMatrixPack = axisInt && axisInt.getInt() == 1 && width &&
+          width.getInt() * type.getElementTypeBitWidth() == 128;
+      bool isColMatrixPack = isNvLdMatrix && !read.getTranspose() &&
+          axisInt && axisInt.getInt() == 1 && width && width.getInt() == 1 &&
+          !aliases.commonAttribute("weft.shared_packet_rows") &&
+          type.getDimSize(0) * type.getElementTypeBitWidth() % 128 == 0;
+      if (read.isBlockForm() || (!isRowMatrixPack && !isColMatrixPack) ||
           (!isHcuRead && !isNvLdMatrix) || read.getOffset() != 0)
         return false;
       for (Operation *storage : aliases.allocations)
@@ -290,36 +295,43 @@ static void packAllocation(memref::AllocOp alloc,
   if (!collect(aliases, accesses, deallocs))
     return;
 
-  // 矩阵读只传一个基址，隐式读连续的 pack 个元素，所以必须证明这些元素在物理上真的连续。
+  // 矩阵读只传一个基址，隐式读连续的 16B 包，所以必须证明这些元素在物理上真的连续。
   for (auto &access : accesses)
     if (isa<ReadMatrixFromShmOp>(access.op)) {
       // Moving just the lane pointer is correct only if every element read
       // implicitly by the instruction stays consecutive in physical storage.
       auto packetIO = *io;
       packetIO.clearSwizzles();
+      int64_t packetLen = 128 / type.getElementTypeBitWidth();
+      bool colPacket = (axis == 1 && pack == 1 && !packetRows);
       auto logical = AffineMap::getMultiDimIdentityMap(2, alloc.getContext());
-      auto last = AffineMap::get(2, 0,
-          {logical.getResult(0), logical.getResult(1) + pack - 1}, alloc.getContext());
+      auto makeOffsetMap = [&](int64_t step) {
+        return AffineMap::get(2, 0,
+            colPacket
+                ? ArrayRef<AffineExpr>{logical.getResult(0) + step, logical.getResult(1)}
+                : ArrayRef<AffineExpr>{logical.getResult(0), logical.getResult(1) + step},
+            alloc.getContext());
+      };
+      auto last = makeOffsetMap(packetLen - 1);
       auto delta = AffineMap::get(2, 0,
           packetIO.mapLogicalToPhysical(last).getResult(0) -
           packetIO.mapLogicalToPhysical(logical).getResult(0), alloc.getContext());
       SmallVector<Value> operands(access.indices);
       auto proven = compose(delta, operands).getResult(0);
       auto constant = dyn_cast<AffineConstantExpr>(proven);
-      if (!constant || constant.getValue() != pack - 1) return;
+      if (!constant || constant.getValue() != packetLen - 1) return;
       if (io->hasSwizzle()) {
         // The XOR preserves aligned 16-byte packets, including their implicit
         // matrix-reader elements. Prove alignment before composing the XOR.
         auto residue = AffineMap::get(2, 0,
-            packetIO.mapLogicalToPhysical(logical).getResult(0) % pack);
+            packetIO.mapLogicalToPhysical(logical).getResult(0) % packetLen);
         operands.assign(access.indices.begin(), access.indices.end());
         auto aligned = dyn_cast<AffineConstantExpr>(compose(residue, operands).getResult(0));
         if (!aligned || aligned.getValue()) return;
         // Composed/subpacket XORs need proof of every implicit element, not
         // just the first pointer or the endpoints of the matrix packet.
-        for (int64_t e = 1; e < pack; ++e) {
-          auto next = AffineMap::get(2, 0,
-              {logical.getResult(0), logical.getResult(1) + e}, alloc.getContext());
+        for (int64_t e = 1; e < packetLen; ++e) {
+          auto next = makeOffsetMap(e);
           auto distance = AffineMap::get(2, 0,
               io->mapLogicalToPhysical(next).getResult(0) -
               io->mapLogicalToPhysical(logical).getResult(0));

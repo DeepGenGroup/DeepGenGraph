@@ -398,7 +398,31 @@ HWSpecification* GetHWSpecification(std::string hwKind, std::string version, mli
                 ldmatrix_x4.outRegLayout.warp_repeat_order = {0, 1};
                 s->matrixLoadInsts.push_back(ldmatrix_x4);
             }
-            // 4. ldmatrix.m8n8.x2.b16: col-major [K=16, N=8] (dim0 contiguous) -> 1x m16n8k16 B fragment
+            // 4. ldmatrix.m8n8.x4.b16: col-major [K=16, N=16] (dim0 contiguous) -> 2x m16n8k16 B fragments
+            {
+                WarpMatrtixCopyShmToRegInfo ldmatrix_x4_col{mlir::weft::WeftDType::f16};
+                ldmatrix_x4_col.shape = {16, 16};
+                ldmatrix_x4_col.m = 8;
+                ldmatrix_x4_col.n = 8;
+                ldmatrix_x4_col.alt = 4; // num = 4
+                ldmatrix_x4_col.transpose = false;
+                ldmatrix_x4_col.inShmSwapBits34 = true;
+                ldmatrix_x4_col.inShmLayout.warp_layout = {2, 16};
+                ldmatrix_x4_col.inShmLayout.warp_layout_order = {1, 0};
+                ldmatrix_x4_col.inShmLayout.thread_creg = {8, 1};
+                ldmatrix_x4_col.inShmLayout.thread_creg_order = {0, 1};
+                ldmatrix_x4_col.inShmLayout.warp_repeat = {1, 1};
+                ldmatrix_x4_col.inShmLayout.warp_repeat_order = {0, 1};
+
+                ldmatrix_x4_col.outRegLayout.warp_layout = {4, 8};
+                ldmatrix_x4_col.outRegLayout.warp_layout_order = {0, 1};
+                ldmatrix_x4_col.outRegLayout.thread_creg = {2, 1};
+                ldmatrix_x4_col.outRegLayout.thread_creg_order = {0, 1};
+                ldmatrix_x4_col.outRegLayout.warp_repeat = {2, 2};
+                ldmatrix_x4_col.outRegLayout.warp_repeat_order = {0, 1};
+                s->matrixLoadInsts.push_back(ldmatrix_x4_col);
+            }
+            // 5. ldmatrix.m8n8.x2.b16: col-major [K=16, N=8] (dim0 contiguous) -> 1x m16n8k16 B fragment
             {
                 WarpMatrtixCopyShmToRegInfo ldmatrix_x2_col{mlir::weft::WeftDType::f16};
                 ldmatrix_x2_col.shape = {16, 8};

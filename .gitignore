@@ -4,3 +4,7 @@ generated_ir/
 Weft/build/
 Weft/generated_ir/
 Weft/__pycache__
+*.cubin
+*.ptx
+*.bc
+*.ncu-rep

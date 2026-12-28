@@ -254,6 +254,7 @@ struct WarpMatrtixCopyShmToRegInfo {
     coordXY_t shape{}; // logical [K,N], independent of the ISA's m/n naming
     int64_t m = 0, n = 0, alt = 0;
     bool transpose = false;
+    bool inShmSwapBits34 = false;
     mlir::weft::WeftDType elementType;
     LinearLayout2DDesc inShmLayout{};
     LinearLayout2DDesc outRegLayout{};

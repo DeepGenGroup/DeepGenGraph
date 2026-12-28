@@ -18,6 +18,7 @@ struct SharedAccessDesc {
   SharedAccessKind kind = SharedAccessKind::Unknown;
   std::optional<LogicalAccess> logical;
   unsigned requiredPacketBytes = 0; // Implicit matrix footprint, not a preference.
+  unsigned requiredPacketAxis = 1;  // Contiguous logical axis of the matrix packet (0 or 1).
   Value source;                    // Copy source view; preserves its origin SSA.
   std::optional<coordXY_t> sourceStrides;
   unsigned sourceAlignment = 0;    // Guarantee at this view's origin.

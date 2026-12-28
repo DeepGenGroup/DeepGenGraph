@@ -157,16 +157,32 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
       result.kind = SharedAccessKind::Write;
     } else result.kind = SharedAccessKind::Read;
   } else if (auto read = dyn_cast<ReadMatrixFromShmOp>(result.op)) {
-    auto *inst = getMatrixLoadInstruction(read, hw);
-    if (!read.isBlockForm() || !inst || !info || !matchesMatrixLoad(*inst, type, *info))
+    auto *inst = info ? getMatrixLoadInstruction(read, hw, type, info) : nullptr;
+    auto packetAxis = inst ? matrixLoadPacketAxis(*inst) : std::nullopt;
+    if (!read.isBlockForm() || !inst || !info || !packetAxis ||
+        !matchesMatrixLoad(*inst, type, *info))
       return fail("unknown matrix instruction footprint");
     auto physical = *info;
     physical.base_layout = inst->inShmLayout;
     physical.block_repeat = {type.getDimSize(0) / physical.get_block_widths()[0],
                              type.getDimSize(1) / physical.get_block_widths()[1]};
     result.logical = physical.getLogicalAccess(threads);
+    if (result.logical && inst->inShmSwapBits34) {
+      auto *ctx = read.getContext();
+      auto tid = getAffineDimExpr(0, ctx);
+      auto lane = tid % 32;
+      auto swappedTid = tid.floorDiv(32) * 32 + (lane % 8) +
+                        lane.floorDiv(16) * 8 + (lane.floorDiv(8) % 2) * 16;
+      SmallVector<AffineExpr, 7> repl;
+      repl.push_back(swappedTid);
+      for (unsigned d = 1; d < 7; ++d)
+        repl.push_back(getAffineDimExpr(d, ctx));
+      result.logical->coordinates = simplifyAffineMap(
+          result.logical->coordinates.replaceDimsAndSymbols(repl, {}, 7, 0));
+    }
     result.kind = SharedAccessKind::MatrixRead;
     result.requiredPacketBytes = flat_size(inst->inShmLayout.thread_creg) * type.getElementTypeBitWidth() / 8;
+    result.requiredPacketAxis = *packetAxis;
     return result;
   } else if (isa<GemmOp, AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp,
                  ConvertLayoutOp>(result.op)) {
@@ -445,10 +461,18 @@ SharedLayoutCandidate evaluate(const SharedBufferGroup &group, ShmDataIODesc lay
       result.exportable &= copy.exportable;
       result.copies.push_back(copy);
     } else {
-      if (access.kind == SharedAccessKind::MatrixRead &&
-          (layout.packAxis != 1 || layout.packElements * layout.elementBytes != access.requiredPacketBytes ||
-           layout.pairStride || layout.storeStride))
-        return reject("matrix packet is not supported by the physical packer");
+      if (access.kind == SharedAccessKind::MatrixRead) {
+        bool validRowPacket = access.requiredPacketAxis == 1 &&
+            layout.packAxis == 1 &&
+            layout.packElements * layout.elementBytes == access.requiredPacketBytes &&
+            !layout.pairStride && !layout.storeStride;
+        bool validColPacket = access.requiredPacketAxis == 0 &&
+            layout.packAxis == 1 && layout.packElements == 1 &&
+            !layout.packetRows && !layout.pairStride && !layout.storeStride &&
+            group.shape[0] * layout.elementBytes % access.requiredPacketBytes == 0;
+        if (!validRowPacket && !validColPacket)
+          return reject("matrix packet is not supported by the physical packer");
+      }
       if (!samples[i]) return reject("unknown or over-budget logical access domain");
       auto accessPlan = evaluateAccess(access, *samples[i], layout, hw, group.alignment);
       if (!accessPlan) return reject("layout breaks a consumer or producer's implicit packet");
@@ -658,13 +682,18 @@ SharedMemoryPlan planSharedMemory(func::FuncOp kernel, LowerInfoMap &layouts,
 
     unsigned minor = rowMinorAxis(g);
     unsigned matrixBytes = 0;
+    unsigned matrixAxis = 1;
     for (const auto &access : g.accesses)
-      if (access.kind == SharedAccessKind::MatrixRead) matrixBytes = access.requiredPacketBytes;
+      if (access.kind == SharedAccessKind::MatrixRead) {
+        matrixBytes = access.requiredPacketBytes;
+        matrixAxis = access.requiredPacketAxis;
+      }
     auto base = *original;
     if (!fixed) {
-      // Matrix instructions require explicit packet metadata. rows=1 keeps
-      // their ordinary row-major order without interleaving different rows.
-      auto rows = matrixBytes
+      // Matrix instructions require explicit packet metadata for row packets
+      // (axis=1). Column-major matrix packets (axis=0) keep plain column-major
+      // storage (packAxis=1, pack=1, rows=0) where dim 0 is contiguous.
+      auto rows = (matrixBytes && matrixAxis == 1)
           ? ShmDataIODesc::getPacked(g.shape, g.elementBytes, 1,
                                      matrixBytes / g.elementBytes, 0, 0, 0, 1)
           : ShmDataIODesc::getPacked(g.shape, g.elementBytes, 1 - minor, 1);

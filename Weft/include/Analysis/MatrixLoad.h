@@ -23,34 +23,51 @@ inline coordXY_t matrixLoadCoordinate(const LinearLayout2DDesc &layout,
   return l * layout.thread_creg + r + repeat * layout.get_warp_widths();
 }
 
-// Matrix reads accept an independent address for each lane's row packet.
+inline std::optional<unsigned> matrixLoadPacketAxis(
+    const WarpMatrtixCopyShmToRegInfo &load) {
+  if (load.inShmLayout.warp_repeat != coordXY_t{1, 1})
+    return std::nullopt;
+  if (load.inShmLayout.thread_creg[0] == 1 && load.inShmLayout.thread_creg[1] > 1)
+    return 1u;
+  if (load.inShmLayout.thread_creg[1] == 1 && load.inShmLayout.thread_creg[0] > 1)
+    return 0u;
+  return std::nullopt;
+}
+
+// Matrix reads accept an independent address for each lane's contiguous packet.
 // A logical permutation can therefore relocate packets (including across MMA
 // instructions), but must preserve every element's order inside the packet.
 // Prove this over the finite tile, without depending on tensor roles or names.
 inline bool preservesMatrixLoadPackets(MemRefType source, AffineMap transform,
-                                       int64_t packet) {
+                                       int64_t packet, unsigned packetAxis = 1) {
   if (!transform) return true;
   if (transform.getNumDims() != 2 || transform.getNumSymbols() ||
-      transform.getNumResults() != 2 || packet <= 0 ||
-      source.getDimSize(1) % packet || source.getNumElements() > (1 << 20))
+      transform.getNumResults() != 2 || packet <= 0 || packetAxis > 1 ||
+      source.getDimSize(packetAxis) % packet || source.getNumElements() > (1 << 20))
     return false;
   auto index = IndexType::get(source.getContext());
   int64_t rows = source.getDimSize(0), cols = source.getDimSize(1);
   SmallVector<char> seen(source.getNumElements(), 0);
-  for (int64_t row = 0; row < rows; ++row)
-    for (int64_t col = 0; col < cols; col += packet) {
+  int64_t rowStep = packetAxis == 0 ? packet : 1;
+  int64_t colStep = packetAxis == 1 ? packet : 1;
+  for (int64_t row = 0; row < rows; row += rowStep)
+    for (int64_t col = 0; col < cols; col += colStep) {
       coordXY_t base{};
       for (int64_t element = 0; element < packet; ++element) {
+        int64_t r = row + (packetAxis == 0 ? element : 0);
+        int64_t c = col + (packetAxis == 1 ? element : 0);
         SmallVector<Attribute> folded;
         if (failed(transform.constantFold(
-                {IntegerAttr::get(index, row), IntegerAttr::get(index, col + element)},
+                {IntegerAttr::get(index, r), IntegerAttr::get(index, c)},
                 folded))) return false;
         coordXY_t at{cast<IntegerAttr>(folded[0]).getInt(),
                      cast<IntegerAttr>(folded[1]).getInt()};
         if (at[0] < 0 || at[0] >= rows || at[1] < 0 || at[1] >= cols)
           return false;
         if (!element) base = at;
-        if (base[1] % packet || at != coordXY_t{base[0], base[1] + element} ||
+        coordXY_t expected{base[0] + (packetAxis == 0 ? element : 0),
+                           base[1] + (packetAxis == 1 ? element : 0)};
+        if (base[packetAxis] % packet || at != expected ||
             seen[at[0] * cols + at[1]]++)
           return false;
       }
@@ -69,6 +86,8 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
   if (!((element.isF16() && load.elementType == WeftDType::f16) ||
         (element.isF32() && load.elementType == WeftDType::f32)))
     return false;
+  auto packetAxis = matrixLoadPacketAxis(load);
+  if (!packetAxis) return false;
   const auto &mma = info.base_layout;
   auto instructionShape = mma.get_warp_widths_total();
   if (load.shape[0] != instructionShape[0] || load.shape[1] <= 0 ||
@@ -85,8 +104,8 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
         info.get_block_widths()[dim] <= 0 ||
         source.getDimSize(dim) % info.get_block_widths()[dim])
       return false;
-  // Compare lane ownership AND register order after repeating WMMA operand to
-  // the matrix-read shape. This rejects ALT layouts with interleaved registers.
+  // Compare lane ownership AND register order after repeating the WMMA operand
+  // to the matrix-read shape. This rejects ALT layouts with interleaved registers.
   auto repeated = mma;
   repeated.warp_repeat[1] *= load.shape[1] / instructionShape[1];
   int64_t registers = flat_size(repeated.thread_creg * repeated.warp_repeat);
@@ -98,24 +117,30 @@ inline bool matchesMatrixLoad(const WarpMatrtixCopyShmToRegInfo &load,
       if (matrixLoadCoordinate(repeated, lane, reg) !=
           matrixLoadCoordinate(load.outRegLayout, lane, reg))
         return false;
-  // These entries read a contiguous row packet per lane. The physical packer
-  // preserves that packet and may relocate its base independently per lane.
+  // These entries read a contiguous packet along packetAxis per lane. Logical
+  // 2D shared allocations keep identity layout prior to physical packing.
   SmallVector<int64_t> strides;
   int64_t offset;
-  return succeeded(source.getStridesAndOffset(strides, offset)) &&
-         strides[1] == 1 && load.inShmLayout.thread_creg[0] == 1 &&
-         load.inShmLayout.warp_repeat == coordXY_t{1, 1} &&
+  if (failed(source.getStridesAndOffset(strides, offset)))
+    return false;
+  bool strideOk = (*packetAxis == 1)
+      ? (strides[1] == 1)
+      : (strides[0] == 1 || source.getLayout().isIdentity());
+  return strideOk &&
          preservesMatrixLoadPackets(source, info.logicalTransform,
-                                    load.inShmLayout.thread_creg[1]);
+                                    load.inShmLayout.thread_creg[*packetAxis],
+                                    *packetAxis);
 }
 
 inline const WarpMatrtixCopyShmToRegInfo *getMatrixLoadInstruction(
-    ReadMatrixFromShmOp op, HWSpecification &hw) {
+    ReadMatrixFromShmOp op, HWSpecification &hw, MemRefType source = {},
+    const LowerInfo *info = nullptr) {
   for (const auto &inst : hw.matrixLoadInsts)
     if (op.getM() == inst.m && op.getN() == inst.n &&
         op.getAlt() == inst.alt && op.getTranspose() == inst.transpose &&
         ((op.getElementBitWidth() == 16 && inst.elementType == WeftDType::f16) ||
-         (op.getElementBitWidth() == 32 && inst.elementType == WeftDType::f32)))
+         (op.getElementBitWidth() == 32 && inst.elementType == WeftDType::f32)) &&
+        (!source || !info || matchesMatrixLoad(inst, source, *info)))
       return &inst;
   return nullptr;
 }
@@ -135,7 +160,11 @@ inline int64_t selectMatrixPacketRows(const WarpMatrtixCopyShmToRegInfo &inst,
   for (int64_t row = 0; row < type.getDimSize(0); row += inst.shape[0])
     for (int64_t col = 0; col < type.getDimSize(1); col += inst.shape[1])
       for (int64_t lane = 0; lane < warpSize; ++lane) {
-        auto at = matrixLoadCoordinate(inst.inShmLayout, lane % activeLanes, 0) +
+        int64_t effectiveLane = lane % activeLanes;
+        if (inst.inShmSwapBits34)
+          effectiveLane = (effectiveLane % 8) + (effectiveLane / 16) * 8 +
+                          ((effectiveLane / 8) % 2) * 16;
+        auto at = matrixLoadCoordinate(inst.inShmLayout, effectiveLane, 0) +
                   coordXY_t{row, col};
         if (info.logicalTransform) {
           auto mapped = info.logicalTransform.compose({at[0], at[1]});

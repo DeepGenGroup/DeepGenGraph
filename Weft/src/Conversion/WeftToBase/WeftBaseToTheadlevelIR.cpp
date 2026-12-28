@@ -238,11 +238,13 @@ static std::optional<coordXY_t> getGlobalCopyStrides(Value source) {
   return coordXY_t{strides[axes[0]], strides[axes[1]]};
 }
 
-// An owned B's producer participates in instruction selection. Prefer the
-// vector-fragment path when a matrix read would require transposing the GM
-// packet through staging. Unknown external LDS inputs retain matrix matching;
-// explicit ReadMatrixFromShmOps retain their requested storage contract.
-static bool matrixPacketsMatchProducers(const SharedBufferAliases &aliases) {
+// An owned operand's GM producers determine which logical axis is physically
+// contiguous without transposing DMA packets through staging. Return the
+// common contiguous axis (0 or 1), defaulting to 1 when no GM producers exist,
+// or std::nullopt if producers disagree or fail alignment checks.
+static std::optional<unsigned> getProducerMatrixPacketAxis(
+    const SharedBufferAliases &aliases) {
+  std::optional<unsigned> axis;
   for (OpOperand *use : aliases.accesses) {
     Value source;
     if (auto copy = dyn_cast<weft::AsyncCopyGmToShmOp>(use->getOwner());
@@ -255,24 +257,31 @@ static bool matrixPacketsMatchProducers(const SharedBufferAliases &aliases) {
     auto type = cast<MemRefType>(source.getType());
     if (type.getMemorySpaceAsInt() != int(weftMs::Global)) continue;
     auto strides = getGlobalCopyStrides(source);
-    if (!strides || (*strides)[1] != 1) return false;
-    // A row packet only needs a contiguous minor axis. For dynamic pitches
-    // require the full-tile specialization's proof for every producer, not
-    // just allocation alignment or a promise about the first row.
-    if (ShapedType::isDynamic((*strides)[0])) {
+    if (!strides) return std::nullopt;
+    unsigned copyAxis;
+    if ((*strides)[1] == 1) copyAxis = 1;
+    else if ((*strides)[0] == 1) copyAxis = 0;
+    else return std::nullopt;
+    if (axis && *axis != copyAxis) return std::nullopt;
+    axis = copyAxis;
+    // A contiguous packet only needs unit stride along copyAxis. For dynamic
+    // pitches on the outer axis, require the full-tile specialization's proof
+    // for every producer.
+    int64_t outerStride = (*strides)[1 - copyAxis];
+    if (ShapedType::isDynamic(outerStride)) {
       auto proof = use->getOwner()->getAttrOfType<IntegerAttr>("weft.dynamic_stride_alignment");
-      if (!proof || proof.getInt() < 16 || proof.getInt() % 16) return false;
-    } else if ((*strides)[0] <= 0) {
-      return false;
+      if (!proof || proof.getInt() < 16 || proof.getInt() % 16) return std::nullopt;
+    } else if (outerStride <= 0) {
+      return std::nullopt;
     }
   }
-  return true;
+  return axis.value_or(1u);
 }
 
 // Run after instruction/layout selection and before thread tiling. A separate
 // pass exposes the same block IR boundary immediately after async promotion.
-// 第 5 项的核心。对每个 GEMM 的 B 操作数，如果硬件有匹配的矩阵读指令，就插入 ReadMatrixFromShmOp，
-// GEMM 的 B 改用读出来的结果。一次读 16 B，供两条 MMAC 使用。
+// 第 5 项的核心。对每个 GEMM 的操作数，如果硬件有匹配的矩阵读指令，就插入 ReadMatrixFromShmOp，
+// GEMM 改用读出来的结果。一次读 16 B，供多条 MMA 使用。
 // 不满足条件时不改写，保留普通 load。
 static void promoteGemmMatrixLoads(func::FuncOp kernel, LowerInfoMap &layouts,
                                    HWSpecification &hw) {
@@ -288,26 +297,40 @@ static void promoteGemmMatrixLoads(func::FuncOp kernel, LowerInfoMap &layouts,
       if (auto *producer = getViewBuffer(operand).getDefiningOp();
           producer && producer->hasTrait<weft::ComputedTile>())
         return; // A computed memref tile is not physical shared storage.
-      // selected：hw.matrixLoadInsts 中第一条形状和布局都匹配的指令。
+      SharedBufferAliases aliases;
+      bool hasAliases = aliases.collect(getViewBuffer(operand));
+      unsigned producerAxis = 1;
+      if (hasAliases) {
+        auto resolvedAxis = getProducerMatrixPacketAxis(aliases);
+        if (!resolvedAxis) return;
+        producerAxis = *resolvedAxis;
+      }
+      // selected：hw.matrixLoadInsts 中第一条形状、布局和物理连续轴都匹配的指令。
       const WarpMatrtixCopyShmToRegInfo *selected = nullptr;
-      for (const auto &inst : hw.matrixLoadInsts)
-        if (matchesMatrixLoad(inst, type, *layout)) {
+      for (const auto &inst : hw.matrixLoadInsts) {
+        auto instAxis = matrixLoadPacketAxis(inst);
+        if (instAxis && *instAxis == producerAxis &&
+            matchesMatrixLoad(inst, type, *layout)) {
           selected = &inst;
           break;
         }
+      }
       if (!selected) return;
       // Existing physical contracts cannot be discarded. Plain input and the
-      // row-packet packing used by matrix reads are both supported.
-      SharedBufferAliases aliases;
-      if (aliases.collect(getViewBuffer(operand))) {
-        if (!matrixPacketsMatchProducers(aliases)) return;
+      // packet packing used by matrix reads are both supported.
+      if (hasAliases) {
         for (Operation *storage : aliases.allocations) {
           auto width = storage->getAttrOfType<IntegerAttr>("weft.shared_pack");
           auto axis = storage->getAttrOfType<IntegerAttr>("weft.shared_pack_axis");
-          if (width && (!axis || axis.getInt() != 1 ||
-              width.getInt() != selected->inShmLayout.thread_creg[1] ||
-              storage->hasAttr("weft.shared_pair_stride") ||
-              storage->hasAttr("weft.shared_store_stride"))) return;
+          if (width) {
+            bool okRow = producerAxis == 1 && axis && axis.getInt() == 1 &&
+                width.getInt() == selected->inShmLayout.thread_creg[1];
+            bool okCol = producerAxis == 0 && axis && axis.getInt() == 1 &&
+                width.getInt() == 1 && !storage->hasAttr("weft.shared_packet_rows");
+            if ((!okRow && !okCol) ||
+                storage->hasAttr("weft.shared_pair_stride") ||
+                storage->hasAttr("weft.shared_store_stride")) return;
+          }
         }
       }
       LowerInfo info = *layout;
@@ -3856,7 +3879,9 @@ public:
         destination = view;
       layoutValue = sourceSlice ? op.getDst() : op.getSrc();
     }
-    if (op.getMask()) {
+    auto enterMaskedScope = [&]() -> FailureOr<MaskedIOScopeOp> {
+      if (!op.getMask())
+        return MaskedIOScopeOp{};
       // Keep this IO's mask attached to its emitted accesses, even while
       // fragment lowering and view composition rewrite those accesses.
       Value global = naiveCopy ? source : destination;
@@ -3875,12 +3900,67 @@ public:
       rewriter.setInsertionPointToStart(&body);
       auto end = rewriter.create<EndOp>(loc);
       rewriter.setInsertionPoint(end);
-    }
-    if (naiveCopy)
+      return scope;
+    };
+    if (naiveCopy) {
+      if (failed(enterMaskedScope()))
+        return failure();
       return lowerGlobalToSharedCopy(op, source, destination, adaptor.getDst(),
                                      copyShape, rewriter);
+    }
     if (!sameShape && failed(setCopyTileShape(*info, copyShape)))
       return rewriter.notifyMatchFailure(op, "copy slice must cover complete layout tiles");
+
+    // Stage uncoalesced NVIDIA epilogue register -> global stores (e.g. MMA C/D
+    // 16B/row layout) through a bank-conflict-free shared memory buffer so each
+    // warp emits 128-bit coalesced global stores (st.global.v4.b32).
+    bool stageGlobalStore = false;
+    int64_t stagePaddedCols = 0;
+    int64_t stageVecWidth = 0;
+    int64_t stageThreads = 0;
+    if (s_hw && s_hw->getKind() == HW_KIND_NVIDIA && !isa<VectorType>(dstTy) &&
+        cast<MemRefType>(dstTy).getMemorySpaceAsInt() == int(weftMs::Global) &&
+        cast<MemRefType>(getViewBuffer(destination).getType()).isLastDimUnitStride() &&
+        copyShape.size() == 2 && copyShape[0] > 0 && copyShape[1] > 0 &&
+        !op->getParentOfType<affine::AffineForOp>() &&
+        !op->getParentOfType<scf::ForOp>() &&
+        dstTy.getElementType().isIntOrFloat()) {
+      unsigned dstBits = dstTy.getElementTypeBitWidth();
+      auto kernel = op->getParentOfType<func::FuncOp>();
+      auto threadsAttr = kernel ? kernel->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
+      if ((dstBits == 8 || dstBits == 16 || dstBits == 32) &&
+          threadsAttr && threadsAttr.getInt() > 0) {
+        int64_t elemBytes = dstBits / 8;
+        int64_t vecWidth = 16 / elemBytes;
+        int64_t threads = threadsAttr.getInt();
+        int64_t warpRowBytes = info->get_warp_widths()[1] * elemBytes;
+        int64_t totalPackets = (copyShape[0] * copyShape[1]) / vecWidth;
+        if (warpRowBytes < 128 && copyShape[1] % vecWidth == 0 &&
+            totalPackets >= threads && totalPackets % threads == 0) {
+          int64_t budget = 65536;
+          if (auto budgetAttr = kernel->getAttrOfType<IntegerAttr>("weft.shm_max_budget"))
+            budget = budgetAttr.getInt();
+          int64_t pad = ((copyShape[1] * elemBytes) % 128 == 0) ? vecWidth : 0;
+          int64_t paddedCols = copyShape[1] + pad;
+          int64_t stageBytes = copyShape[0] * paddedCols * elemBytes;
+          if (stageBytes > budget && pad > 0) {
+            paddedCols = copyShape[1];
+            stageBytes = copyShape[0] * paddedCols * elemBytes;
+          }
+          if (stageBytes <= budget) {
+            stageGlobalStore = true;
+            stagePaddedCols = paddedCols;
+            stageVecWidth = vecWidth;
+            stageThreads = threads;
+          }
+        }
+      }
+    }
+
+    if (!stageGlobalStore) {
+      if (failed(enterMaskedScope()))
+        return failure();
+    }
     auto tileTy = getFullThreadTileType(layoutValue, *info);
     if (failed(tileTy))
       return failure();
@@ -3919,8 +3999,73 @@ public:
       }
       return success();
     }
-    Value block = fromThreadTile(*converted, destination.getType(), *info, rewriter, loc);
-    writeBackBlockTile(block, destination, *info, rewriter, loc);
+    Value block;
+    if (stageGlobalStore) {
+      auto elemTy = dstTy.getElementType();
+      int64_t elemBytes = elemTy.getIntOrFloatBitWidth() / 8;
+      auto scratchType = MemRefType::get({copyShape[0], stagePaddedCols}, elemTy,
+          AffineMap{}, rewriter.getI64IntegerAttr(int(weftMs::Shared)));
+      auto scratch = rewriter.create<memref::AllocOp>(
+          loc, scratchType, rewriter.getI64IntegerAttr(16));
+      markTiled(scratch, rewriter);
+      scratch->setAttr("weft.output_stage", rewriter.getUnitAttr());
+      block = fromThreadTile(*converted, scratchType, *info, rewriter, loc);
+      writeBackBlockTile(block, scratch, *info, rewriter, loc);
+
+      auto scopeOrErr = enterMaskedScope();
+      if (failed(scopeOrErr))
+        return failure();
+      MaskedIOScopeOp scope = *scopeOrErr;
+
+      int64_t packetsPerRow = copyShape[1] / stageVecWidth;
+      int64_t totalPackets = copyShape[0] * packetsPerRow;
+      int64_t rounds = totalPackets / stageThreads;
+      Value tid = findThreadIdxOp(op, rewriter);
+      int64_t originAlign = tileOriginAlignment(destination).guaranteed;
+      Value rootVal = getViewBuffer(destination);
+      auto rootTy = cast<MemRefType>(rootVal.getType());
+      SmallVector<int64_t> rootStrides;
+      int64_t rootOffset = 0;
+      int64_t rowAlign = elemBytes;
+      if (succeeded(rootTy.getStridesAndOffset(rootStrides, rootOffset)) &&
+          rootStrides.size() >= 2) {
+        int64_t rowStride = rootStrides[rootStrides.size() - 2];
+        if (!ShapedType::isDynamic(rowStride) && rowStride > 0)
+          rowAlign = std::gcd<int64_t>(16, rowStride * elemBytes);
+      }
+      int64_t provenAlign = std::gcd<int64_t>(
+          originAlign, std::gcd<int64_t>(rowAlign, stageVecWidth * elemBytes));
+      auto vecTy = VectorType::get({stageVecWidth}, elemTy);
+      auto loop = rewriter.create<affine::AffineForOp>(loc, 0, rounds, 1);
+      markTiled(loop, rewriter);
+      loop->setAttr("weft.loopUnrollFull", rewriter.getBoolAttr(true));
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(loop.getBody());
+        Value r = loop.getInductionVar();
+        auto d0 = rewriter.getAffineDimExpr(0);
+        auto d1 = rewriter.getAffineDimExpr(1);
+        AffineExpr pkt = d0 * stageThreads + d1;
+        Value row = composeAccessIndex(rewriter, loc,
+            AffineMap::get(2, 0, pkt.floorDiv(packetsPerRow), rewriter.getContext()),
+            {r, tid});
+        Value col = composeAccessIndex(rewriter, loc,
+            AffineMap::get(2, 0, (pkt % packetsPerRow) * stageVecWidth, rewriter.getContext()),
+            {r, tid});
+        auto vload = rewriter.create<vector::LoadOp>(loc, vecTy, scratch, ValueRange{row, col});
+        vload->setAttr("weft.alignment", rewriter.getI64IntegerAttr(16));
+        markTiled(vload, rewriter);
+        auto vstore = rewriter.create<vector::StoreOp>(loc, vload.getResult(), destination, ValueRange{row, col});
+        if (provenAlign > elemBytes)
+          vstore->setAttr("weft.alignment", rewriter.getI64IntegerAttr(provenAlign));
+        markTiled(vstore, rewriter);
+      }
+      if (scope)
+        rewriter.setInsertionPointAfter(scope);
+    } else {
+      block = fromThreadTile(*converted, destination.getType(), *info, rewriter, loc);
+      writeBackBlockTile(block, destination, *info, rewriter, loc);
+    }
     if (op.hasValueResult()) {
       auto destinationSpace = cast<MemRefType>(dstTy).getMemorySpaceAsInt();
       if (destinationSpace == int(weftMs::Shared) ||
@@ -4353,9 +4498,9 @@ public:
                                 ConversionPatternRewriter &rewriter) const override {
     if (!op.isBlockForm() || !s_info || !s_hw) return failure();
     auto *info = s_info->getLowerInfo(op.getResult(), op);
-    const auto *inst = getMatrixLoadInstruction(op, *s_hw);
-    if (!info || !inst ||
-        !matchesMatrixLoad(*inst, cast<MemRefType>(op.getSrc().getType()), *info))
+    auto srcType = cast<MemRefType>(op.getSrc().getType());
+    const auto *inst = info ? getMatrixLoadInstruction(op, *s_hw, srcType, info) : nullptr;
+    if (!info || !inst || !matchesMatrixLoad(*inst, srcType, *info))
       return op.emitOpError("block matrix read no longer matches its WMMA B layout");
     auto type = getFullThreadTileType(op.getResult(), *info);
     if (failed(type)) return failure();
@@ -4368,6 +4513,10 @@ public:
     Value addrLane = activeLanes == warpSize
                          ? lane
                          : composeAccessIndex(rewriter, loc, d % activeLanes, lane);
+    if (inst->inShmSwapBits34) {
+      addrLane = composeAccessIndex(rewriter, loc,
+          (d % 8) + d.floorDiv(16) * 8 + (d.floorDiv(8) % 2) * 16, addrLane);
+    }
     Value waveBase = composeAccessIndex(rewriter, loc, d.floorDiv(warpSize) * warpSize, tid);
     auto fragment = info->get_thread_widths() * info->get_warp_repeat();
     // When one wave owns consecutive N tiles, consume the two MMA B
@@ -6198,7 +6347,11 @@ public:
         int64_t vecWidth = 1;
         int64_t provenAlign = 0;
         unsigned elemBits = memory.getElementTypeBitWidth();
-        if (memory.getMemorySpaceAsInt() == int(weftMs::Global) &&
+        bool isOutputStageShared =
+            memory.getMemorySpaceAsInt() == int(weftMs::Shared) &&
+            store.getDestination().getDefiningOp() &&
+            store.getDestination().getDefiningOp()->hasAttr("weft.output_stage");
+        if ((memory.getMemorySpaceAsInt() == int(weftMs::Global) || isOutputStageShared) &&
             memory.isLastDimUnitStride() &&
             memory.getElementType().isIntOrFloat() &&
             (elemBits == 8 || elemBits == 16 || elemBits == 32) &&
