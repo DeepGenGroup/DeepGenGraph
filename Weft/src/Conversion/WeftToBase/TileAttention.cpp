@@ -28,7 +28,7 @@ static Type resized(Type type, unsigned axis, int64_t extent) {
 }
 
 static bool elementwise(Operation *op) {
-  return isa<CastOp, AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op>(op);
+  return isa<CastOp, AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, Log2Op, RsqrtOp>(op);
 }
 
 static bool onlyTileReads(Value value) {

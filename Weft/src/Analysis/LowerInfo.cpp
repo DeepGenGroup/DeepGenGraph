@@ -625,7 +625,7 @@ static bool isWeftArithmeticOp(Operation *op) {
   }
   // Cast preserves the element distribution, so either its input or output
   // can anchor the same bidirectional layout inference as arithmetic ops.
-  return isa<AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp, FillOp>(op);
+  return isa<AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, Log2Op, RsqrtOp, SoftmaxRebaseDeltaOp, CastOp, FillOp>(op);
 }
 
 static void
@@ -1000,7 +1000,11 @@ bool LowerInfoAnalysis::inferCopyOp(Operation *op, LowerInfoMap &buf_info_maps,
   if (auto copyOp = dyn_cast<CopyOp>(op)) {
     Value dst = copyOp.getDstMemRef();
     Value src = copyOp.getSrcMemRef();
-    auto dstInfo = getNearestInferedInfoEither(buf_info_maps, dst, op, preferBefore);
+    // A global destination can receive several independent tiles (e.g. 64
+    // rows followed by 16). Its previous store does not own this tile's layout.
+    auto dstType = dyn_cast<MemRefType>(dst.getType());
+    bool globalStore = dstType && dstType.getMemorySpaceAsInt() == int(weftMs::Global);
+    auto dstInfo = globalStore ? nullptr : getNearestInferedInfoEither(buf_info_maps, dst, op, preferBefore);
     auto srcInfo = getNearestInferedInfoEither(buf_info_maps, src, op, preferBefore);
     LowerInfo *resultInfo = nullptr;
     for (Value result : copyOp->getResults()) {
@@ -1045,7 +1049,7 @@ bool LowerInfoAnalysis::inferCopyOp(Operation *op, LowerInfoMap &buf_info_maps,
       LowerInfo dstCandidate = source;
       dstCandidate.buffer = dst;
       dstCandidate.pos = LowerInfo::BufPos::Out;
-      buf_info_maps.addLowerInfo(op, dstCandidate);
+      if (!globalStore) buf_info_maps.addLowerInfo(op, dstCandidate);
 
       for (Value result : copyOp->getResults()) {
         if (!isa<ShapedType>(result.getType())) {
@@ -1435,8 +1439,8 @@ bool LowerInfoAnalysis::inferReduceOp(Operation *op, LowerInfoMap &buf_info_maps
   _dstInfo.pos = LowerInfo::BufPos::Out;
   _dstInfo.buffer = dst;
   _dstInfo.ignoreDim = dim;
-  _dstInfo.thread_own_data_size[0] = required_sz0;
-  _dstInfo.thread_own_data_size[1] = required_sz1;
+  _dstInfo.thread_own_data_size[0] = std::max<int64_t>(1, required_sz0);
+  _dstInfo.thread_own_data_size[1] = std::max<int64_t>(1, required_sz1);
   _dstInfo.thread_own_data_size[dim] = 1; 
   _dstInfo.reuseable = {BufferAxisReuse::Hold, BufferAxisReuse::Hold};  // 规约结果必须持有完整，不能覆盖
   _dstInfo.calculateAttr = {BufferAxisCalcuateAttr::Normal, BufferAxisCalcuateAttr::Normal};  // 结果buffer的计算属性按常规即可

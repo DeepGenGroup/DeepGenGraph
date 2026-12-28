@@ -22,7 +22,7 @@ using namespace mlir;
 // mutation of A/B. Do not extend this exception to arbitrary ComputedTile ops.
 bool mlir::pipeline::readsPipelineOperands(Operation *op) {
   return isa<weft::GemmOp, weft::AddOp, weft::SubOp, weft::MaxOp, weft::MulOp,
-             weft::DivOp, weft::Exp2Op, weft::CastOp, weft::SoftmaxRebaseDeltaOp,
+             weft::DivOp, weft::Exp2Op, weft::Log2Op, weft::RsqrtOp, weft::CastOp, weft::SoftmaxRebaseDeltaOp,
              weft::ReadMatrixFromShmOp>(op);
 }
 

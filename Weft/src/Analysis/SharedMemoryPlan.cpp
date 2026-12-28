@@ -184,7 +184,7 @@ SharedAccessDesc describe(OpOperand &use, unsigned threads,
     result.requiredPacketBytes = flat_size(inst->inShmLayout.thread_creg) * type.getElementTypeBitWidth() / 8;
     result.requiredPacketAxis = *packetAxis;
     return result;
-  } else if (isa<GemmOp, AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp,
+  } else if (isa<GemmOp, AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, Log2Op, RsqrtOp, SoftmaxRebaseDeltaOp, CastOp,
                  ConvertLayoutOp>(result.op)) {
     result.kind = SharedAccessKind::Read;
   } else if (isa<memref::LoadOp, memref::StoreOp, affine::AffineLoadOp, affine::AffineStoreOp>(result.op)) {

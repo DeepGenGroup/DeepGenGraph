@@ -609,19 +609,20 @@ struct ConvertPackLowering : ConvertOpToLLVMPattern<weft::ConvertPackOp> {
   }
 };
 
-// Registered only for explicitly approximate exp2 modes. The existing ROCDL
+// Registered only in approximate math modes. The existing ROCDL
 // scalarization pattern handles vectors before this scalar pattern is retried.
 // Higher benefit wins over the default OCML call pattern for f32 only.
-struct NativeExp2Lowering : ConvertOpToLLVMPattern<math::Exp2Op> {
-  explicit NativeExp2Lowering(const LLVMTypeConverter &converter)
-      : ConvertOpToLLVMPattern(converter, /*benefit=*/2) {}
+template <typename Op>
+struct NativeUnaryLowering : ConvertOpToLLVMPattern<Op> {
+  explicit NativeUnaryLowering(const LLVMTypeConverter &converter)
+      : ConvertOpToLLVMPattern<Op>(converter, /*benefit=*/2) {}
 
-  LogicalResult matchAndRewrite(math::Exp2Op op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(Op op, typename Op::Adaptor adaptor,
       ConversionPatternRewriter &rewriter) const override {
     if (!op.getType().isF32())
-      return rewriter.notifyMatchFailure(op, "native exp2 requires scalar f32");
+      return rewriter.notifyMatchFailure(op, "native math requires scalar f32");
     // Preserve the exclusions of the former LLVM call-replacement pass.
-    if (auto function = op->getParentOfType<LLVM::LLVMFuncOp>()) {
+    if (auto function = op->template getParentOfType<LLVM::LLVMFuncOp>()) {
       if (function.getOptimizeNone())
         return failure();
       if (auto attrs = function.getPassthrough())
@@ -633,8 +634,15 @@ struct NativeExp2Lowering : ConvertOpToLLVMPattern<math::Exp2Op> {
               return failure();
         }
     }
-    rewriter.replaceOpWithNewOp<ROCDL::ROCDLExp2>(
-        op, adaptor.getOperand().getType(), adaptor.getOperand());
+    if constexpr (std::is_same_v<Op, math::Exp2Op>) {
+      rewriter.replaceOpWithNewOp<ROCDL::ROCDLExp2>(
+          op, adaptor.getOperand().getType(), adaptor.getOperand());
+    } else {
+      StringRef intrinsic = std::is_same_v<Op, math::RsqrtOp>
+          ? "llvm.amdgcn.rsq" : "llvm.amdgcn.log";
+      rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+          op, op.getType(), rewriter.getStringAttr(intrinsic), ValueRange{adaptor.getOperand()});
+    }
     return success();
   }
 };
@@ -777,7 +785,8 @@ struct GPUToROCDLOrNVVMPass : public PassWrapper<GPUToROCDLOrNVVMPass, Operation
       patterns.add<GPUBarrierToROCDLLowering>(&getContext());
       populateMathToROCDLConversionPatterns(typeConverter, patterns, std::nullopt);  // exp仅支持fp64/16
       if (nativeExp2)
-        patterns.add<NativeExp2Lowering>(typeConverter);
+        patterns.add<NativeUnaryLowering<math::Exp2Op>, NativeUnaryLowering<math::RsqrtOp>,
+                     NativeUnaryLowering<math::Log2Op>>(typeConverter);
     } else if (target == Target::CUDA) {
       Codetarget.addLegalDialect<arith::ArithDialect>();
       patterns.add<ReadMatrixFromShmToNVVMLowering>(typeConverter);

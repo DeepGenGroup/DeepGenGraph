@@ -60,6 +60,18 @@ def select(condition, then, else_):
 @Intrinsic
 def exp2(value): pass
 @Intrinsic
+def log2(value): pass
+@Intrinsic
+def rsqrt(value): pass
+@Intrinsic
+def load_u32(source):
+    """Load a single device-resident unsigned 32-bit word as an index."""
+    pass
+@Intrinsic
+def dropout_scale(seed, offset, p, inv_keep):
+    """Return 1 when disabled or a Philox dropout scale for one scalar offset."""
+    pass
+@Intrinsic
 def reduce(value, *, axis, kind): pass
 @Intrinsic
 def gemm(lhs, rhs, accumulator, *, transA=False, transB=False): pass

@@ -139,7 +139,7 @@ class GraphLowering {
     } else if (auto castOp = dyn_cast<fg::CastOp>(op)) {
       Type type = isTile(castOp.getType()) ? Type(resultType(castOp.getResult())) : castOp.getType();
       results.push_back(convert(args[0], type, loc));
-    } else if (isa<fg::AddOp, fg::SubOp, fg::MulOp, fg::DivOp, fg::MaxOp, fg::Exp2Op>(op)) {
+    } else if (isa<fg::AddOp, fg::SubOp, fg::MulOp, fg::DivOp, fg::MaxOp, fg::Exp2Op, fg::Log2Op, fg::RsqrtOp>(op)) {
       // The BlockIR scalar constraint is f16/f32. Other floating scalars become
       // splat vectors, which retain the graph's element type.
       for (Value &arg : args)

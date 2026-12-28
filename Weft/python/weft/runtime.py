@@ -165,7 +165,7 @@ class Launcher:
                 raise ValueError("HIP kernel parameters must use global buffers")
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"{arg.name} must be a torch.Tensor")
-            expected_dtype = getattr(torch, {"f16": "float16", "bf16": "bfloat16",
+            expected_dtype = getattr(torch, {"i32": "int32", "f16": "float16", "bf16": "bfloat16",
                                              "f32": "float32", "f64": "float64"}[typ.dtype.name])
             if tensor.dtype != expected_dtype or not tensor.is_cuda:
                 raise ValueError(f"{arg.name} requires a GPU {typ.dtype} buffer")

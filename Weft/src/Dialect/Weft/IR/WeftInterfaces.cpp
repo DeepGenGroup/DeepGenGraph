@@ -90,7 +90,7 @@ ExecutionSemantics inferExecutionSemantics(Operation *op) {
     return {S::Workgroup, K::Copy, false, false, true};
   if (isa<FillOp>(op))
     return {S::Workgroup, K::Store, false, false, true};
-  if (isa<AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, SoftmaxRebaseDeltaOp, CastOp, ZeroOp>(op)) {
+  if (isa<AddOp, SubOp, MulOp, DivOp, MaxOp, Exp2Op, Log2Op, RsqrtOp, SoftmaxRebaseDeltaOp, CastOp, ZeroOp>(op)) {
     bool registers = registerValues(op);
     return {S::Workgroup, K::Compute, registers, false, !registers};
   }
@@ -140,6 +140,8 @@ COMPUTED_READ_EFFECTS(DivOp)
 COMPUTED_READ_EFFECTS(MaxOp)
 COMPUTED_READ_EFFECTS(SoftmaxRebaseDeltaOp)
 COMPUTED_READ_EFFECTS(Exp2Op)
+COMPUTED_READ_EFFECTS(Log2Op)
+COMPUTED_READ_EFFECTS(RsqrtOp)
 COMPUTED_READ_EFFECTS(CastOp)
 #undef COMPUTED_READ_EFFECTS
 } // namespace mlir::weft

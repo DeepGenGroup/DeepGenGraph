@@ -437,11 +437,12 @@ static LogicalResult materializeSignatureABI(ModuleOp module) {
       int64_t offset;
       Type element = buffer.getElementType();
       if (declaration.size() != 4 || buffer.getMemorySpaceAsInt() != 1 ||
-          !(element.isF16() || element.isBF16() || element.isF32() || element.isF64()) ||
+          !(element.isF16() || element.isBF16() || element.isF32() || element.isF64() ||
+            (element.isInteger(32) && buffer.getShape() == ArrayRef<int64_t>({1, 1}))) ||
           !shape || !strides || shape.size() != buffer.getRank() ||
           strides.size() != buffer.getRank() ||
           failed(buffer.getStridesAndOffset(typeStrides, offset)) || offset != 0)
-        return reject("kernel signature buffers require global floating-point memrefs with zero-offset strided layouts and rank-matched shape/strides");
+        return reject("kernel signature buffers require global floating-point or 1x1 i32 memrefs with zero-offset strided layouts and rank-matched shape/strides");
       for (unsigned dim = 0; dim < shape.size(); ++dim) {
         for (auto [expr, expected, isShape] : {
                  std::tuple<Attribute, int64_t, bool>{shape[dim], buffer.getDimSize(dim), true},

@@ -137,7 +137,7 @@ static bool readOnlyTileConditional(Operation *op) {
           continue;
         }
         if (nested.getNumRegions()) return false;
-        if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, CastOp,
+        if (isa<scf::YieldOp, AddOp, SubOp, MaxOp, MulOp, DivOp, Exp2Op, Log2Op, RsqrtOp, CastOp,
                 SoftmaxRebaseDeltaOp>(nested))
           continue;
         if (!isOrdinaryRegisterComputation(&nested)) return false;

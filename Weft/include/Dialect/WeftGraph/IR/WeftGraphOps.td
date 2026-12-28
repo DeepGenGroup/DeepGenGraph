@@ -74,12 +74,17 @@ def WeftGraph_MulOp : WeftGraph_BinaryOp<"mul">;
 def WeftGraph_DivOp : WeftGraph_BinaryOp<"div">;
 def WeftGraph_MaxOp : WeftGraph_BinaryOp<"max">;
 
-def WeftGraph_Exp2Op : WeftGraph_Op<"exp2", [Pure, SameOperandsAndResultType]> {
-  let summary = "Compute elementwise base-two exponential of a tile";
+class WeftGraph_UnaryMathOp<string mnemonic> :
+    WeftGraph_Op<mnemonic, [Pure, SameOperandsAndResultType]> {
+  let summary = "Compute elementwise " # mnemonic # " of a tile";
   let arguments = (ins WeftGraph_FloatTile:$input);
   let results = (outs WeftGraph_FloatTile:$result);
   let assemblyFormat = "$input attr-dict `:` type($result)";
 }
+
+def WeftGraph_Exp2Op : WeftGraph_UnaryMathOp<"exp2">;
+def WeftGraph_Log2Op : WeftGraph_UnaryMathOp<"log2">;
+def WeftGraph_RsqrtOp : WeftGraph_UnaryMathOp<"rsqrt">;
 
 def WeftGraph_ReduceOp : WeftGraph_Op<"reduce", [Pure]> {
   let summary = "Reduce a tile axis while retaining the dimension";

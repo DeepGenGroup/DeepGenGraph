@@ -682,7 +682,7 @@ class Compiler:
         return Value(value.name, ty.index, AffineExpr.variable(value.name), value.producer)
 
     def intrinsic(self, name, a):
-        if self.in_mask and name in ("load", "store", "alloc_buffer", "yield_"):
+        if self.in_mask and name in ("load", "load_u32", "store", "alloc_buffer", "yield_"):
             self.error("mask body must be memory-effect-free and cannot yield loop state")
         if name in ("_BlockIdx", "_ThreadIdx", "_BlockDim", "_GridDim"):
             return IndexTriple(name)
@@ -734,9 +734,9 @@ class Compiler:
                 self.error("cast requires a floating-point scalar or tile")
             result = ty.TileType(value.type.shape, dtype) if isinstance(value.type, ty.TileType) else dtype
             return self.builder.typed("weftgraph.cast", (value,), (result,))
-        if name == "exp2":
+        if name in ("exp2", "log2", "rsqrt"):
             value = self.tile_value(a["value"])
-            return self.builder.operation(f"weftgraph.exp2 {value} : {value.type}", (value.type,))
+            return self.builder.operation(f"weftgraph.{name} {value} : {value.type}", (value.type,))
         if name == "reduce":
             value = self.tile_value(a["value"])
             axis, kind = a["axis"], a["kind"]
@@ -767,6 +767,15 @@ class Compiler:
             indices = [self.as_value(x, ty.index) for x in a["starts"] + a["limits"]]
             return self.builder.operation(f"weftgraph.mem_mask({', '.join(map(str, indices))}) : {result}",
                                           (result,), producer="weftgraph.mem_mask")
+        if name == "load_u32":
+            src = self.buffer_value(a["source"])
+            if src.type.dtype != ty.i32 or src.type.space != 1 or src.type.shape != (1, 1):
+                self.error("load_u32 requires a 1x1 global i32 buffer")
+            zero = self.constant(0, ty.index)
+            word = self.builder.operation(f"memref.load {src}[{zero}, {zero}] : {src.type}", (ty.i32,))
+            return self.builder.operation(f"arith.index_castui {word} : i32 to index", (ty.index,))
+        if name == "dropout_scale":
+            return self.dropout_scale(**a)
         if name == "mask":
             return self.mask(a)
         if name in ("load", "store"):
@@ -865,6 +874,52 @@ class Compiler:
             return self.builder.operation(f"weftgraph.load {access}{mask_text}{other}{attrs} : {buffer.type} -> {typ}", (typ,))
         self.builder.operation(f"weftgraph.store {value}, {access}{mask_text} : {typ}, {buffer.type}")
         return None
+
+    def dropout_scale(self, seed, offset, p, inv_keep):
+        """Philox4x32-10 with the 32-bit seed/counter convention of tl.rand."""
+        seed, offset = self.as_value(seed, ty.index), self.as_value(offset, ty.index)
+        p, inv_keep = self.as_value(p, ty.f32), self.as_value(inv_keep, ty.f32)
+        b = self.builder
+        i32 = ty.i32
+
+        def word(value):
+            return b.operation(f"arith.constant {value} : i32", (i32,))
+
+        def binary(op, x, y):
+            return b.operation(f"arith.{op} {x}, {y} : i32", (i32,))
+
+        zero, one = self.constant(0., ty.f32), self.constant(1., ty.f32)
+        active = b.operation(f"arith.cmpf ogt, {p}, {zero} : f32", (ty.i1,))
+        counter = b.operation(f"arith.index_cast {offset} : index to i32", (i32,))
+        key = b.operation(f"arith.index_cast {seed} : index to i32", (i32,))
+        # Keep the round loop compact when the mask is cloned into fragments.
+        lo, hi, step = (self.constant(n, ty.index) for n in (0, 10, 1))
+        hi = b.operation(f"arith.select {active}, {hi}, {lo} : index", (ty.index,))
+        z = word(0)
+        ma, mb = word(0xD2511F53), word(0xCD9E8D57)
+        ka, kb = word(0x9E3779B9), word(0xBB67AE85)
+        state = [b.fresh() for _ in range(6)]
+        initial = (counter, z, z, z, key, z)
+        args = ", ".join(f"{v} = {x}" for v, x in zip(state, initial))
+        types = ", ".join(["i32"] * 6)
+        result = b.fresh()
+        b.line(f"{result}:6 = scf.for {b.fresh()} = {lo} to {hi} step {step} "
+               f"iter_args({args}) -> ({types}) {{")
+        x, y, u, v, k0, k1 = state
+        al, ah = b.operation(f"arith.mului_extended {x}, {ma} : i32", (i32, i32))
+        bl, bh = b.operation(f"arith.mului_extended {u}, {mb} : i32", (i32, i32))
+        new_x = binary("xori", binary("xori", bh, y), k0)
+        new_u = binary("xori", binary("xori", ah, v), k1)
+        next_a, next_b = binary("addi", k0, ka), binary("addi", k1, kb)
+        b.line(f"scf.yield {new_x}, {bl}, {new_u}, {al}, {next_a}, {next_b} : {types}")
+        b.line("}")
+        sign = binary("shrsi", f"{result}#0", word(31))
+        magnitude = binary("xori", f"{result}#0", sign)
+        f = b.operation(f"arith.sitofp {magnitude} : i32 to f32", (ty.f32,))
+        uniform = self.binary("mul", f, 4.6566127342e-10)
+        keep = b.operation(f"arith.cmpf ogt, {uniform}, {p} : f32", (ty.i1,))
+        value = b.operation(f"arith.select {keep}, {inv_keep}, {zero} : f32", (ty.f32,))
+        return b.operation(f"arith.select {active}, {value}, {one} : f32", (ty.f32,))
 
     def mask(self, a):
         callback = a["body"]

@@ -1,0 +1,10 @@
+==PROF== Connected to process 3848000 (/data2/xsl/miniconda3/bin/python3.13)
+==WARNING== Unable to access the following 6 metrics: ctc__rx_bytes_data_user.sum, ctc__rx_bytes_data_user.sum.pct_of_peak_sustained_elapsed, ctc__rx_bytes_data_user.sum.per_second, ctc__tx_bytes_data_user.sum, ctc__tx_bytes_data_user.sum.pct_of_peak_sustained_elapsed, ctc__tx_bytes_data_user.sum.per_second.
+
+
+==PROF== Profiling "mha_causal_dynshape": 0%....50%....100% - 33 passes
+==PROF== Profiling "flash_fwd_kernel": 0%....50%....100% - 33 passes
+==PROF== Profiling "flash_fwd_kernel": 0%....50%....100% - 33 passes
+==PROF== Profiling "mha_causal_dynshape": 0%....50%....100% - 33 passes
+==PROF== Disconnected from process 3848000
+==PROF== Report: /data2/xsl/DeepGenGraph/Weft/python/examples/mha_4096.ncu-rep

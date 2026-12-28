@@ -2457,12 +2457,12 @@ public:
   }
 };
 
-// 将 block 级 exp2 改为 math.exp2 的线程 vector 计算，再桥接回 block 类型。
-// 按结果布局物化输入，保证计算使用的坐标与输出桥接声明的坐标一致。
-class Exp2OpTiling : public OpConversionPattern<weft::Exp2Op> {
+// Unary math preserves the element ownership of the result tile.
+template <typename Op, typename MathOp>
+class UnaryMathTiling : public OpConversionPattern<Op> {
 public:
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(weft::Exp2Op op, OpAdaptor adaptor,
+  using OpConversionPattern<Op>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Op op, typename Op::Adaptor adaptor,
       ConversionPatternRewriter &rewriter) const override {
     if (isTiled(op))
       return failure();
@@ -2470,14 +2470,14 @@ public:
     // Lazy rebase is wave-local. A separately inferred layout for the row
     // scale can move rows across warps, even when both tile shapes match.
     // Keep the producer's ownership for both the exp2 and its output bridge.
-    if (auto branch = op->getParentOfType<scf::IfOp>();
+    if (auto branch = op->template getParentOfType<scf::IfOp>();
         branch && branch->hasAttr("weft.lazy_rebase")) {
-      if (auto producer = adaptor.getOperand().getDefiningOp<FromThreadTileOp>())
+      if (auto producer = adaptor.getOperand().template getDefiningOp<FromThreadTileOp>())
         if (auto layout = readTileLayout(adaptor.getOperand(), producer->getAttrDictionary()))
           info = *layout;
     }
     if (!info)
-      return rewriter.notifyMatchFailure(op, "missing exp2 layout");
+      return rewriter.notifyMatchFailure(op, "missing unary math layout");
     auto type = getFullThreadTileType(op.getResult(), *info);
     if (failed(type))
       return failure();
@@ -2495,8 +2495,8 @@ public:
         [&](ArrayRef<Value> origins, VectorType fragmentType) -> Value {
           Value fragment = transferFragment(rewriter, op.getLoc(), *input, fragmentType, origins);
           if (emitTypedFragments)
-            return elementwiseFragment(rewriter, op.getLoc(), "exp2", fragment, fragmentType);
-          return rewriter.create<math::Exp2Op>(op.getLoc(), fragment);
+            return elementwiseFragment(rewriter, op.getLoc(), op->getName().stripDialect(), fragment, fragmentType);
+          return rewriter.create<MathOp>(op.getLoc(), fragment);
         });
     rewriter.replaceOp(op, fromThreadTile(result, op.getResult().getType(),
                                           *info, rewriter, op.getLoc()));
@@ -4855,7 +4855,7 @@ static bool isBlockTileOperation(Operation *op) {
   if (auto read = dyn_cast<weft::ReadMatrixFromShmOp>(op))
     return read.isBlockForm();
   return isa<weft::GemmOp, weft::MaskOp, weft::AddOp, weft::SubOp, weft::MaxOp,
-      weft::MulOp, weft::DivOp, weft::Exp2Op, SoftmaxRebaseDeltaOp, weft::CastOp, weft::CopyOp,
+      weft::MulOp, weft::DivOp, weft::Exp2Op, weft::Log2Op, weft::RsqrtOp, SoftmaxRebaseDeltaOp, weft::CastOp, weft::CopyOp,
       weft::CopyToRegOp, weft::FillOp, weft::ZeroOp, weft::ReduceOp,
       weft::BlockOp, weft::ConvertLayoutOp, weft::AllocBufferOp, SoftmaxRebaseRequiredOp>(op);
 }
@@ -5178,7 +5178,10 @@ public:
       maskMode = finite ? "finite" : "i32";
     }
     patterns.add<MaskOpTiling>(context, uniformMasks, fuseMaskAdd, maskMode);
-    patterns.add<ReadMatrixFromShmOpTiling, GemmOpTiling, Exp2OpTiling, CastOpTiling, FillOpTiling,
+    patterns.add<ReadMatrixFromShmOpTiling, GemmOpTiling,
+        UnaryMathTiling<weft::Exp2Op, math::Exp2Op>,
+        UnaryMathTiling<weft::Log2Op, math::Log2Op>,
+        UnaryMathTiling<weft::RsqrtOp, math::RsqrtOp>, CastOpTiling, FillOpTiling,
         ZeroOpTiling, AllocBufferOpTiling, CopyOpTiling, CopyToRegOpTiling,
         ReduceOpTiling, BlockOpTiling, ConvertLayoutOpTiling>(context);
     patterns.add<WeftBinaryOpTiling<weft::AddOp, arith::AddFOp>,
@@ -5789,15 +5792,19 @@ public:
 };
 
 // copy_to_reg already has a thread-shaped result and needs no redistribution.
-// 仅消除没有 tile_layout 且输入输出类型相同的 From，例如显式切片 copy_to_reg。
+// 带 tile_layout 的等类型 From 只有在单元素向量时才可直接消除。
 // 它不负责把分散在多个线程的值聚合为真实 block 矩阵。
 class FromThreadVectorFinalization : public OpRewritePattern<weft::FromThreadTileOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(weft::FromThreadTileOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op->hasAttr("tile_layout") ||
-        op.getResult().getType() != op.getThreadTile().getType())
+    if (op.getResult().getType() != op.getThreadTile().getType())
+      return failure();
+    // A fully reduced 1x1 tile is already replicated in each lane. Its
+    // affine loop carrier has the same type before and after thread tiling.
+    auto vec = dyn_cast<VectorType>(op.getResult().getType());
+    if (op->hasAttr("tile_layout") && (!vec || vec.getNumElements() != 1))
       return failure();
     rewriter.replaceOp(op, op.getThreadTile());
     return success();
@@ -6351,8 +6358,11 @@ public:
             memory.getMemorySpaceAsInt() == int(weftMs::Shared) &&
             store.getDestination().getDefiningOp() &&
             store.getDestination().getDefiningOp()->hasAttr("weft.output_stage");
+        // A block view may look contiguous even when its underlying global
+        // argument is transposed. Only pack physically adjacent elements.
+        auto rootTy = cast<MemRefType>(getViewBuffer(store.getDestination()).getType());
         if ((memory.getMemorySpaceAsInt() == int(weftMs::Global) || isOutputStageShared) &&
-            memory.isLastDimUnitStride() &&
+            memory.isLastDimUnitStride() && rootTy.isLastDimUnitStride() &&
             memory.getElementType().isIntOrFloat() &&
             (elemBits == 8 || elemBits == 16 || elemBits == 32) &&
             registers.getRank() >= 1) {
@@ -6419,10 +6429,6 @@ public:
             vecWidth = cand;
             if (alignedCol) {
               int64_t originAlign = tileOriginAlignment(store.getDestination()).guaranteed;
-              Value rootVal = store.getDestination();
-              while (auto view = rootVal.getDefiningOp<BufferViewOp>())
-                rootVal = view.getSource();
-              auto rootTy = cast<MemRefType>(rootVal.getType());
               SmallVector<int64_t> rootStrides;
               int64_t rootOffset = 0;
               int64_t rowAlign = elemBytes;
@@ -6572,6 +6578,8 @@ public:
         else if (kind == "div") result = b.create<arith::DivFOp>(loc, values[0], values[1]);
         else if (kind == "max") result = b.create<arith::MaxNumFOp>(loc, values[0], values[1]);
         else if (kind == "maximum") result = b.create<arith::MaximumFOp>(loc, values[0], values[1]);
+        else if (kind == "log2") result = b.create<math::Log2Op>(loc, values[0]);
+        else if (kind == "rsqrt") result = b.create<math::RsqrtOp>(loc, values[0]);
         else if (kind == "exp2") result = b.create<math::Exp2Op>(loc, values[0]);
         else if (kind == "softmax_rebase_delta") result = softmaxRebaseDelta(b, loc, values[0], values[1]);
         else if (kind == "softmax_rebase_delta_seen") result = softmaxRebaseDelta(b, loc, values[0], values[1], true);
@@ -6582,7 +6590,7 @@ public:
         }
         if (!result) { op->emitError("unsupported fragment computation"); return signalPassFailure(); }
         if (Operation *def = result.getDefiningOp(); def && def->getBlock() == op->getBlock()) {
-          if (kind != "cast" && kind != "exp2") def->setAttr("origin", b.getStringAttr("weft." + kind));
+          if (!isa<math::Exp2Op, math::Log2Op, math::RsqrtOp>(def) && kind != "cast") def->setAttr("origin", b.getStringAttr("weft." + kind));
           markTiled(def, b);
         }
         ++elementwise;

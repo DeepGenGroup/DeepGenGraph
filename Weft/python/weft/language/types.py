@@ -17,7 +17,7 @@ class DType:
 
 
 f16, bf16, f32, f64 = (DType(n) for n in ("f16", "bf16", "f32", "f64"))
-index, i1 = DType("index"), DType("i1")
+index, i1, i32 = DType("index"), DType("i1"), DType("i32")
 
 
 @dataclass(frozen=True)
@@ -128,7 +128,9 @@ class BufferType:
         object.__setattr__(self, "shape", tuple(self.shape))
         if self.strides is not None:
             object.__setattr__(self, "strides", tuple(self.strides))
-        _dtype(self.dtype)
+        # Scalar device parameters (e.g. a Philox seed) do not enter tile arithmetic.
+        if not (self.space == 1 and self.dtype == i32 and self.shape == (1, 1)):
+            _dtype(self.dtype)
         if self.space not in (1, 3):
             raise ValueError("buffer memory space must be global (1) or shared (3)")
         if len(self.shape) < 2 or any(not isinstance(x, DimExpr) and

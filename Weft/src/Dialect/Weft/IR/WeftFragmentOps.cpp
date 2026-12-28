@@ -106,9 +106,10 @@ LogicalResult GemmFragOp::verify() {
 }
 LogicalResult ElementwiseFragOp::verify() {
   StringRef kind = getKind();
-  unsigned count = (kind == "exp2" || kind == "cast") ? 1 : 2;
+  bool unary = kind == "exp2" || kind == "log2" || kind == "rsqrt" || kind == "cast";
+  unsigned count = unary ? 1 : 2;
   if (kind != "add" && kind != "sub" && kind != "mul" && kind != "div" &&
-      kind != "max" && kind != "maximum" && kind != "exp2" && kind != "cast" &&
+      kind != "max" && kind != "maximum" && !unary &&
       kind != "softmax_rebase_delta" && kind != "softmax_rebase_delta_seen")
     return emitOpError("unsupported elementwise fragment operation");
   if (getInputs().size() != count) return emitOpError("wrong operand count");

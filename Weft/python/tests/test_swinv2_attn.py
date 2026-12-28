@@ -1,5 +1,10 @@
-"""TRITON_INTERPRET=1 PYTHONPATH=Weft/python python -m unittest discover -s Weft/python/tests -p test_swinv2_attn.py"""
+"""TRITON_INTERPRET=1 PYTHONPATH=Weft/python python -m unittest discover -s Weft/python/tests -p test_swinv2_attn.py
+
+Set WEFT_TEST_GFX936=1 to also compile both kernels with weftc, without a GPU.
+"""
+import json
 import os
+import re
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -36,27 +41,81 @@ class SwinV2Tests(unittest.TestCase):
 
     def test_fused_graph(self):
         fwd, bwd = (swin.wl.compile(k, verify=False).text for k in swin.KERNELS)
-        for graph in (fwd, bwd):
-            self.assertIn("weft.block_warps = array<i64: 4, 1>", graph)
-            self.assertIn("thread_num = 256 : i32", graph)
-        self.assertEqual(fwd.count("weftgraph.online_softmax "), 4)
-        self.assertIn("tensor<64x16xf32>", fwd)
-        self.assertNotIn("weftgraph.exp2 ", fwd)
-        self.assertEqual(bwd.count("weftgraph.gemm "), 10)
-        self.assertEqual(bwd.count("weftgraph.exp2 "), 2)
-        self.assertEqual(bwd.count("tensor<64x16xf16>, tensor<16x80xf16>"), 2)
+        blocks = [(m, n) for m in (64, 16) for n in (64, 16)]
+        scores = [(m, n, 64) for m, n in blocks]
+        pv = [(m, 64, n) for m, n in blocks]
+        transposed = [(64, n, m) for m, n in blocks]
+        for graph, expected in ((fwd, scores + pv), (bwd, scores * 2 + pv + transposed * 2)):
+            self.assertIn("weft.block_warps = array<i64: 1, 1>", graph)
+            self.assertIn("thread_num = 64", graph)
+            operands = re.findall(r"weftgraph.gemm .*?tensor<(\d+)x(\d+)xf16>, tensor<(\d+)x(\d+)xf16>", graph)
+            self.assertEqual(len(operands), graph.count("weftgraph.gemm "))
+            self.assertCountEqual([(int(m), int(n), int(k)) for m, k, _, n in operands], expected)
+            self.assertNotIn("weftgraph.online_softmax ", graph)
+            self.assertEqual(graph.count("weftgraph.exp2 "), 4)
+            self.assertEqual(graph.count("weftgraph.mask("), 4)
+            self.assertIn("arith.mului_extended", graph)
+            self.assertIn("%LSE:", graph)
+            self.assertNotIn("%T:", graph)
+            self.assertNotIn("x80xf", graph)
+            for m in (64, 16):
+                for n in (64, 16):
+                    self.assertIn(f"tensor<{m}x{n}xf32>", graph)
+        self.assertEqual(fwd.count("weftgraph.rsqrt "), 4)
+        self.assertEqual(fwd.count("weftgraph.log2 "), 2)
+        self.assertEqual(swin._num_chunks(900, 12), 64)
+        self.assertEqual(swin._num_chunks(225, 24), 32)
+        self.assertEqual(swin._num_chunks(4, 12), 4)
         self.assertNotIn("%OT:", bwd)
         for name in ("DQ", "DK", "DV", "DS", "DR"):
             self.assertIn(f"%{name}:", bwd)
 
+    @unittest.skipUnless(os.getenv("WEFT_TEST_GFX936") == "1", "requires weftc")
+    def test_offline_gfx936(self):
+        with TemporaryDirectory() as tmp:
+            for kernel in swin.KERNELS:
+                with self.subTest(kernel=kernel.__name__):
+                    path = Path(kernel(stage="compile", output_dir=tmp, gpu_arch="gfx936"))
+                    build = json.loads(path.with_name("build.json").read_text())
+                    self.assertEqual(build["target"]["GPU_ARCH"], "gfx936")
+                    ir = path.read_text()
+                    self.assertIn(f"amdgpu_kernel void @{kernel.__name__}", ir)
+                    self.assertIn("v_mmac_f32_16x16x16_f16", ir)
+                    self.assertIn("@llvm.amdgcn.exp2.f32", ir)
+                    if kernel is swin.KERNELS[0]:
+                        self.assertIn("@llvm.amdgcn.rsq.f32", ir)
+                        self.assertIn("@llvm.amdgcn.log.f32", ir)
+
+    def test_scaled_dk(self):
+        # The unscaled dZ peak is ~100000, but dK fits easily after normalization.
+        for row, col in ((0, 0), (71, 71)):
+            with self.subTest(row=row):
+                x = torch.zeros(1, 72, 3, 1, 64, dtype=torch.float16)
+                x[:, :, 0, :, 0] = 4
+                x[:, :, 1, :, 1] = -4
+                x[:, col, 1, :, 1] = 4
+                x[:, col, 2, :, 0] = 10
+                bias = torch.zeros(1, 72, 72)
+                bias[:, :, col] = 4.25
+                grad = torch.zeros(1, 72, 64, dtype=torch.float16)
+                grad[:, row, 0] = 40000
+                args = (x.requires_grad_(), torch.ones(1, 1, 1), bias.requires_grad_())
+                out = swin.swinv2_fused_qkv_attention(*args)
+                ref = swin._baseline(*args, None, 0.)
+                dx, db = torch.autograd.grad(out, (x, bias), grad)
+                expected, = torch.autograd.grad(ref, x, grad)
+                self.assertGreater(db.abs().max(), torch.finfo(torch.float16).max)
+                self.assertTrue(dx.isfinite().all())
+                torch.testing.assert_close(dx, expected, atol=0.01, rtol=0.002)
+
     def test_fused_chunk_tail(self):
         with patch.object(swin, "_launch", wraps=swin._launch) as launch:
-            swin._check(33, 12, 3, "cpu", drop_p=0.25)
+            swin._check(67, 12, 3, "cpu", drop_p=0.25)
         self.assertEqual([call.args[0] for call in launch.call_args_list], list(swin.KERNELS))
 
-    def test_v1_binary_dispatch(self):
+    def test_old_binary_dispatch(self):
         self.addCleanup(swin._compiled.cache_clear)
-        self.addCleanup(swin._is_v1.cache_clear)
+        self.addCleanup(swin._abi.cache_clear)
         calls = []
 
         def check_abi(binary, *args):
@@ -68,19 +127,28 @@ class SwinV2Tests(unittest.TestCase):
                 self.assertEqual(values["DR"].shape, (3, 2, 72, 72))
                 self.assertEqual(values["DK"].shape, (33, 2, 72, 64))
                 self.assertEqual(values["OT"].shape, (33, 2, 64, 72))
+            if meta.name == "swinv2_fused_bwd_v2":
+                self.assertEqual(values["DR"].shape, (5, 2, 72, 72))
+                self.assertEqual(values["DK"].shape, (33, 2, 64, 72))
+                self.assertEqual(values["Sum"].shape, (33, 2, 72, 1))
 
         with TemporaryDirectory() as tmp, patch("weft.CompiledKernel.__call__", check_abi):
-            paths = [Path(tmp) / "fwd.hsaco", Path(tmp) / "bwd.hsaco"]
-            for path, phase in zip(paths, ("fwd", "bwd")):
-                path.write_bytes(f"swinv2_fused_{phase}\0".encode())
             x = torch.randn(33, 72, 3, 2, 64, dtype=torch.float16, requires_grad=True)
-            out = swin.swinv2_fused_qkv_attention(x, torch.ones(2), torch.zeros(2, 72, 72),
-                                                 hsaco_paths=paths)
-            torch.autograd.grad(out, x, torch.ones_like(out))
-        self.assertEqual(calls, [("swinv2_fused_fwd", [2, 2, 33]), ("swinv2_fused_bwd", [2, 2, 3])])
+            args = x, torch.ones(2), torch.zeros(2, 72, 72)
+            for suffix, nx, chunks in (("", 2, 3), ("_v2", 1, 5)):
+                calls.clear()
+                paths = [Path(tmp) / f"{phase}{suffix}.hsaco" for phase in ("fwd", "bwd")]
+                for path in paths:
+                    path.write_bytes(f"swinv2_fused_{path.stem}\0".encode())
+                out = swin.swinv2_fused_qkv_attention(*args, hsaco_paths=paths)
+                torch.autograd.grad(out, x, torch.ones_like(out))
+                self.assertEqual(calls, [(f"swinv2_fused_fwd{suffix}", [nx, 2, 33]),
+                                         (f"swinv2_fused_bwd{suffix}", [nx, 2, chunks])])
+            with self.assertRaisesRegex(ValueError, "versions must match"):
+                swin.swinv2_fused_qkv_attention(*args, hsaco_paths=[Path(tmp) / "fwd.hsaco", paths[1]])
 
     def test_zero_norm_tail_and_periodic_mask(self):
-        # Chunk boundaries at 16 and 32 are not multiples of nW=3.
+        # Reuse three masks across all 33 windows and include both tail keys.
         x = torch.zeros(33, 72, 3, 2, 64, dtype=torch.float16)
         x[:, :, 2] = torch.arange(72).view(1, 72, 1, 1)
         mask = torch.full((3, 72, 72), -100.)
@@ -280,7 +348,7 @@ class SwinV2Tests(unittest.TestCase):
     def test_original_triton(self):
         from examples.triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
 
-        for batch, heads, masked in ((2, 12, False), (4, 24, True)):
+        for batch, heads, masked, p in ((2, 12, False, 0.), (4, 24, True, 0.), (3, 2, True, 0.25)):
             with self.subTest(heads=heads, masked=masked):
                 torch.manual_seed(42)
                 x = torch.randn(batch, 72, 3, heads, 64, dtype=torch.float16, requires_grad=True)
@@ -289,8 +357,10 @@ class SwinV2Tests(unittest.TestCase):
                 mask = (torch.rand(2, 72, 72) < 0.25).float() * -100. if masked else None
                 grad = torch.randn(batch, 72, heads * 64, dtype=torch.float16)
                 inputs = (x, scale, bias)
-                actual = swin.swinv2_fused_qkv_attention(*inputs, mask)
-                expected = triton_attn(*inputs, mask)
+                torch.manual_seed(123)
+                actual = swin.swinv2_fused_qkv_attention(*inputs, mask, p)
+                torch.manual_seed(123)
+                expected = triton_attn(*inputs, mask, p)
                 torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
                 grads = torch.autograd.grad(actual, inputs, grad)
                 refs = torch.autograd.grad(expected, inputs, grad)

@@ -836,6 +836,8 @@ def Weft_SubOp : Weft_ArithmeticOp<"sub">;
 def Weft_MaxOp : Weft_ArithmeticOp<"max", [Commutative]>;
 def Weft_MulOp : Weft_ArithmeticOp<"mul", [Commutative]>; // 乘法支持交换律 Trait
 def Weft_DivOp : Weft_ArithmeticOp<"div">;
+def Weft_Log2Op : Weft_UnaryArithmeticOp<"log2">;
+def Weft_RsqrtOp : Weft_UnaryArithmeticOp<"rsqrt">;
 def Weft_Exp2Op : Weft_UnaryArithmeticOp<"exp2">;
 
 // Lazy-softmax shift for a row with peak lhs and accumulated mass rhs.
