@@ -57,7 +57,8 @@ DRPart = wl.global_mem((Chunks, H, N, N), wl.f32, alignment=16)
 
 @kernel_global(grid=(1, H, B), block=(256, 1, 1), block_warps=(4, 1),
                pipeline=DEFAULT_PIPELINE, attention_tiles=False,
-               outputs=("O", "LSE", "RQ", "RK"))
+               outputs=("O", "LSE", "RQ", "RK"),
+               shm_max_budget= 32*1024 )
 def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
                         RQ: Row, RK: Col, O: Output, LSE: Row,
                         batch: wl.index, heads: wl.index, windows: wl.index, has_mask: wl.index,

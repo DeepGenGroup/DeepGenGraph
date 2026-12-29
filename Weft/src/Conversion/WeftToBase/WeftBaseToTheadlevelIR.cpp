@@ -5393,6 +5393,321 @@ class ConvertWeftBaseToThreadLevelIR
     }
     return success();
   }
+// Return true if `root` (a kernel global BlockArgument) has no write or
+// escaping uses anywhere in the kernel.
+static bool isReadOnlyGlobalArgument(BlockArgument root) {
+  SmallVector<Value, 8> worklist{root};
+  DenseSet<Value> visited;
+  visited.insert(root);
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (auto view = dyn_cast<weft::BufferViewOp>(user)) {
+        if (use.getOperandNumber() != 0)
+          return false;
+        if (visited.insert(view.getView()).second)
+          worklist.push_back(view.getView());
+        continue;
+      }
+      if (auto sub = dyn_cast<memref::SubViewOp>(user)) {
+        if (use.getOperandNumber() != 0)
+          return false;
+        if (visited.insert(sub.getResult()).second)
+          worklist.push_back(sub.getResult());
+        continue;
+      }
+      if (auto tr = dyn_cast<memref::TransposeOp>(user)) {
+        if (visited.insert(tr.getResult()).second)
+          worklist.push_back(tr.getResult());
+        continue;
+      }
+      if (auto copy = dyn_cast<weft::CopyOp>(user)) {
+        if (use.getOperandNumber() != 0)
+          return false;
+        continue;
+      }
+      if (auto dma = dyn_cast<weft::AsyncCopyGmToShmOp>(user)) {
+        if (use.getOperandNumber() != 0)
+          return false;
+        continue;
+      }
+      if (auto scope = dyn_cast<weft::MaskedIOScopeOp>(user)) {
+        if (use.getOperandNumber() == 0 && scope.getOther())
+          continue;
+        return false;
+      }
+      if (isa<memref::LoadOp, affine::AffineLoadOp, vector::LoadOp,
+              weft::LoadFragOp, weft::ToThreadTileOp, weft::CopyToRegOp,
+              weft::AddOp, weft::SubOp, weft::MulOp, weft::DivOp,
+              weft::MaxOp, weft::Exp2Op, weft::Log2Op, weft::RsqrtOp,
+              weft::CastOp>(user))
+        continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Bypass shared-memory staging for large (>= 4 KB), 32-bit+ row-major global
+// loads that have no cross-thread reuse (exact reuse_factor == 1) and feed
+// only pure elementwise/cast consumers with matching thread layouts.
+// Unmasked loads read directly from the global BufferView; masked loads wrap
+// their thread-level reads in MaskedIOScopeOp via a thread-private scratch
+// alloca that ForwardThreadScratch folds away after lowerCheckedGlobalIO.
+static void bypassSingleUseSharedLoads(func::FuncOp kernel,
+                                       LowerInfoMap &infos) {
+  auto threadsAttr = kernel->getAttrOfType<IntegerAttr>("thread_num");
+  if (!threadsAttr || threadsAttr.getInt() <= 0)
+    return;
+  int64_t blockThreads = threadsAttr.getInt();
+
+  SmallVector<weft::AllocBufferOp> allocs;
+  kernel.walk([&](weft::AllocBufferOp alloc) { allocs.push_back(alloc); });
+
+  unsigned bypassed = 0;
+  int64_t bypassedBytes = 0;
+  for (weft::AllocBufferOp alloc : allocs) {
+    auto allocType = dyn_cast<MemRefType>(alloc.getType());
+    if (!allocType || !allocType.hasStaticShape() || allocType.getRank() != 2 ||
+        allocType.getMemorySpaceAsInt() != int(weftMs::Shared) ||
+        !allocType.getLayout().isIdentity() ||
+        !allocType.getElementType().isIntOrFloat())
+      continue;
+    int64_t elemBytes = allocType.getElementTypeBitWidth() / 8;
+    int64_t allocBytes = allocType.getNumElements() * elemBytes;
+    if (elemBytes < 4 || allocBytes < 4096)
+      continue;
+    if (alloc->hasAttr("weft.shared_plan") || alloc->hasAttr("weft.shared_pack") ||
+        alloc->hasAttr("weft.dma_bytes") || alloc->hasAttr("cpsat.physical_offsets") ||
+        alloc->hasAttr("weft.output_stage"))
+      continue;
+    bool inPipelinedLoop = false;
+    for (Operation *parent = alloc->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      if (parent->hasAttr("pipeline.stage")) {
+        inPipelinedLoop = true;
+        break;
+      }
+    }
+    if (inPipelinedLoop)
+      continue;
+
+    weft::AsyncCopyGmToShmOp asyncCopy;
+    weft::CopyOp syncCopy;
+    SmallVector<weft::WaitBufferReadyOp, 2> waits;
+    SmallVector<Operation *, 4> readers;
+    SmallPtrSet<Operation *, 4> readerSet;
+    Block *allocBlock = alloc->getBlock();
+    bool eligible = true;
+    for (OpOperand &use : alloc.getResult().getUses()) {
+      Operation *user = use.getOwner();
+      if (user->getBlock() != allocBlock) {
+        eligible = false;
+        break;
+      }
+      if (auto dma = dyn_cast<weft::AsyncCopyGmToShmOp>(user)) {
+        if (use.getOperandNumber() != 1 || asyncCopy || syncCopy ||
+            dma->hasAttr("weft.static_pipeline") ||
+            dma->hasAttr("weft.dma_bytes") ||
+            dma->hasAttr(partialShapeAttr)) {
+          eligible = false;
+          break;
+        }
+        asyncCopy = dma;
+        for (Operation *tokenUser : dma.getToken().getUsers()) {
+          auto wait = dyn_cast<weft::WaitBufferReadyOp>(tokenUser);
+          if (!wait || wait->getBlock() != allocBlock) {
+            eligible = false;
+            break;
+          }
+          waits.push_back(wait);
+        }
+        if (!eligible)
+          break;
+        continue;
+      }
+      if (auto copy = dyn_cast<weft::CopyOp>(user)) {
+        if (use.getOperandNumber() != 1 || asyncCopy || syncCopy ||
+            copy->hasAttr("weft.static_pipeline") ||
+            copy->hasAttr("weft.tail_copy") ||
+            copy.hasValueResult()) {
+          eligible = false;
+          break;
+        }
+        auto map = copy.getOffsetMap();
+        bool sentinel = map.getNumInputs() == 0 && map.getNumResults() == 1 &&
+            isa<AffineConstantExpr>(map.getResult(0)) &&
+            cast<AffineConstantExpr>(map.getResult(0)).getValue() == allocType.getRank();
+        bool zeroMap = llvm::all_of(map.getResults(), [](AffineExpr e) {
+          auto c = dyn_cast<AffineConstantExpr>(e);
+          return c && c.getValue() == 0;
+        });
+        if (!sentinel && !zeroMap) {
+          eligible = false;
+          break;
+        }
+        syncCopy = copy;
+        continue;
+      }
+      if (isa<weft::AddOp, weft::SubOp, weft::MulOp, weft::DivOp,
+              weft::MaxOp, weft::Exp2Op, weft::Log2Op, weft::RsqrtOp,
+              weft::CastOp>(user)) {
+        if (readerSet.insert(user).second)
+          readers.push_back(user);
+        continue;
+      }
+      eligible = false;
+      break;
+    }
+    Operation *writer = asyncCopy ? asyncCopy.getOperation()
+                                  : (syncCopy ? syncCopy.getOperation() : nullptr);
+    if (!eligible || !writer || readers.empty())
+      continue;
+    for (Operation *reader : readers) {
+      if (!writer->isBeforeInBlock(reader)) {
+        eligible = false;
+        break;
+      }
+      for (auto wait : waits) {
+        if (!wait->isBeforeInBlock(reader)) {
+          eligible = false;
+          break;
+        }
+      }
+      if (!eligible)
+        break;
+    }
+    if (!eligible)
+      continue;
+
+    Value src = asyncCopy ? asyncCopy.getSrc() : syncCopy.getSrc();
+    auto srcType = dyn_cast<MemRefType>(src.getType());
+    if (!srcType || srcType.getRank() != 2 ||
+        srcType.getMemorySpaceAsInt() != int(weftMs::Global) ||
+        srcType.getShape() != allocType.getShape() ||
+        srcType.getElementType() != allocType.getElementType())
+      continue;
+    auto copyStrides = getGlobalCopyStrides(src);
+    if (!copyStrides || (*copyStrides)[1] != 1)
+      continue;
+
+    auto rootArg = dyn_cast<BlockArgument>(getViewBuffer(src));
+    if (!rootArg || rootArg.getOwner() != &kernel.getBody().front() ||
+        !isReadOnlyGlobalArgument(rootArg))
+      continue;
+    bool isMasked = syncCopy && syncCopy.getMask();
+    if (isMasked) {
+      auto rootTy = dyn_cast<MemRefType>(rootArg.getType());
+      if (!rootTy || rootTy.getRank() < 2 ||
+          !syncCopy.getMask().getDefiningOp<weft::MemMaskOp>() ||
+          !syncCopy.getOther())
+        continue;
+    }
+
+    // Verify exact reuse_factor == 1 and matching thread coordinates across
+    // all consumers using the analyzed LowerInfo.
+    std::optional<LowerInfo> firstInfo;
+    VectorType firstThreadTile;
+    AffineMap firstEffective;
+    for (Operation *reader : readers) {
+      auto resType = dyn_cast<ShapedType>(reader->getResult(0).getType());
+      if (!resType || !resType.hasStaticShape() ||
+          resType.getShape() != allocType.getShape()) {
+        eligible = false;
+        break;
+      }
+      LowerInfo *info = infos.getLowerInfo(reader->getResult(0), reader);
+      if (!info && isa<weft::CastOp>(reader))
+        info = infos.getLowerInfo(alloc.getResult(), reader);
+      if (!info || info->ignoreDim >= 0 || info->warpIdDivisor != 1) {
+        eligible = false;
+        break;
+      }
+      auto tileTy = getFullThreadTileType(alloc.getResult(), *info);
+      if (failed(tileTy) ||
+          blockThreads * tileTy->getNumElements() != allocType.getNumElements()) {
+        eligible = false;
+        break;
+      }
+      AffineMap eff = effectiveThreadTileMap(*info, allocType, *tileTy,
+                                             kernel.getContext());
+      if (!firstInfo) {
+        firstInfo = *info;
+        firstThreadTile = *tileTy;
+        firstEffective = eff;
+      } else if (*tileTy != firstThreadTile ||
+                 !sameThreadTileCoordinates(firstEffective, eff, *tileTy,
+                                            blockThreads)) {
+        eligible = false;
+        break;
+      }
+    }
+    if (!eligible || !firstInfo)
+      continue;
+
+    Value replacement;
+    if (isMasked) {
+      OpBuilder b(syncCopy);
+      Location loc = syncCopy.getLoc();
+      SmallVector<Value> origin(srcType.getRank(), createIndexConstant(b, loc, 0));
+      Value root = src;
+      resolveViewAccess(b, loc, root, origin);
+      Value zero = createIndexConstant(b, loc, 0);
+      auto scratchTy = MemRefType::get(firstThreadTile.getShape(),
+                                       firstThreadTile.getElementType());
+      auto scratch = b.create<memref::AllocaOp>(loc, scratchTy);
+      markTiled(scratch, b);
+      auto scope = b.create<MaskedIOScopeOp>(
+          loc, root, syncCopy.getMask(),
+          origin[origin.size() - 2], origin.back(), syncCopy.getOther());
+      {
+        OpBuilder::InsertionGuard guard(b);
+        Block &body = scope.getBody().emplaceBlock();
+        b.setInsertionPointToStart(&body);
+        auto end = b.create<EndOp>(loc);
+        b.setInsertionPoint(end);
+        Value tile = toThreadTile(src, firstThreadTile, *firstInfo, b, loc);
+        SmallVector<Value> zeros(firstThreadTile.getRank(), zero);
+        auto st = b.create<vector::StoreOp>(loc, tile, scratch, zeros);
+        markTiled(st, b);
+      }
+      SmallVector<Value> zeros(firstThreadTile.getRank(), zero);
+      auto ld = b.create<vector::LoadOp>(loc, firstThreadTile, scratch, zeros);
+      markTiled(ld, b);
+      replacement = fromThreadTile(ld.getResult(), allocType, *firstInfo, b, loc);
+    } else if (readers.size() == 1) {
+      replacement = src;
+    } else {
+      OpBuilder b(writer);
+      Location loc = writer->getLoc();
+      Value tile = toThreadTile(src, firstThreadTile, *firstInfo, b, loc);
+      replacement = fromThreadTile(tile, allocType, *firstInfo, b, loc);
+    }
+
+    for (Operation *reader : readers) {
+      if (auto *existing = infos.getLowerInfo(alloc.getResult(), reader)) {
+        LowerInfo copyInfo = *existing;
+        copyInfo.buffer = replacement;
+        if (auto *dstInfo = infos.getLowerInfo(replacement, reader))
+          *dstInfo = copyInfo;
+        else
+          infos.addLowerInfo(reader, copyInfo);
+      }
+    }
+    for (auto wait : waits)
+      wait.erase();
+    writer->erase();
+    alloc.getResult().replaceAllUsesWith(replacement);
+    alloc.erase();
+    ++bypassed;
+    bypassedBytes += allocBytes;
+  }
+  if (bypassed)
+    llvm::errs() << "BypassSharedLoads: " << kernel.getName() << ": bypassed "
+                 << bypassed << " loads (" << bypassedBytes << " bytes)\n";
+}
+
 public:
   StringRef getArgument() const override {
     return Typed ? "convert-weftbase-to-fragment" : "convert-weftbase-to-thread";
@@ -5524,6 +5839,8 @@ public:
       kernel.walk([](weft::ConvertLayoutOp op) {
         op->removeAttr("weft.shuffle_plan");
       });
+    if (needsLayoutAnalysis && sharedMemoryPlanning != "analyze")
+      bypassSingleUseSharedLoads(kernel, *s_info);
     if (failed(runSharedPlanning(kernel, *s_info, *s_hw))) return signalPassFailure();
     if (sharedMemoryPlanning == "analyze") { s_info = nullptr; return; }
     // Select synchronous copies first: hybrid selection needs adjacent pairs.
@@ -6356,6 +6673,12 @@ public:
       return;
     }
     if (failed(lowerCheckedGlobalIO(kernel))) return signalPassFailure();
+    RewritePatternSet postCheckedForwarding(&getContext());
+    postCheckedForwarding.add<ForwardThreadScratch>(&getContext());
+    if (failed(applyPatternsGreedily(kernel, std::move(postCheckedForwarding)))) {
+      signalPassFailure();
+      return;
+    }
     // Shared storage planning is deferred until after fragment scheduling.
 
     // Fragment regions and loops are deliberately preserved here. The late

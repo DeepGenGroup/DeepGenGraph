@@ -252,6 +252,95 @@ func.func @col_major_store(
         assert 'vector.store' in staged_text and 'weft.alignment = 16 : i64' in staged_text, staged_text
         print('PASS strided BufferViewOp, materializeAsyncView trailing strides, and DCU column-major staged global store')
 
+        # BypassSharedLoads: large (>=4KB) f32 row-major global loads with exact
+        # reuse_factor == 1 feeding pure elementwise consumers bypass LDS for
+        # both unmasked async_copy and masked sync copy, while replicated
+        # (reuse_factor > 1) tiles stay in LDS.
+        bypass_ir = """#map = affine_map<() -> (2)>
+func.func @bypass_loads(
+    %a: memref<64x16xf16, 3>,
+    %b: memref<16x64xf16, 3>,
+    %rb: memref<?x72x72xf32, 1> {weft.base_alignment = 16 : i64},
+    %am: memref<?x72x72xf32, 1> {weft.base_alignment = 16 : i64},
+    %out: memref<64x64xf32, 1> {weft.base_alignment = 16 : i64},
+    %lim: index)
+    attributes {thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>} {
+  %c0 = arith.constant 0 : index
+  %c72 = arith.constant 72 : index
+  %cst = arith.constant 0.0 : f32
+  %scale = arith.constant 1.44269502 : f32
+  %h = gpu.block_id y
+  %zero = weft.zero : memref<64x64xf32>
+  %dot = weft.gemm(%a, %b, %zero) {transA = false, transB = false}
+      : memref<64x16xf16, 3>, memref<16x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+  %rb_shm = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<64x64xf32, 3>
+  %rb_view = weft.buffer_view %rb[%h, %c0, %c0], ranges = [64, 64]
+      : memref<?x72x72xf32, 1> -> memref<64x64xf32, strided<[72, 1], offset: ?>, 1>
+  %tok = weft.async_copy_gm_to_shm %rb_view to %rb_shm {alignment = 16 : i64}
+      : memref<64x64xf32, strided<[72, 1], offset: ?>, 1>, memref<64x64xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %tok : !weft.async_task
+  %mask = weft.mem_mask(%c0, %c0, %c72, %lim) : tensor<64x64xi1>
+  %am_shm = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<64x64xf32, 3>
+  %am_view = weft.buffer_view %am[%h, %c0, %c0], ranges = [64, 64]
+      : memref<?x72x72xf32, 1> -> memref<64x64xf32, strided<[72, 1], offset: ?>, 1>
+  weft.copy %am_view to %am_shm [#map] mask %mask : tensor<64x64xi1> other %cst
+      : memref<64x64xf32, strided<[72, 1], offset: ?>, 1>, memref<64x64xf32, 3>
+  %rb_s = weft.mul %rb_shm, %scale : memref<64x64xf32, 3>, f32 -> memref<64x64xf32>
+  %sum0 = weft.add %dot, %rb_s : memref<64x64xf32>, memref<64x64xf32> -> memref<64x64xf32>
+  %am_s = weft.mul %am_shm, %scale : memref<64x64xf32, 3>, f32 -> memref<64x64xf32>
+  %sum1 = weft.add %sum0, %am_s : memref<64x64xf32>, memref<64x64xf32> -> memref<64x64xf32>
+  weft.copy %sum1 to %out [#map] : memref<64x64xf32>, memref<64x64xf32, 1>
+  return
+}"""
+        bypass_file = work / 'bypass-loads.mlir'
+        bypass_proc = run(bypass_ir, [
+            '--convert-weftbase-to-fragment',
+            '--convert-fragment-to-thread',
+            '--finalize-thread-tiling',
+        ], bypass_file)
+        assert 'BypassSharedLoads: bypass_loads: bypassed 2 loads (32768 bytes)' in bypass_proc.stderr, bypass_proc.stderr
+        bypass_text = bypass_file.read_text()
+        assert 'memref.alloc() alignment = 16 : memref<64x64xf32, 3>' not in bypass_text, bypass_text
+        assert 'memref.alloca()' not in bypass_text, bypass_text
+        assert 'weft.async_copy_gm_to_shm' not in bypass_text, bypass_text
+        assert 'scf.if' in bypass_text and 'memref.load %arg3' in bypass_text, bypass_text
+        assert 'memref.load %arg2' in bypass_text, bypass_text
+
+        # Replicated 16x64xf32 tile across 4 warps (reuse_factor == 4 > 1) must NOT bypass.
+        replicated_ir = """#map = affine_map<() -> (2)>
+func.func @replicated_no_bypass(
+    %a: memref<16x16xf16, 3>,
+    %b: memref<16x64xf16, 3>,
+    %rb: memref<?x72x72xf32, 1> {weft.base_alignment = 16 : i64},
+    %out: memref<16x64xf32, 1> {weft.base_alignment = 16 : i64})
+    attributes {thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>} {
+  %c0 = arith.constant 0 : index
+  %scale = arith.constant 1.44269502 : f32
+  %h = gpu.block_id y
+  %zero = weft.zero : memref<16x64xf32>
+  %dot = weft.gemm(%a, %b, %zero) {transA = false, transB = false}
+      : memref<16x16xf16, 3>, memref<16x64xf16, 3>, memref<16x64xf32> -> memref<16x64xf32>
+  %rb_shm = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<16x64xf32, 3>
+  %rb_view = weft.buffer_view %rb[%h, %c0, %c0], ranges = [16, 64]
+      : memref<?x72x72xf32, 1> -> memref<16x64xf32, strided<[72, 1], offset: ?>, 1>
+  %tok = weft.async_copy_gm_to_shm %rb_view to %rb_shm {alignment = 16 : i64}
+      : memref<16x64xf32, strided<[72, 1], offset: ?>, 1>, memref<16x64xf32, 3> -> !weft.async_task
+  weft.wait_buffer_ready %tok : !weft.async_task
+  %rb_s = weft.mul %rb_shm, %scale : memref<16x64xf32, 3>, f32 -> memref<16x64xf32>
+  %sum0 = weft.add %dot, %rb_s : memref<16x64xf32>, memref<16x64xf32> -> memref<16x64xf32>
+  weft.copy %sum0 to %out [#map] : memref<16x64xf32>, memref<16x64xf32, 1>
+  return
+}"""
+        rep_file = work / 'replicated-no-bypass.mlir'
+        rep_proc = run(replicated_ir, [
+            '--convert-weftbase-to-fragment',
+            '--convert-fragment-to-thread',
+            '--finalize-thread-tiling',
+        ], rep_file)
+        assert 'BypassSharedLoads' not in rep_proc.stderr, rep_proc.stderr
+        assert 'memref<16x64xf32, 3>' in rep_file.read_text()
+        print('PASS BypassSharedLoads: unmasked/masked reuse_factor=1 bypass and reuse_factor>1 guard')
+
 
 if __name__ == '__main__':
     main()
