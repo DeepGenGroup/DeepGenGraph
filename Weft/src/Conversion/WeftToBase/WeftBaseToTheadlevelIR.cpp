@@ -1053,6 +1053,24 @@ static void insertConvertLayoutOps(LowerInfoMap &infoMap) {
       info->convertFrom = nullptr;
       continue;
     }
+    if (auto block = dyn_cast<ShapedType>(conversion.input.getType())) {
+      auto kernel = conversion.user->getParentOfType<func::FuncOp>();
+      auto threads =
+          kernel ? kernel->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
+      auto fromType = getFullThreadTileType(conversion.input, conversion.from);
+      auto toType = getFullThreadTileType(conversion.input, conversion.to);
+      if (threads && succeeded(fromType) && succeeded(toType) && *fromType == *toType &&
+          sameThreadTileCoordinates(
+              effectiveThreadTileMap(conversion.from, block, *fromType,
+                                     conversion.user->getContext()),
+              effectiveThreadTileMap(conversion.to, block, *toType,
+                                     conversion.user->getContext()),
+              *fromType, threads.getInt())) {
+        if (auto *info = infoMap.getLowerInfo(conversion.input, conversion.user))
+          info->convertFrom = nullptr;
+        continue;
+      }
+    }
     OpBuilder builder(conversion.user);
     auto op = builder.create<weft::ConvertLayoutOp>(conversion.user->getLoc(),
         conversion.input.getType(), conversion.input, builder.getStringAttr("lowerinfo.convert"));
@@ -3520,8 +3538,8 @@ static bool sameThreadTileCoordinates(AffineMap a, AffineMap b, VectorType tile,
 // A hoisted reduction temporary may serve independent producer/reader pairs
 // in several blocks. Forward only locally proven pairs, never across a branch
 // or loop boundary. Equal vector shapes alone do not prove lane ownership.
-static bool forwardReductionTemporary(weft::ReduceOp op, Value result,
-                                      LowerInfo resultInfo,
+static bool forwardReductionTemporary(weft::ReduceOp op, Value adaptedDst,
+                                      Value result, LowerInfo resultInfo,
                                       ConversionPatternRewriter &rewriter) {
   Value dst = op.getDst();
   Operation *allocation = dst.getDefiningOp();
@@ -3570,8 +3588,14 @@ static bool forwardReductionTemporary(weft::ReduceOp op, Value result,
   for (OpOperand &use : dst.getUses()) {
     auto &pair = pairs[use.getOwner()->getBlock()];
     if (auto writer = dyn_cast<weft::ReduceOp>(use.getOwner())) {
-      if (use.getOperandNumber() != 1 || pair.writer) return false;
-      pair.writer = writer;
+      if (use.getOperandNumber() == 1) {
+        if (pair.writer) return false;
+        pair.writer = writer;
+      } else if (use.getOperandNumber() == 0) {
+        pair.readers.push_back(&use);
+      } else {
+        return false;
+      }
     } else if (auto convert = dyn_cast<weft::ConvertLayoutOp>(use.getOwner())) {
       // A layout conversion can also feed a destination-style writer. Such
       // a use is not a read of this reduction and cannot become an SSA value.
@@ -3612,6 +3636,8 @@ static bool forwardReductionTemporary(weft::ReduceOp op, Value result,
   SmallVector<LowerInfo, 2> targets;
   auto resultType = cast<VectorType>(result.getType());
   auto blockType = cast<ShapedType>(dst.getType());
+  auto function = op->getParentOfType<func::FuncOp>();
+  auto threads = function ? function->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
   for (OpOperand *use : readers) {
     std::optional<LowerInfo> target;
     if (auto consumer = dyn_cast<weft::ConvertLayoutOp>(use->getOwner())) {
@@ -3622,11 +3648,35 @@ static bool forwardReductionTemporary(weft::ReduceOp op, Value result,
     }
     if (!target) return false;
     auto type = getFullThreadTileType(dst, *target);
-    if (failed(type) || *type != resultType ||
-        effectiveThreadTileMap(resultInfo, blockType, resultType, op.getContext()) !=
-        effectiveThreadTileMap(*target, blockType, resultType, op.getContext()))
+    if (!threads || failed(type) || *type != resultType ||
+        !sameThreadTileCoordinates(
+            effectiveThreadTileMap(resultInfo, blockType, resultType, op.getContext()),
+            effectiveThreadTileMap(*target, blockType, resultType, op.getContext()),
+            resultType, threads.getInt()))
       return false;
     targets.push_back(*target);
+  }
+  // When this allocation has a single local writer and all readers follow it
+  // in the same block, replace the allocation op directly rather than calling
+  // modifyOpInPlace on consumers. Modifying a multi-operand consumer (such as
+  // weft.max/add combining two reductions) triggers DialectConversion to
+  // legalize that consumer eagerly before the sibling reduction runs.
+  Operation *adaptedAlloc = adaptedDst ? adaptedDst.getDefiningOp() : nullptr;
+  if (pairs.size() == 1 &&
+      isa_and_nonnull<memref::AllocOp, weft::AllocBufferOp>(adaptedAlloc) &&
+      adaptedAlloc->getBlock() == op->getBlock()) {
+    Value forwarded = fromThreadTile(result, dst.getType(), resultInfo,
+                                     rewriter, op.getLoc());
+    for (auto [use, target] : llvm::zip(readers, targets)) {
+      if (auto consumer = dyn_cast<weft::ConvertLayoutOp>(use->getOwner())) {
+        convertLayoutInfo.erase(consumer);
+        rewriter.replaceOp(consumer,
+                           fromThreadTile(result, dst.getType(), target,
+                                          rewriter, op.getLoc()));
+      }
+    }
+    rewriter.replaceOp(adaptedAlloc, forwarded);
+    return true;
   }
   // Validate every reader before changing any of them. They all observe the
   // same local reduction, so the physical store and its barrier are redundant.
@@ -3766,7 +3816,7 @@ public:
     if (crossWave)
       result = combineRowWavePartials(rewriter, loc, result, reductionKind, *sourceInfo,
                                       lanes, stride);
-    if (forwardReductionTemporary(op, result, *resultInfo, rewriter)) {
+    if (forwardReductionTemporary(op, adaptor.getDst(), result, *resultInfo, rewriter)) {
       rewriter.eraseOp(op);
       return success();
     }
@@ -4622,8 +4672,45 @@ static Value lowerFragmentLayout(Operation *op, OpBuilder &rewriter, Value sourc
     }
     auto scratchTy = MemRefType::get(blockTy.getShape(), blockTy.getElementType(),
         AffineMap{}, rewriter.getI64IntegerAttr(int(weftMs::Shared)));
-    auto scratch = rewriter.create<memref::AllocOp>(loc, scratchTy);
+    auto scratch = rewriter.create<memref::AllocOp>(
+        loc, scratchTy, rewriter.getI64IntegerAttr(16));
     markTiled(scratch, rewriter);
+    // Plan a 1D packed + swizzled physical layout on the scratch buffer so
+    // PackSharedMemory coalesces consecutive scalar LDS loads/stores into
+    // vector ds_read/ds_write packets and avoids 32-way bank conflicts.
+    if (scratchTy.getRank() == 2 && scratchTy.hasStaticShape() &&
+        scratchTy.getDimSize(0) > 0 && scratchTy.getDimSize(1) > 0 &&
+        scratchTy.getElementType().isIntOrFloat() &&
+        scratchTy.getElementTypeBitWidth() % 8 == 0 &&
+        scratchTy.getElementTypeBitWidth() <= 32) {
+      auto toFrag = getFragmentShape(toTy.getShape(), toInfo);
+      int64_t packAxis = (toFrag.size() == 2 && toFrag[0] > toFrag[1]) ? 1 : 0;
+      scratch->setAttr("weft.shared_pack", rewriter.getI64IntegerAttr(1));
+      scratch->setAttr("weft.shared_pack_axis", rewriter.getI64IntegerAttr(packAxis));
+      scratch->setAttr("weft.shared_plan", rewriter.getUnitAttr());
+      int64_t elemBytes = scratchTy.getElementTypeBitWidth() / 8;
+      int64_t minorExtent = packAxis == 1 ? scratchTy.getDimSize(0) : scratchTy.getDimSize(1);
+      int64_t majorExtent = packAxis == 1 ? scratchTy.getDimSize(1) : scratchTy.getDimSize(0);
+      int64_t packetElems = std::min<int64_t>(
+          16 / elemBytes, std::max<int64_t>(1, packAxis == 1 ? toFrag[0] : toFrag[1]));
+      uint64_t rowBytes = static_cast<uint64_t>(minorExtent * elemBytes);
+      uint64_t packetBytes = static_cast<uint64_t>(packetElems * elemBytes);
+      if (rowBytes >= 128 && llvm::isPowerOf2_64(rowBytes) &&
+          llvm::isPowerOf2_64(static_cast<uint64_t>(majorExtent)) &&
+          llvm::isPowerOf2_64(packetBytes) && packetBytes >= 4 && packetBytes < 128) {
+        unsigned srcBit = llvm::Log2_64(rowBytes);
+        unsigned totalBits = llvm::Log2_64(rowBytes * static_cast<uint64_t>(majorExtent));
+        unsigned dstBit = llvm::Log2_64(packetBytes);
+        SmallVector<int64_t, 8> swizzles;
+        for (; srcBit < totalBits && dstBit < 7; ++srcBit, ++dstBit) {
+          swizzles.push_back(srcBit);
+          swizzles.push_back(dstBit);
+        }
+        if (!swizzles.empty())
+          scratch->setAttr("weft.shared_swizzles",
+                           rewriter.getDenseI64ArrayAttr(swizzles));
+      }
+    }
     Value tid = findThreadIdxOp(op, rewriter);
     Value sourceBlock = fromThreadTile(source, blockTy, fromInfo, rewriter, loc);
     // Reuse the same leader selection and shared-memory barrier as other
@@ -4670,7 +4757,27 @@ public:
                                             toInfo, rewriter, loc));
       return success();
     }
-    Value source = toThreadTile(adaptor.getMemref(), *fromTy, fromInfo, rewriter, loc);
+    Value source;
+    if (auto fromOp = adaptor.getMemref().getDefiningOp<weft::FromThreadTileOp>()) {
+      if (auto actualTy = dyn_cast<VectorType>(fromOp.getThreadTile().getType())) {
+        if (auto actualInfo = readTileLayout(fromOp.getResult(), fromOp->getAttrDictionary())) {
+          auto kernel = op->getParentOfType<func::FuncOp>();
+          auto threads = kernel ? kernel->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
+          bool matchesRecorded = threads && actualTy == *fromTy &&
+              sameThreadTileCoordinates(
+                  effectiveThreadTileMap(*actualInfo, blockTy, actualTy, op.getContext()),
+                  effectiveThreadTileMap(fromInfo, blockTy, *fromTy, op.getContext()),
+                  actualTy, threads.getInt());
+          if (!matchesRecorded) {
+            fromInfo = *actualInfo;
+            fromTy = actualTy;
+            source = fromOp.getThreadTile();
+          }
+        }
+      }
+    }
+    if (!source)
+      source = toThreadTile(adaptor.getMemref(), *fromTy, fromInfo, rewriter, loc);
     // Layout descriptors are not canonical: changing the order of a singleton
     // register axis, for example, changes no element's owner or register index.
     // Compare the composed logical-coordinate maps, not descriptor fields or
@@ -4686,7 +4793,8 @@ public:
       return success();
     }
     auto plan = op->getAttrOfType<DictionaryAttr>("weft.shuffle_plan");
-    if (!plan || plan != getWmmaShufflePlan(op) || *fromTy != *toTy)
+    if (!plan || plan != getWmmaShufflePlan(op) || *fromTy != *toTy ||
+        !validFragmentShufflePlan(op, *toTy, blockTy, fromInfo, toInfo, plan))
       plan = {};
     Value result;
     if (emitTypedFragments) {
@@ -5254,8 +5362,24 @@ static void foldThreadTilePairs(Operation *root) {
         continue;
       if (llvm::any_of(layoutAttrs, [&](StringRef name) {
             return from->getAttr(name) != to->getAttr(name);
-          }))
-        continue;
+          })) {
+        auto tileType = dyn_cast<VectorType>(to.getResult().getType());
+        auto blockType = dyn_cast<ShapedType>(to.getBlockTile().getType());
+        auto kernel = to->getParentOfType<func::FuncOp>();
+        auto threads =
+            kernel ? kernel->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
+        if (!tileType || !blockType || !threads ||
+            from.getThreadTile().getType() != tileType)
+          continue;
+        auto fromLayout = readTileLayout(to.getBlockTile(), from->getAttrDictionary());
+        auto toLayout = readTileLayout(to.getBlockTile(), to->getAttrDictionary());
+        if (!fromLayout || !toLayout ||
+            !sameThreadTileCoordinates(
+                effectiveThreadTileMap(*fromLayout, blockType, tileType, to.getContext()),
+                effectiveThreadTileMap(*toLayout, blockType, tileType, to.getContext()),
+                tileType, threads.getInt()))
+          continue;
+      }
       Value replacement = from.getThreadTile();
       if (replacement.getType() != to.getResult().getType()) {
         auto memrefType = dyn_cast<MemRefType>(replacement.getType());

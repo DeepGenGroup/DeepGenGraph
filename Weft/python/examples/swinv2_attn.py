@@ -10,7 +10,8 @@ PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage run --
 run 按顺序加载 swinv2_fused_fwd_v3 和 swinv2_fused_bwd_v3 两个 HSACO，均需按 256 线程编译。
 默认验证小规模输入，加 --full 验证 High/Core 完整窗口数，--device 指定卡号。
 run 和 compile-run 默认预热 10 轮、测量 50 轮。--repeat 0 只验证正确性。
-输出 Weft 与 PyTorch FP32 的前向、反向、整轮中位耗时（ms）及加速比。
+正确性相对 PyTorch FP32 参考校验；GPU 计时默认以同目录 triton_swinv2_attn.py 为基线
+（可用 --baseline pytorch 切回 PyTorch FP32），输出前向、反向、整轮中位耗时（ms）及加速比。
 使用 torch.Event 分开测量整个算子和绑定参数后的 kernel。当前 runtime 在计时期间常驻模块。
 check 默认不计时，可显式指定 --repeat 测量 CPU 解释执行时间。
 
@@ -532,6 +533,41 @@ def _baseline(qkv, scale, bias, mask, p):
     return (prob @ v).transpose(1, 2).flatten(2).half()
 
 
+@lru_cache(maxsize=1)
+def _triton_attention():
+    """延迟加载同目录 triton_swinv2_attn.py 的融合算子，避免 CPU 校验强依赖 Triton。"""
+    if __package__:
+        try:
+            from .triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
+            return triton_attn
+        except ImportError:
+            pass
+    try:
+        from triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
+        return triton_attn
+    except ImportError:
+        import importlib.util
+        import sys
+
+        path = Path(__file__).with_name("triton_swinv2_attn.py")
+        spec = importlib.util.spec_from_file_location("triton_swinv2_attn", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load Triton baseline from {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["triton_swinv2_attn"] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop("triton_swinv2_attn", None)
+            raise
+        return module.swinv2_fused_qkv_attention
+
+
+def _triton_baseline(qkv, scale, bias, mask, drop_p, training):
+    """Triton 融合 Swin V2 注意力基线（来自 triton_swinv2_attn.py）。"""
+    return _triton_attention()(qkv, scale, bias, mask, drop_p, training)
+
+
 def _validate(weft_fn, baseline_fn, inputs, grad):
     # 先对齐 dropout 种子并检查首次结果，计时循环不包含重置 RNG 或误差统计。
     torch.manual_seed(123)
@@ -620,7 +656,7 @@ def _kernel_medians(calls, device, warmup, repeat):
 
 
 def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_paths=None,
-           warmup=0, repeat=0):
+           warmup=0, repeat=0, baseline=None):
     from weft.runtime import Launcher
 
     torch.manual_seed(42)
@@ -637,8 +673,15 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
     def weft_fn():
         return swinv2_fused_qkv_attention(*inputs, mask, drop_p, training, hsaco_paths=hsaco_paths)
 
-    def baseline_fn():
+    def reference_fn():
         return _baseline(*inputs, mask, drop_p if training else 0.)
+
+    use_triton = (baseline == "triton") if baseline is not None else bool(qkv.is_cuda)
+    if use_triton:
+        def bench_baseline_fn():
+            return _triton_baseline(*inputs, mask, drop_p, training)
+    else:
+        bench_baseline_fn = reference_fn
 
     case = f"B_={batch} H={heads} nW={windows} drop_p={drop_p} training={training}"
     # 首次校验完成编译。直接在所选设备的当前流上计时，兼容旧版 Weft runtime。
@@ -654,7 +697,7 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
                     stack.enter_context(Launcher.reuse_modules(qkv.device))
         token = _CAPTURE.set(calls if qkv.is_cuda and repeat else None)
         try:
-            errors = _validate(weft_fn, baseline_fn, inputs, grad)
+            errors = _validate(weft_fn, reference_fn, inputs, grad)
         finally:
             _CAPTURE.reset(token)
         print(f"PASS {case} | relative L2: {errors}", flush=True)
@@ -668,10 +711,10 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
             else:
                 print(f"  kernel-only skipped | expected 2 launches, captured {len(calls)}", flush=True)
             calls.clear()
-        result = _benchmark(weft_fn, baseline_fn, inputs, grad, warmup, repeat)
-    for phase, ours, baseline in zip(("fwd", "bwd", "total"), result["weft"], result["baseline"]):
-        speedup = f"{baseline / ours:.3f}x" if ours > 0 else "n/a"
-        print(f"  {phase:<5} median | weft_ms={ours:.6f} baseline_ms={baseline:.6f} speedup={speedup}",
+        result = _benchmark(weft_fn, bench_baseline_fn, inputs, grad, warmup, repeat)
+    for phase, ours, ref in zip(("fwd", "bwd", "total"), result["weft"], result["baseline"]):
+        speedup = f"{ref / ours:.3f}x" if ours > 0 else "n/a"
+        print(f"  {phase:<5} median | weft_ms={ours:.6f} baseline_ms={ref:.6f} speedup={speedup}",
               flush=True)
     return result
 
@@ -689,6 +732,8 @@ def run(argv=None):
     parser.add_argument("--device", type=int, default=0, help="HIP device index")
     parser.add_argument("--warmup", type=int, default=10, help="warmup pairs before timing (default: 10)")
     parser.add_argument("--repeat", type=int, help="timed pairs (HIP default: 50, CPU default: 0, 0 disables timing)")
+    parser.add_argument("--baseline", choices=("triton", "pytorch"),
+                        help="timing baseline (HIP default: triton, CPU default: pytorch)")
     parser.add_argument("--output-dir", help="LLVM build directory for --stage compile")
     parser.add_argument("--full", action="store_true", help="test 900 High and 225 Core windows")
     args = parser.parse_args(argv)
@@ -734,9 +779,13 @@ def run(argv=None):
             from weft.runtime import Launcher
             mode = "resident modules" if hasattr(Launcher, "reuse_modules") else "per-call module load"
             timer = f"torch.Event (kernel-only + full operator with {mode})"
+        baseline_name = args.baseline or ("triton" if device != "cpu" else "pytorch")
+        baseline_label = "Triton (triton_swinv2_attn)" if baseline_name == "triton" else "PyTorch FP32"
         print(f"Timing: {timer}, warmup={args.warmup}, repeat={args.repeat}, "
-              "baseline=PyTorch FP32, speedup=baseline_ms/weft_ms", flush=True)
+              f"baseline={baseline_label}, speedup=baseline_ms/weft_ms", flush=True)
     options = dict(hsaco_paths=paths, warmup=args.warmup, repeat=args.repeat)
+    if args.baseline is not None:
+        options["baseline"] = args.baseline
     for heads, windows in ((12, 900), (24, 225)):
         for masked in (False, True):
             _check(windows if args.full else 4, heads,
