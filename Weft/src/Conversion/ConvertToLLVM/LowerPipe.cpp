@@ -623,6 +623,7 @@ LogicalResult buildSecondLoweringPipeline(OpPassManager &pm, ModuleOp mod,
   // 3. GPU / ROCDL / NVVM 降级
   pm.addPass(createLowerWeftSchedBarrierPass(target));
   pm.addPass(mlir::weft::createLLVMFuncOpAddGPUAttrPass(target));
+  pm.addPass(createLowerWeftPhiloxRand4xPass());
   pm.addPass(mlir::weft::createGPUToROCDLOrNVVMPass(target, kLLVMIndexBitwidth,
                                                  nativeExp2));
 

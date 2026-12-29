@@ -59,9 +59,11 @@ unsigned selectAsyncDMATransferBytes(AsyncCopyGmToShmOp op, unsigned requestedBy
       sourceMap.getNumResults() != unsigned(src.getRank())) return 0;
   auto address = getAffineConstantExpr(0, op.getContext());
   SmallVector<unsigned> dynamicAxes;
-  for (unsigned dim = 0; dim < unsigned(src.getRank()); ++dim)
+  for (unsigned dim = 0; dim < unsigned(src.getRank()); ++dim) {
+    if (src.getDimSize(dim) == 1) continue;
     if (ShapedType::isDynamic(srcStrides[dim])) dynamicAxes.push_back(dim);
     else address = address + sourceMap.getResult(dim) * srcStrides[dim];
+  }
   auto offsets = AffineMap::get(1, 0, address);
   if (!dynamicAxes.empty()) {
     // A guarded contract supplies only stride alignment, never a fake static

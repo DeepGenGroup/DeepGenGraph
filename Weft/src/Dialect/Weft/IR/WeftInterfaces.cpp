@@ -24,7 +24,7 @@ ControlUniformity getControlUniformity(Value value, unsigned depth) {
   auto meet = [](U a, U b) { return static_cast<U>(std::min(int(a), int(b))); };
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (auto f = dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp());
-        f && f->hasAttr("thread_num") && value.getType().isIntOrIndex())
+        f && f->hasAttr("thread_num") && value.getType().isIntOrIndexOrFloat())
       return U::Workgroup;
     auto loop = dyn_cast<affine::AffineForOp>(arg.getOwner()->getParentOp());
     if (!loop || arg != loop.getInductionVar()) return U::Unknown;
@@ -95,7 +95,8 @@ ExecutionSemantics inferExecutionSemantics(Operation *op) {
     return {S::Workgroup, K::Compute, registers, false, !registers};
   }
   if (isa<ExtractFragOp, InsertFragOp, PackFragOp, UnpackFragOp,
-          ElementwiseFragOp, BroadcastFragOp, ConvertPackOp>(op))
+          ElementwiseFragOp, BroadcastFragOp, ConvertPackOp,
+          PhiloxRand4xOp>(op))
     return {S::Thread, K::Compute, true, false, false};
   if (isa<AsyncTaskCompletedOp, BufferViewOp>(op))
     return {S::Workgroup, K::Compute, false, false, false};

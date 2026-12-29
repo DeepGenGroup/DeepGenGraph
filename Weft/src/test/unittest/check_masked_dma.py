@@ -248,6 +248,44 @@ def main():
             expected[7] = -7
         expected[8] = 14
         np.testing.assert_array_equal(model.run(), expected)
+    # Chunked loop IV: for b in [chunk * ceil(batch/chunks), min(first + size, batch))
+    # satisfies 0 <= b < batch on every iteration and removes the tile mask.
+    chunked = '''#map = affine_map<() -> (2)>
+#map1 = affine_map<(d0) -> (d0)>
+#map2 = affine_map<(d0, d1, d2) -> (d0 + d1, d2)>
+module {
+  func.func @chunked(%x: memref<?x1x8x8xf16, 1> {weft.base_alignment = 16 : i64},
+                     %batch: index, %chunks: index)
+      attributes {thread_num = 64 : i32,
+                  weft.kernel_signature = [{name = "x", shape = [{argument = 1 : i64}, 1, 8, 8], strides = [64, 64, 8, 1]}],
+                  weftgraph.dim_args = {batch = 1 : i64, chunks = 2 : i64},
+                  weftgraph.grid = ["1", "1", "chunks"]} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %other = arith.constant 0.0 : f16
+    %chunk = gpu.block_id z
+    %sum = arith.addi %batch, %chunks : index
+    %num = arith.subi %sum, %c1 : index
+    %size = arith.divui %num, %chunks : index
+    %first = arith.muli %chunk, %size : index
+    affine.for %b = #map1(%first) to min #map2(%first, %size, %batch) {
+      %mask = weft.mem_mask(%c0, %c0, %c8, %c8) : tensor<8x8xi1>
+      %buf = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<8x8xf16, 3>
+      %view = weft.buffer_view %x[%b, %c0, %c0, %c0], ranges = [8, 8]
+          : memref<?x1x8x8xf16, 1> -> memref<8x8xf16, 1>
+      weft.copy %view to %buf [#map] mask %mask : tensor<8x8xi1> other %other
+          : memref<8x8xf16, 1>, memref<8x8xf16, 3>
+    }
+    return
+  }
+}'''
+    chunked_out = run(chunked, '--weft-specialize-block-io', '--weft-promote-gm-to-shm-async')
+    assert 'weft.async_copy_gm_to_shm' in chunked_out and 'weft.mem_mask' not in chunked_out, chunked_out
+    # Without clamping upper bound by batch, the mask must be preserved.
+    unclamped = chunked.replace('to min #map2(%first, %size, %batch)', 'to #map1(%first)')
+    unclamped_out = run(unclamped, '--weft-specialize-block-io', '--weft-promote-gm-to-shm-async')
+    assert 'weft.async_copy_gm_to_shm' not in unclamped_out, unclamped_out
     print('PASS masked DMA: complete tiles, dynamic/partial/physical bounds, '
           'symbolic loop bounds/steps, overflow, transposed K, tiled/reordered causal attention, '
           'early load/store elimination, tail branch idempotence and LLVM numerics')

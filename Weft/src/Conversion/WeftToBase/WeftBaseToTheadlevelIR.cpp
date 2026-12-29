@@ -928,6 +928,72 @@ static void adaptGemmReductionLayouts(func::FuncOp kernel, LowerInfoMap &infos) 
   });
 }
 
+static void splitMultiUseZeroOps(func::FuncOp kernel) {
+  SmallVector<weft::ZeroOp> zeros;
+  kernel.walk([&](weft::ZeroOp op) {
+    if (!isTiled(op) && !op.getResult().use_empty() && !op.getResult().hasOneUse())
+      zeros.push_back(op);
+  });
+  for (weft::ZeroOp zero : zeros) {
+    for (OpOperand &use : llvm::make_early_inc_range(zero.getResult().getUses())) {
+      Operation *insertBefore = use.getOwner();
+      while (Operation *parent = insertBefore->getParentOp()) {
+        if (isa<weft::BlockOp, weft::MaskOp>(parent))
+          insertBefore = parent;
+        else
+          break;
+      }
+      OpBuilder builder(insertBefore);
+      auto clone = cast<weft::ZeroOp>(builder.clone(*zero));
+      use.set(clone.getResult());
+    }
+    if (zero.use_empty())
+      zero.erase();
+  }
+}
+
+static std::optional<TypedAttr> getStaticSplatValue(Value value) {
+  while (value) {
+    Attribute attr;
+    if (matchPattern(value, m_Constant(&attr))) {
+      if (auto dense = dyn_cast<DenseElementsAttr>(attr); dense && dense.isSplat())
+        return dyn_cast<TypedAttr>(dense.getSplatValue<Attribute>());
+      if (auto typed = dyn_cast<TypedAttr>(attr);
+          typed && isa<FloatAttr, IntegerAttr>(typed))
+        return typed;
+      return std::nullopt;
+    }
+    if (auto zero = value.getDefiningOp<weft::ZeroOp>()) {
+      if (auto shaped = dyn_cast<ShapedType>(zero.getResult().getType()))
+        return dyn_cast<TypedAttr>(
+            Builder(zero.getContext()).getZeroAttr(shaped.getElementType()));
+      return std::nullopt;
+    }
+    if (auto from = value.getDefiningOp<weft::FromThreadTileOp>()) {
+      value = from.getThreadTile();
+      continue;
+    }
+    if (auto to = value.getDefiningOp<weft::ToThreadTileOp>()) {
+      value = to.getBlockTile();
+      continue;
+    }
+    if (auto pack = value.getDefiningOp<weft::PackFragOp>()) {
+      value = pack.getSource();
+      continue;
+    }
+    if (auto unpack = value.getDefiningOp<weft::UnpackFragOp>()) {
+      value = unpack.getSource();
+      continue;
+    }
+    if (auto bcast = value.getDefiningOp<vector::BroadcastOp>()) {
+      value = bcast.getSource();
+      continue;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 static void insertConvertLayoutOps(LowerInfoMap &infoMap) {
   struct Conversion { Operation *user; Value input; LowerInfo from; LowerInfo to; };
   SmallVector<Conversion, 8> conversions;
@@ -945,6 +1011,30 @@ static void insertConvertLayoutOps(LowerInfoMap &infoMap) {
     if (conversion.user->getNumOperands() &&
         !llvm::is_contained(conversion.user->getOperands(), conversion.input))
       continue;
+    if (auto zeroOp = conversion.input.getDefiningOp<weft::ZeroOp>()) {
+      // A zero has no lane ownership constraint. Give this consumer a private
+      // zero in its target layout instead of inserting a layout conversion.
+      OpBuilder builder(conversion.user);
+      auto fresh = cast<weft::ZeroOp>(builder.clone(*zeroOp));
+      Value freshVal = fresh.getResult();
+      LowerInfo targetOut = conversion.to;
+      targetOut.buffer = freshVal;
+      targetOut.pos = LowerInfo::BufPos::Out;
+      targetOut.convertFrom = nullptr;
+      infoMap.addLowerInfo(fresh, targetOut);
+      LowerInfo targetIn = targetOut;
+      targetIn.pos = LowerInfo::BufPos::In;
+      infoMap.addLowerInfo(conversion.user, targetIn);
+      if (isa<weft::BlockOp>(conversion.user))
+        conversion.input.replaceUsesWithIf(freshVal, [&](OpOperand &use) {
+          return conversion.user->isAncestor(use.getOwner());
+        });
+      else
+        conversion.user->replaceUsesOfWith(conversion.input, freshVal);
+      if (auto *oldInfo = infoMap.getLowerInfo(conversion.input, conversion.user))
+        oldInfo->convertFrom = nullptr;
+      continue;
+    }
     if (isSharedCopyStorage(conversion.input)) {
       // The previous user's access distribution does not constrain this
       // memory read. Keep the consumer layout without staging through scratch.
@@ -1959,7 +2049,8 @@ static Value mapFragments(OpBuilder &b, Location loc, VectorType type,
 // shared 写完后在条件分支外发出 barrier，保证所有线程都参加同步。
 // 调用点位置很重要：不能把写回随意移到消费者处，否则会改变可见的内存顺序。
 static void writeBackBlockTile(Value block, Value destination, LowerInfo info,
-                                OpBuilder &builder, Location loc) {
+                                OpBuilder &builder, Location loc,
+                                bool transposeDst = false) {
   auto bridge = block.getDefiningOp<weft::FromThreadTileOp>();
   auto threadType = cast<ShapedType>(bridge.getThreadTile().getType());
   auto vectorType = VectorType::get(threadType.getShape(), threadType.getElementType());
@@ -1998,6 +2089,8 @@ static void writeBackBlockTile(Value block, Value destination, LowerInfo info,
       replicatedAxes.push_back(info.ignoreDim);
     for (unsigned dim = 0; dim < dstType.getRank(); ++dim) {
       unsigned axis = dstType.getRank() == 1 && info.ignoreDim == 0 ? 1 : dim;
+      if (transposeDst && dstType.getRank() == 2)
+        axis = 1 - dim;
       if (dstType.getDimSize(dim) == 1 && !llvm::is_contained(replicatedAxes, axis))
         replicatedAxes.push_back(axis);
     }
@@ -2026,6 +2119,8 @@ static void writeBackBlockTile(Value block, Value destination, LowerInfo info,
   SmallVector<Value, 2> indices(ivs.begin(), ivs.end());
   if (!local)
     indices = buildMappedAccessIndices(builder, loc, info, tid, ivs, dstType.getRank());
+  if (transposeDst && indices.size() == 2)
+    std::swap(indices[0], indices[1]);
   for (unsigned dim = 0; dim < dstType.getRank(); ++dim)
     if (dstType.getDimSize(dim) == 1)
       indices[dim] = createIndexConstant(builder, loc, 0);
@@ -2040,7 +2135,7 @@ static void writeBackBlockTile(Value block, Value destination, LowerInfo info,
   auto fragmentShape = getFragmentShape(threadType.getShape(), info);
   FragmentTileLoopNest stores(builder, loc, threadType.getShape(), {"tiled", "store"},
                              fragmentShape);
-  if (emitTypedFragments) {
+  if (emitTypedFragments && !transposeDst) {
     auto registers = VectorType::get(fragmentShape, threadType.getElementType());
     stores.emitFragments({}, [&](ArrayRef<Value> origins, Value) -> Value {
       [&]() -> Value {
@@ -2613,12 +2708,8 @@ public:
     auto type = getFullThreadTileType(op.getResult(), *info);
     if (failed(type))
       return failure();
-    Value zero = mapFragments(rewriter, op.getLoc(), *type,
-        getFragmentShape(type->getShape(), *info),
-        [&](ArrayRef<Value>, VectorType fragmentType) -> Value {
-          return rewriter.create<arith::ConstantOp>(op.getLoc(), fragmentType,
-                                                  rewriter.getZeroAttr(fragmentType));
-        });
+    Value zero = rewriter.create<arith::ConstantOp>(
+        op.getLoc(), *type, rewriter.getZeroAttr(*type));
     rewriter.replaceOp(op, fromThreadTile(zero, op.getResult().getType(),
                                           *info, rewriter, op.getLoc()));
     return success();
@@ -2753,6 +2844,7 @@ struct MaskTileElement {
   int64_t relativeExtent = 0;
   unsigned relativeCount = 0;
   Value lastValidKey;
+  scf::IfOp inlineIf;
   // 计算 mask 中一个线程拥有的元素；IRMapping 仅用于本次 region 克隆。
   Value emit(ArrayRef<Value> tileIvs, Value initVector) {
     Value scalar = clear;
@@ -2875,20 +2967,42 @@ struct MaskTileElement {
       for (auto [oldArg, newArg] : llvm::zip(body->getArguments(), regionArgs)) {
         mapper.map(oldArg, newArg);
       }
-      for (auto &childOp : body->without_terminator()) {
-        if (compactPredicate && &childOp == (lastValidKey ? triangle->paddedPredicate
-                                                         : triangle->predicate).getDefiningOp()) {
-          mapper.map(childOp.getResult(0), compactPredicate);
-          continue;
+      if (inlineIf) {
+        for (auto &childOp : body->without_terminator()) {
+          if (&childOp == inlineIf.getOperation())
+            break;
+          auto *cloned = rewriter.clone(childOp, mapper);
+          for (auto [oldResult, newResult] :
+               llvm::zip(childOp.getResults(), cloned->getResults())) {
+            mapper.map(oldResult, newResult);
+          }
         }
-        auto *cloned = rewriter.clone(childOp, mapper);
-        for (auto [oldResult, newResult] :
-             llvm::zip(childOp.getResults(), cloned->getResults())) {
-          mapper.map(oldResult, newResult);
+        Block &thenBlock = inlineIf.getThenRegion().front();
+        for (auto &childOp : thenBlock.without_terminator()) {
+          auto *cloned = rewriter.clone(childOp, mapper);
+          for (auto [oldResult, newResult] :
+               llvm::zip(childOp.getResults(), cloned->getResults())) {
+            mapper.map(oldResult, newResult);
+          }
         }
-      }
+        auto thenYield = cast<scf::YieldOp>(thenBlock.getTerminator());
+        scalar = mapper.lookupOrDefault(thenYield.getOperand(0));
+      } else {
+        for (auto &childOp : body->without_terminator()) {
+          if (compactPredicate && &childOp == (lastValidKey ? triangle->paddedPredicate
+                                                           : triangle->predicate).getDefiningOp()) {
+            mapper.map(childOp.getResult(0), compactPredicate);
+            continue;
+          }
+          auto *cloned = rewriter.clone(childOp, mapper);
+          for (auto [oldResult, newResult] :
+               llvm::zip(childOp.getResults(), cloned->getResults())) {
+            mapper.map(oldResult, newResult);
+          }
+        }
 
-      scalar = mapper.lookupOrDefault(yieldOp->getOperand(0));
+        scalar = mapper.lookupOrDefault(yieldOp->getOperand(0));
+      }
     }
     if (addend) {
       SmallVector<OpFoldResult> positions(tileIvs.begin(), tileIvs.end());
@@ -2970,6 +3084,55 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
           unmasked = rewriter.create<arith::ConstantOp>(loc, clear.getValue());
       }
     }
+    auto collectUniformSlice = [](Value root, ArrayRef<Block *> localBlocks,
+                                  SmallVectorImpl<Operation *> &ordered) {
+      llvm::SmallPtrSet<Operation *, 16> visited;
+      auto isLocal = [&](Block *blk) {
+        return llvm::is_contained(localBlocks, blk);
+      };
+      std::function<bool(Value)> visit = [&](Value v) -> bool {
+        if (auto arg = dyn_cast<BlockArgument>(v))
+          return !isLocal(arg.getOwner());
+        Operation *def = v.getDefiningOp();
+        if (!def || !isLocal(def->getBlock()))
+          return true;
+        if (!visited.insert(def).second)
+          return true;
+        if (!isMemoryEffectFree(def) || def->getNumRegions() != 0)
+          return false;
+        for (Value operand : def->getOperands())
+          if (!visit(operand))
+            return false;
+        ordered.push_back(def);
+        return true;
+      };
+      return visit(root);
+    };
+
+    scf::IfOp hoistedIf;
+    SmallVector<Operation *, 8> condSlice, elseSlice;
+    Value elseYieldVal;
+    if (!complete) {
+      if (auto topIf = yieldOp->getOperand(0).getDefiningOp<scf::IfOp>();
+          topIf && topIf->getBlock() == body &&
+          topIf->getNextNode() == yieldOp.getOperation() &&
+          topIf.getNumResults() == 1 &&
+          topIf.getThenRegion().hasOneBlock() &&
+          topIf.getElseRegion().hasOneBlock() &&
+          getControlUniformity(topIf.getCondition()) == ControlUniformity::Workgroup) {
+        auto thenYield = dyn_cast<scf::YieldOp>(topIf.getThenRegion().front().getTerminator());
+        auto elseYield = dyn_cast<scf::YieldOp>(topIf.getElseRegion().front().getTerminator());
+        if (thenYield && elseYield && thenYield.getNumOperands() == 1 &&
+            elseYield.getNumOperands() == 1 &&
+            collectUniformSlice(topIf.getCondition(), {body}, condSlice) &&
+            collectUniformSlice(elseYield.getOperand(0),
+                                {body, &topIf.getElseRegion().front()}, elseSlice)) {
+          hoistedIf = topIf;
+          elseYieldVal = elseYield.getOperand(0);
+        }
+      }
+    }
+
     if (complete) {
       auto choose = rewriter.create<scf::IfOp>(loc, TypeRange{vecTy}, complete, true);
       choose->setAttr("weft.uniform_mask", rewriter.getUnitAttr());
@@ -2985,6 +3148,34 @@ static Value lowerFragmentMask(OpBuilder &rewriter, Location loc, MemRefType res
       rewriter.create<scf::YieldOp>(loc, vector);
       rewriter.setInsertionPointToStart(&choose.getElseRegion().front());
       rewriter.create<scf::YieldOp>(loc, emitMask());
+      rewriter.setInsertionPointAfter(choose);
+      resultVector = choose.getResult(0);
+    } else if (hoistedIf) {
+      IRMapping condMap;
+      for (Operation *op : condSlice)
+        rewriter.clone(*op, condMap);
+      Value hoistedCond = condMap.lookupOrDefault(hoistedIf.getCondition());
+      auto choose = rewriter.create<scf::IfOp>(loc, TypeRange{vecTy}, hoistedCond, true);
+      choose->setAttr("weft.uniform_mask", rewriter.getUnitAttr());
+      rewriter.setInsertionPointToStart(&choose.getThenRegion().front());
+      element.inlineIf = hoistedIf;
+      Value activeVector = emitMask();
+      element.inlineIf = {};
+      rewriter.create<scf::YieldOp>(loc, activeVector);
+      rewriter.setInsertionPointToStart(&choose.getElseRegion().front());
+      IRMapping elseMap;
+      for (Operation *op : elseSlice)
+        rewriter.clone(*op, elseMap);
+      Value elseScalar = elseMap.lookupOrDefault(elseYieldVal);
+      Value inactiveVector;
+      if (addend) {
+        element.clear = elseScalar;
+        inactiveVector = emitMask();
+        element.clear = {};
+      } else {
+        inactiveVector = rewriter.create<vector::BroadcastOp>(loc, vecTy, elseScalar);
+      }
+      rewriter.create<scf::YieldOp>(loc, inactiveVector);
       rewriter.setInsertionPointAfter(choose);
       resultVector = choose.getResult(0);
     } else {
@@ -3453,6 +3644,55 @@ static bool forwardReductionTemporary(weft::ReduceOp op, Value result,
   return true;
 }
 
+// For an M-partitioned block each wave has already reduced its own rows.
+// One lane per surviving column group publishes its partials. All waves
+// read them in the same order, so consumers can reuse the result directly.
+static Value combineRowWavePartials(OpBuilder &b, Location loc, Value partial,
+                                    StringRef kind, const LowerInfo &info,
+                                    int64_t lanes, int64_t stride) {
+  auto type = cast<VectorType>(partial.getType());
+  int64_t waves = info.get_block_layout()[0];
+  int64_t groups = info.warp_threads / lanes;
+  int64_t cols = type.getDimSize(1);
+  auto scratchType = MemRefType::get({waves * cols, groups}, type.getElementType(),
+      AffineMap{}, b.getI64IntegerAttr(int(weftMs::Shared)));
+  auto scratch = b.create<memref::AllocOp>(loc, scratchType, b.getI64IntegerAttr(16));
+  markTiled(scratch, b);
+  Value tid = b.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+  Value wave = floorDivBy(b, loc, tid, info.warp_threads);
+  Value lane = modBy(b, loc, tid, info.warp_threads);
+  Value row = modBy(b, loc, floorDivBy(b, loc, lane, stride), lanes);
+  Value group = stride == 1 ? floorDivBy(b, loc, lane, lanes) : modBy(b, loc, lane, stride);
+  Value leader = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, row,
+                                         createIndexConstant(b, loc, 0));
+  auto publish = b.create<scf::IfOp>(loc, leader, false);
+  b.setInsertionPointToStart(&publish.getThenRegion().front());
+  for (int64_t col = 0; col < cols; ++col) {
+    Value index = createSingleDimAffineApply(b, loc, b.getAffineDimExpr(0) * cols + col, wave);
+    Value value = b.create<vector::ExtractOp>(loc, partial, ArrayRef<int64_t>{0, col});
+    auto store = b.create<memref::StoreOp>(loc, value, scratch, ValueRange{index, group});
+    markTiled(store, b);
+  }
+  b.setInsertionPointAfter(publish);
+  auto ready = b.create<gpu::BarrierOp>(loc);
+  markTiled(ready, b);
+  Value result = b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
+  for (int64_t col = 0; col < cols; ++col) {
+    Value combined;
+    for (int64_t w = 0; w < waves; ++w) {
+      Value index = createIndexConstant(b, loc, w * cols + col);
+      auto load = b.create<memref::LoadOp>(loc, scratch, ValueRange{index, group});
+      markTiled(load, b);
+      combined = w ? *combineReduceValues(loc, kind, combined, load, b) : load.getResult();
+    }
+    result = b.create<vector::InsertOp>(loc, combined, result, ArrayRef<int64_t>{0, col});
+  }
+  // A following reduction or loop iteration can reuse this LDS allocation.
+  auto done = b.create<gpu::BarrierOp>(loc);
+  markTiled(done, b);
+  return result;
+}
+
 class ReduceOpTiling : public OpConversionPattern<weft::ReduceOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
@@ -3471,9 +3711,18 @@ public:
         sourceType->getElementType() != resultType->getElementType())
       return rewriter.notifyMatchFailure(op, "requires compatible floating-point tiles");
     int64_t dim = op.getDim();
-    if (dim < 0 || dim >= sourceType->getRank() ||
-        sourceInfo->get_block_layout()[dim] != 1)
-      return rewriter.notifyMatchFailure(op, "reduction axis must lie within one warp");
+    if (dim < 0 || dim >= sourceType->getRank())
+      return rewriter.notifyMatchFailure(op, "invalid reduction axis");
+    auto waveGrid = sourceInfo->get_block_layout();
+    bool crossWave = waveGrid[dim] > 1;
+    if (crossWave) {
+      auto kernel = op->getParentOfType<func::FuncOp>();
+      auto threads = kernel->getAttrOfType<IntegerAttr>("thread_num");
+      if (dim != 0 || waveGrid[1] != 1 || resultType->getRank() != 2 ||
+          sourceInfo->warpIdDivisor != 1 || !threads ||
+          threads.getInt() != waveGrid[0] * sourceInfo->warp_threads)
+        return rewriter.notifyMatchFailure(op, "cross-wave reduction requires one column of waves");
+    }
     int64_t lanes = sourceInfo->get_warp_layout()[dim];
     auto order = sourceInfo->base_layout.warp_layout_order;
     if (lanes <= 0 || !llvm::isPowerOf2_64(lanes) ||
@@ -3514,6 +3763,9 @@ public:
       if (failed(reduced)) return failure();
       result = *reduced;
     }
+    if (crossWave)
+      result = combineRowWavePartials(rewriter, loc, result, reductionKind, *sourceInfo,
+                                      lanes, stride);
     if (forwardReductionTemporary(op, result, *resultInfo, rewriter)) {
       rewriter.eraseOp(op);
       return success();
@@ -3911,19 +4163,20 @@ public:
     if (!sameShape && failed(setCopyTileShape(*info, copyShape)))
       return rewriter.notifyMatchFailure(op, "copy slice must cover complete layout tiles");
 
-    // Stage uncoalesced NVIDIA epilogue register -> global stores (e.g. MMA C/D
-    // 16B/row layout) through a bank-conflict-free shared memory buffer so each
-    // warp emits 128-bit coalesced global stores (st.global.v4.b32).
+    // Stage uncoalesced register -> global stores through a bank-conflict-free
+    // shared memory buffer so each warp emits 128-bit coalesced global stores:
+    //   1) Row-major NVIDIA epilogue stores (e.g. MMA C/D 16B/row layout).
+    //   2) Column-major (unit-stride dim 0) unmasked global stores on DCU and
+    //      NVIDIA, transposed in LDS so packets read/write along dim 0.
     bool stageGlobalStore = false;
-    int64_t stagePaddedCols = 0;
+    bool stageColMajor = false;
+    unsigned stageUnitAxis = 0;
+    int64_t stagePaddedMinor = 0;
     int64_t stageVecWidth = 0;
     int64_t stageThreads = 0;
-    if (s_hw && s_hw->getKind() == HW_KIND_NVIDIA && !isa<VectorType>(dstTy) &&
+    if (s_hw && !isa<VectorType>(dstTy) &&
         cast<MemRefType>(dstTy).getMemorySpaceAsInt() == int(weftMs::Global) &&
-        cast<MemRefType>(getViewBuffer(destination).getType()).isLastDimUnitStride() &&
         copyShape.size() == 2 && copyShape[0] > 0 && copyShape[1] > 0 &&
-        !op->getParentOfType<affine::AffineForOp>() &&
-        !op->getParentOfType<scf::ForOp>() &&
         dstTy.getElementType().isIntOrFloat()) {
       unsigned dstBits = dstTy.getElementTypeBitWidth();
       auto kernel = op->getParentOfType<func::FuncOp>();
@@ -3933,25 +4186,75 @@ public:
         int64_t elemBytes = dstBits / 8;
         int64_t vecWidth = 16 / elemBytes;
         int64_t threads = threadsAttr.getInt();
-        int64_t warpRowBytes = info->get_warp_widths()[1] * elemBytes;
-        int64_t totalPackets = (copyShape[0] * copyShape[1]) / vecWidth;
-        if (warpRowBytes < 128 && copyShape[1] % vecWidth == 0 &&
-            totalPackets >= threads && totalPackets % threads == 0) {
-          int64_t budget = 65536;
-          if (auto budgetAttr = kernel->getAttrOfType<IntegerAttr>("weft.shm_max_budget"))
-            budget = budgetAttr.getInt();
-          int64_t pad = ((copyShape[1] * elemBytes) % 128 == 0) ? vecWidth : 0;
-          int64_t paddedCols = copyShape[1] + pad;
-          int64_t stageBytes = copyShape[0] * paddedCols * elemBytes;
-          if (stageBytes > budget && pad > 0) {
-            paddedCols = copyShape[1];
-            stageBytes = copyShape[0] * paddedCols * elemBytes;
+        int64_t budget = 65536;
+        if (auto budgetAttr = kernel->getAttrOfType<IntegerAttr>("weft.shm_max_budget"))
+          budget = budgetAttr.getInt();
+
+        auto copyStrides = getGlobalCopyStrides(destination);
+        bool isColMajorGlobal =
+            copyStrides && (*copyStrides)[0] == 1 && (*copyStrides)[1] != 1;
+        bool inLoop = op->getParentOfType<affine::AffineForOp>() ||
+                      op->getParentOfType<scf::ForOp>();
+        if (isColMajorGlobal && !op.getMask() &&
+            (s_hw->getKind() == HW_KIND_DCU || s_hw->getKind() == HW_KIND_NVIDIA)) {
+          Value root = destination;
+          unsigned unitAxis = 0;
+          while (true) {
+            if (auto view = root.getDefiningOp<weft::BufferViewOp>()) {
+              unitAxis += view.getSourceType().getRank() - view.getViewType().getRank();
+              root = view.getSource();
+            } else if (auto tr = root.getDefiningOp<memref::TransposeOp>()) {
+              unitAxis = cast<AffineDimExpr>(
+                  tr.getPermutation().getResult(unitAxis)).getPosition();
+              root = tr.getIn();
+            } else {
+              break;
+            }
           }
-          if (stageBytes <= budget) {
-            stageGlobalStore = true;
-            stagePaddedCols = paddedCols;
-            stageVecWidth = vecWidth;
-            stageThreads = threads;
+          auto rootTy = cast<MemRefType>(root.getType());
+          SmallVector<int64_t> rootStrides;
+          int64_t rootOffset = 0;
+          bool validRoot = succeeded(rootTy.getStridesAndOffset(rootStrides, rootOffset)) &&
+                           unitAxis < rootStrides.size() && rootStrides[unitAxis] == 1;
+          int64_t packetsPerCol = copyShape[0] / vecWidth;
+          int64_t totalPackets = copyShape[1] * packetsPerCol;
+          if (validRoot && copyShape[0] % vecWidth == 0 &&
+              totalPackets >= threads && totalPackets % threads == 0) {
+            int64_t pad = ((copyShape[0] * elemBytes) % 128 == 0) ? vecWidth : 0;
+            int64_t paddedRows = copyShape[0] + pad;
+            int64_t stageBytes = copyShape[1] * paddedRows * elemBytes;
+            if (stageBytes > budget && pad > 0) {
+              paddedRows = copyShape[0];
+              stageBytes = copyShape[1] * paddedRows * elemBytes;
+            }
+            if (stageBytes <= budget) {
+              stageGlobalStore = true;
+              stageColMajor = true;
+              stageUnitAxis = unitAxis;
+              stagePaddedMinor = paddedRows;
+              stageVecWidth = vecWidth;
+              stageThreads = threads;
+            }
+          }
+        } else if (s_hw->getKind() == HW_KIND_NVIDIA && !inLoop &&
+                   cast<MemRefType>(getViewBuffer(destination).getType()).isLastDimUnitStride()) {
+          int64_t warpRowBytes = info->get_warp_widths()[1] * elemBytes;
+          int64_t totalPackets = (copyShape[0] * copyShape[1]) / vecWidth;
+          if (warpRowBytes < 128 && copyShape[1] % vecWidth == 0 &&
+              totalPackets >= threads && totalPackets % threads == 0) {
+            int64_t pad = ((copyShape[1] * elemBytes) % 128 == 0) ? vecWidth : 0;
+            int64_t paddedCols = copyShape[1] + pad;
+            int64_t stageBytes = copyShape[0] * paddedCols * elemBytes;
+            if (stageBytes > budget && pad > 0) {
+              paddedCols = copyShape[1];
+              stageBytes = copyShape[0] * paddedCols * elemBytes;
+            }
+            if (stageBytes <= budget) {
+              stageGlobalStore = true;
+              stagePaddedMinor = paddedCols;
+              stageVecWidth = vecWidth;
+              stageThreads = threads;
+            }
           }
         }
       }
@@ -4003,38 +4306,58 @@ public:
     if (stageGlobalStore) {
       auto elemTy = dstTy.getElementType();
       int64_t elemBytes = elemTy.getIntOrFloatBitWidth() / 8;
-      auto scratchType = MemRefType::get({copyShape[0], stagePaddedCols}, elemTy,
+      SmallVector<int64_t, 2> scratchShape = stageColMajor
+          ? SmallVector<int64_t, 2>{copyShape[1], stagePaddedMinor}
+          : SmallVector<int64_t, 2>{copyShape[0], stagePaddedMinor};
+      auto scratchType = MemRefType::get(scratchShape, elemTy,
           AffineMap{}, rewriter.getI64IntegerAttr(int(weftMs::Shared)));
       auto scratch = rewriter.create<memref::AllocOp>(
           loc, scratchType, rewriter.getI64IntegerAttr(16));
       markTiled(scratch, rewriter);
       scratch->setAttr("weft.output_stage", rewriter.getUnitAttr());
-      block = fromThreadTile(*converted, scratchType, *info, rewriter, loc);
-      writeBackBlockTile(block, scratch, *info, rewriter, loc);
+      auto logicalBlockType = stageColMajor
+          ? MemRefType::get(copyShape, elemTy, AffineMap{},
+                            rewriter.getI64IntegerAttr(int(weftMs::Shared)))
+          : scratchType;
+      block = fromThreadTile(*converted, logicalBlockType, *info, rewriter, loc);
+      writeBackBlockTile(block, scratch, *info, rewriter, loc,
+                         /*transposeDst=*/stageColMajor);
 
       auto scopeOrErr = enterMaskedScope();
       if (failed(scopeOrErr))
         return failure();
       MaskedIOScopeOp scope = *scopeOrErr;
 
-      int64_t packetsPerRow = copyShape[1] / stageVecWidth;
-      int64_t totalPackets = copyShape[0] * packetsPerRow;
+      int64_t outerExtent = stageColMajor ? copyShape[1] : copyShape[0];
+      int64_t innerExtent = stageColMajor ? copyShape[0] : copyShape[1];
+      int64_t packetsPerLine = innerExtent / stageVecWidth;
+      int64_t totalPackets = outerExtent * packetsPerLine;
       int64_t rounds = totalPackets / stageThreads;
       Value tid = findThreadIdxOp(op, rewriter);
       int64_t originAlign = tileOriginAlignment(destination).guaranteed;
-      Value rootVal = getViewBuffer(destination);
-      auto rootTy = cast<MemRefType>(rootVal.getType());
-      SmallVector<int64_t> rootStrides;
-      int64_t rootOffset = 0;
-      int64_t rowAlign = elemBytes;
-      if (succeeded(rootTy.getStridesAndOffset(rootStrides, rootOffset)) &&
-          rootStrides.size() >= 2) {
-        int64_t rowStride = rootStrides[rootStrides.size() - 2];
-        if (!ShapedType::isDynamic(rowStride) && rowStride > 0)
-          rowAlign = std::gcd<int64_t>(16, rowStride * elemBytes);
+      int64_t lineAlign = elemBytes;
+      if (stageColMajor) {
+        auto copyStrides = getGlobalCopyStrides(destination);
+        int64_t colStride = copyStrides ? (*copyStrides)[1] : ShapedType::kDynamic;
+        if (!ShapedType::isDynamic(colStride) && colStride > 0)
+          lineAlign = std::gcd<int64_t>(16, colStride * elemBytes);
+        else if (int64_t dynAlign = staticDynamicStrideAlignment(destination);
+                 dynAlign >= elemBytes)
+          lineAlign = std::gcd<int64_t>(16, dynAlign);
+      } else {
+        Value rootVal = getViewBuffer(destination);
+        auto rootTy = cast<MemRefType>(rootVal.getType());
+        SmallVector<int64_t> rootStrides;
+        int64_t rootOffset = 0;
+        if (succeeded(rootTy.getStridesAndOffset(rootStrides, rootOffset)) &&
+            rootStrides.size() >= 2) {
+          int64_t rowStride = rootStrides[rootStrides.size() - 2];
+          if (!ShapedType::isDynamic(rowStride) && rowStride > 0)
+            lineAlign = std::gcd<int64_t>(16, rowStride * elemBytes);
+        }
       }
       int64_t provenAlign = std::gcd<int64_t>(
-          originAlign, std::gcd<int64_t>(rowAlign, stageVecWidth * elemBytes));
+          originAlign, std::gcd<int64_t>(lineAlign, stageVecWidth * elemBytes));
       auto vecTy = VectorType::get({stageVecWidth}, elemTy);
       auto loop = rewriter.create<affine::AffineForOp>(loc, 0, rounds, 1);
       markTiled(loop, rewriter);
@@ -4046,22 +4369,55 @@ public:
         auto d0 = rewriter.getAffineDimExpr(0);
         auto d1 = rewriter.getAffineDimExpr(1);
         AffineExpr pkt = d0 * stageThreads + d1;
-        Value row = composeAccessIndex(rewriter, loc,
-            AffineMap::get(2, 0, pkt.floorDiv(packetsPerRow), rewriter.getContext()),
+        Value outerIdx = composeAccessIndex(rewriter, loc,
+            AffineMap::get(2, 0, pkt.floorDiv(packetsPerLine), rewriter.getContext()),
             {r, tid});
-        Value col = composeAccessIndex(rewriter, loc,
-            AffineMap::get(2, 0, (pkt % packetsPerRow) * stageVecWidth, rewriter.getContext()),
+        Value innerIdx = composeAccessIndex(rewriter, loc,
+            AffineMap::get(2, 0, (pkt % packetsPerLine) * stageVecWidth, rewriter.getContext()),
             {r, tid});
-        auto vload = rewriter.create<vector::LoadOp>(loc, vecTy, scratch, ValueRange{row, col});
+        auto vload = rewriter.create<vector::LoadOp>(
+            loc, vecTy, scratch, ValueRange{outerIdx, innerIdx});
         vload->setAttr("weft.alignment", rewriter.getI64IntegerAttr(16));
         markTiled(vload, rewriter);
-        auto vstore = rewriter.create<vector::StoreOp>(loc, vload.getResult(), destination, ValueRange{row, col});
-        if (provenAlign > elemBytes)
+        if (stageColMajor) {
+          SmallVector<Value> resolvedIndices{innerIdx, outerIdx};
+          Value root = destination;
+          resolveViewAccess(rewriter, loc, root, resolvedIndices);
+          auto resolvedRootTy = cast<MemRefType>(root.getType());
+          SmallVector<OpFoldResult> subOffsets(resolvedIndices.begin(),
+                                               resolvedIndices.end());
+          SmallVector<OpFoldResult> subSizes(resolvedRootTy.getRank(),
+                                             rewriter.getIndexAttr(1));
+          subSizes[stageUnitAxis] = rewriter.getIndexAttr(stageVecWidth);
+          SmallVector<OpFoldResult> subStrides(resolvedRootTy.getRank(),
+                                               rewriter.getIndexAttr(1));
+          auto subviewType = MemRefType::get(
+              {stageVecWidth}, elemTy,
+              StridedLayoutAttr::get(rewriter.getContext(),
+                                     ShapedType::kDynamic, {1}),
+              resolvedRootTy.getMemorySpace());
+          Value slice = rewriter.create<memref::SubViewOp>(
+              loc, subviewType, root, subOffsets, subSizes, subStrides);
+          markTiled(slice.getDefiningOp(), rewriter);
+          Value zero = createIndexConstant(rewriter, loc, 0);
+          auto vstore = rewriter.create<vector::StoreOp>(
+              loc, vload.getResult(), slice, ValueRange{zero});
           vstore->setAttr("weft.alignment", rewriter.getI64IntegerAttr(provenAlign));
-        markTiled(vstore, rewriter);
+          markTiled(vstore, rewriter);
+        } else {
+          auto vstore = rewriter.create<vector::StoreOp>(
+              loc, vload.getResult(), destination, ValueRange{outerIdx, innerIdx});
+          if (provenAlign > elemBytes)
+            vstore->setAttr("weft.alignment", rewriter.getI64IntegerAttr(provenAlign));
+          markTiled(vstore, rewriter);
+        }
       }
       if (scope)
         rewriter.setInsertionPointAfter(scope);
+      if (stageColMajor) {
+        auto barrier = rewriter.create<gpu::BarrierOp>(loc);
+        markTiled(barrier, rewriter);
+      }
     } else {
       block = fromThreadTile(*converted, destination.getType(), *info, rewriter, loc);
       writeBackBlockTile(block, destination, *info, rewriter, loc);
@@ -4207,6 +4563,11 @@ static Value lowerFragmentLayout(Operation *op, OpBuilder &rewriter, Value sourc
     ShapedType blockTy, VectorType toTy, LowerInfo fromInfo, LowerInfo toInfo,
     DictionaryAttr plan) {
     auto loc = op->getLoc();
+    if (auto splat = getStaticSplatValue(source);
+        splat && splat->getType() == toTy.getElementType()) {
+      return rewriter.create<arith::ConstantOp>(
+          loc, toTy, DenseElementsAttr::get(toTy, *splat));
+    }
     // Do not trust a stale or hand-written plan without checking the complete
     // source/target mapping. Unsupported conversions keep the shared path.
     if (plan) {
@@ -4301,6 +4662,14 @@ public:
       return failure();
     auto blockTy = cast<ShapedType>(op.getMemref().getType());
     auto loc = op.getLoc();
+    if (auto splat = getStaticSplatValue(adaptor.getMemref());
+        splat && splat->getType() == toTy->getElementType()) {
+      Value constant = rewriter.create<arith::ConstantOp>(
+          loc, *toTy, DenseElementsAttr::get(*toTy, *splat));
+      rewriter.replaceOp(op, fromThreadTile(constant, op->getResult(0).getType(),
+                                            toInfo, rewriter, loc));
+      return success();
+    }
     Value source = toThreadTile(adaptor.getMemref(), *fromTy, fromInfo, rewriter, loc);
     // Layout descriptors are not canonical: changing the order of a singleton
     // register axis, for example, changes no element's owner or register index.
@@ -5114,6 +5483,7 @@ public:
     }
     // useShuffle：WMMA C 的布局转换用 wave shuffle。method 是 wmma-layout 选项（auto/shared/shuffle/b-permute）。
     bool useShuffle = method == "auto" ? bool(wmmaShuffle) : true;
+    splitMultiUseZeroOps(kernel);
     // An explicit method overrides any earlier planner request. Legacy auto
     // preserves wmma-shuffle=false and separately planned contiguous outputs.
     if (method != "auto")
@@ -5259,6 +5629,7 @@ public:
       selectGemmAInputLayoutMethod(kernel, method);
       planWmmaLayoutConversions(kernel, /*contiguousOutputs=*/true);
     }
+    splitMultiUseZeroOps(kernel);
     auto *hw = GetActiveHWSpecification(&getContext());
     auto *layouts = LowerInfoAnalysis::run(kernel, hw->getKind(), hw->getVersion());
     if (!layouts) return signalPassFailure();
@@ -5741,6 +6112,23 @@ public:
         }
         return rewriter.notifyMatchFailure(op, "incompatible thread storage");
       }
+      if (auto splat = getStaticSplatValue(from.getThreadTile());
+          splat && splat->getType() == thread.getElementType()) {
+        auto vectorType = VectorType::get(thread.getShape(), thread.getElementType());
+        Value constant = rewriter.create<arith::ConstantOp>(
+            loc, vectorType, DenseElementsAttr::get(vectorType, *splat));
+        if (memref) {
+          Value storage = rewriter.create<memref::AllocaOp>(loc, memref);
+          if (!isFullyOverwritten(op, memref)) {
+            SmallVector<Value> zeros(thread.getRank(), createIndexConstant(rewriter, loc, 0));
+            rewriter.create<vector::StoreOp>(loc, constant, storage, zeros);
+          }
+          rewriter.replaceOp(op, storage);
+        } else {
+          rewriter.replaceOp(op, constant);
+        }
+        return success();
+      }
       auto info = findLowerInfoForValue(source, op);
       if (!info || !isa<VectorType>(thread))
         return rewriter.notifyMatchFailure(op, "unsupported thread layout transition");
@@ -5889,10 +6277,27 @@ public:
       sizes.push_back(b.getIndexAttr(dim < 0 ? 1 : type.getDimSize(dim)));
       strides.push_back(b.getIndexAttr(1));
     }
-    auto resultType = memref::SubViewOp::inferRankReducedResultType(
-        type.getShape(), sourceType, offsets, sizes, strides);
-    return b.create<memref::SubViewOp>(loc, cast<MemRefType>(resultType),
-                                      source, offsets, sizes, strides);
+    MemRefType resultType;
+    SmallVector<int64_t> srcStrides;
+    int64_t srcOffset = 0;
+    if (succeeded(sourceType.getStridesAndOffset(srcStrides, srcOffset))) {
+      int64_t leading = sourceType.getRank() - type.getRank();
+      SmallVector<int64_t> viewStrides(srcStrides.begin() + leading,
+                                       srcStrides.end());
+      int64_t subviewOffset = sourceType.getRank() == 0
+          ? srcOffset
+          : ShapedType::kDynamic;
+      auto layout = StridedLayoutAttr::get(b.getContext(), subviewOffset,
+                                           viewStrides);
+      resultType = MemRefType::get(type.getShape(), sourceType.getElementType(),
+                                   layout, sourceType.getMemorySpace());
+    } else {
+      resultType = cast<MemRefType>(
+          memref::SubViewOp::inferRankReducedResultType(
+              type.getShape(), sourceType, offsets, sizes, strides));
+    }
+    return b.create<memref::SubViewOp>(loc, resultType, source, offsets, sizes,
+                                       strides);
   }
   // 声明本 pass 会创建的 dialect，让 pass 管理器提前加载相应 IR 定义。
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -6010,14 +6415,13 @@ public:
     auto to = dyn_cast<ToThreadTileOp>(op);
     if (!load && !to) return failure();
     if (to) {
-      Attribute attr;
-      if (matchPattern(to.getBlockTile(), m_Constant(&attr)))
-        if (auto dense = dyn_cast<DenseElementsAttr>(attr); dense && dense.isSplat())
-          if (auto type = dyn_cast<VectorType>(to.getType())) {
-            b.replaceOpWithNewOp<arith::ConstantOp>(to, type,
-                DenseElementsAttr::get(type, dense.getSplatValue<Attribute>()));
-            return success();
-          }
+      if (auto type = dyn_cast<VectorType>(to.getType()))
+        if (auto splat = getStaticSplatValue(to.getBlockTile());
+            splat && splat->getType() == type.getElementType()) {
+          b.replaceOpWithNewOp<arith::ConstantOp>(
+              to, type, DenseElementsAttr::get(type, *splat));
+          return success();
+        }
     }
     Value source = load ? load.getSource() : to.getBlockTile();
     auto tile = dyn_cast<VectorType>(load ? load.getTileType() : to.getResult().getType());

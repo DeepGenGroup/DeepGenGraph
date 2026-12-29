@@ -46,6 +46,12 @@ def LowerWeftSchedBarrier: Pass<"weft-lower-sched-barrier", "::mlir::ModuleOp"> 
   let dependentDialects = ["mlir::weft::WeftDialect", "mlir::LLVM::LLVMDialect"];
 }
 
+def LowerWeftPhiloxRand4x: Pass<"weft-lower-philox-rand4x", "::mlir::ModuleOp"> {
+  let summary = "Lower weft.philox_rand4x to calls to a single noinline Philox4x32-10 helper";
+  let constructor = "mlir::weft::createLowerWeftPhiloxRand4xPass()";
+  let dependentDialects = ["mlir::weft::WeftDialect", "mlir::LLVM::LLVMDialect"];
+}
+
 def FuseFragmentAccumulator: Pass<"fuse-fragment-accumulator", "func::FuncOp"> {
   let summary = "Fuse a full-tile add into independent MMA fragment updates";
   let constructor = "mlir::weft::createFuseFragmentAccumulatorPass()";

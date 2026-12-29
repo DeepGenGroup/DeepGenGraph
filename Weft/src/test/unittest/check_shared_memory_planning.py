@@ -149,6 +149,109 @@ def main():
             assert 'plan invalidated' in failure.stderr
         print('PASS planned 8B DMA emits operations and rejects stale plans without fallback')
 
+        # A synchronous copy with a dynamic outer pitch still has a known
+        # unit-stride axis and must remain eligible for shared-memory planning.
+        sync_dynamic = packing.gemm(32, 64, 32, 64).replace(
+            '%global: memref<32x64xf16, 1>',
+            '%root: memref<?x64xf16, strided<[?, 1]>, 1>').replace(
+            '  weft.copy %global to %b', '''  %global = weft.buffer_view %root[0, 0], ranges = [32, 64]
+    : memref<?x64xf16, strided<[?, 1]>, 1> -> memref<32x64xf16, 1>
+  weft.copy %global to %b''')
+        sync_report = run(sync_dynamic, analyze).stderr
+        assert 'complete=1' in sync_report and ' selected' in sync_report, sync_report
+
+        # A kernel_signature with a statically 16B-aligned dynamic outer stride
+        # enables static dynamic_stride_alignment, async DMA, shared planning,
+        # and collective GEMM matrix reads without loop versioning.
+        sig_dynamic = sync_dynamic.replace(
+            '%root: memref<?x64xf16, strided<[?, 1]>, 1>',
+            '%root: memref<?x64xf16, strided<[?, 1]>, 1> {weft.base_alignment = 16 : i64}, %heads: index').replace(
+            'attributes {thread_num = 64 : i32}',
+            'attributes {thread_num = 64 : i32, weft.kernel_signature = ['
+            '{name = "a", shape = [32, 32], strides = [32, 1]}, '
+            '{name = "root", shape = [32, 64], strides = [{op = "*", operands = [{op = "*", operands = [3, {argument = 2 : i64}]}, 64]}, 1]}, '
+            '{name = "heads"}]}')
+        promoted = work/'sig-promoted.mlir'
+        run(sig_dynamic, ['--weft-specialize-block-io', '--weft-promote-gm-to-shm-async',
+                          '--weft-promote-gemm-matrix-loads=wmma-layout=b-permute'], promoted)
+        promoted_text = promoted.read_text()
+        assert 'weft.async_copy_gm_to_shm' in promoted_text, promoted_text
+        assert 'weft.dynamic_stride_alignment = 16 : i64' in promoted_text, promoted_text
+        assert 'weft.guard_source_alignment' not in promoted_text, promoted_text
+        assert 'weft.read_matrix_from_shm' in promoted_text, promoted_text
+        sig_report = run(promoted_text, ['--convert-weftbase-to-fragment=shared-memory-planning=analyze wmma-layout=b-permute']).stderr
+        assert 'bytes=16 threads=64 rounds=4 exportable=1' in sig_report and ' selected' in sig_report, sig_report
+        print('PASS sync dynamic-stride planning and static kernel_signature stride-alignment proof')
+
+        # BufferViewOp preserves trailing strides on non-identity views and
+        # rejects mismatched non-identity strides while accepting legacy views.
+        bad_view = """func.func @bad_view(%src: memref<?x?x64x72xf16, strided<[?, 64, 1, ?]>, 1>, %b: index, %h: index) {
+          %c0 = arith.constant 0 : index
+          %v = weft.buffer_view %src[%b, %h, %c0, %c0], ranges = [64, 64]
+              : memref<?x?x64x72xf16, strided<[?, 64, 1, ?]>, 1> -> memref<64x64xf16, strided<[64, 1], offset: ?>, 1>
+          return
+        }"""
+        bad_res = run(bad_view, [], ok=False)
+        assert 'must match source trailing stride' in bad_res.stderr, bad_res.stderr
+
+        # materializeAsyncView preserves trailing strides (e.g. [72, 1]) on
+        # rank-reduced size-1 slices instead of dropping the trailing size-1 dim.
+        size1_async = """func.func @size1_async(
+            %src: memref<?x?x1x72xf32, 1> {weft.base_alignment = 16 : i64},
+            %b: index, %h: index) attributes {thread_num = 64 : i32} {
+          %c0 = arith.constant 0 : index
+          %v = weft.buffer_view %src[%b, %h, %c0, %c0], ranges = [1, 64]
+              : memref<?x?x1x72xf32, 1> -> memref<1x64xf32, strided<[72, 1], offset: ?>, 1>
+          %dst = memref.alloc() alignment = 16 : memref<1x64xf32, 3>
+          %t = weft.async_copy_gm_to_shm %v to %dst {alignment = 16 : i64}
+              : memref<1x64xf32, strided<[72, 1], offset: ?>, 1>, memref<1x64xf32, 3> -> !weft.async_task
+          weft.wait_buffer_ready %t : !weft.async_task
+          return
+        }"""
+        mat_out = work / 'size1-async.mlir'
+        run(size1_async, ['--finalize-thread-tiling'], mat_out)
+        mat_text = mat_out.read_text()
+        assert 'strided<[72, 1], offset: ?>' in mat_text, mat_text
+        assert 'strided<[?, 1], offset: ?>' not in mat_text, mat_text
+
+        # Column-major global store inside a loop on DCU stages through
+        # transposed padded LDS (64x72) and emits 16B coalesced 1D vector.store.
+        col_store = """#map3 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+func.func @col_major_store(
+    %a: memref<64x16xf16, 3>,
+    %b: memref<16x64xf16, 3>,
+    %out: memref<?x?x64x72xf16, strided<[?, 64, 1, ?]>, 1> {weft.base_alignment = 16 : i64},
+    %batch: index, %heads: index)
+    attributes {thread_num = 256 : i32,
+                weft.kernel_signature = [
+                  {name = "a", shape = [64, 16], strides = [16, 1]},
+                  {name = "b", shape = [16, 64], strides = [64, 1]},
+                  {name = "out", shape = [{argument = 3 : i64}, {argument = 4 : i64}, 64, 72],
+                   strides = [{op = "*", operands = [{op = "*", operands = [216, {argument = 4 : i64}]}, 64]},
+                              64, 1,
+                              {op = "*", operands = [{op = "*", operands = [3, {argument = 4 : i64}]}, 64]}]},
+                  {name = "batch"}, {name = "heads"}]} {
+  %c0 = arith.constant 0 : index
+  %h = gpu.block_id y
+  %zero = weft.zero : memref<64x64xf32>
+  affine.for %bi = 0 to 2 {
+    %acc = weft.gemm(%a, %b, %zero) {transA = false, transB = false}
+        : memref<64x16xf16, 3>, memref<16x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+    %cast = weft.cast %acc : memref<64x64xf32> -> memref<64x64xf16, 3>
+    weft.copy %cast to %out at (%bi, %h, %c0, %c0) [#map3]
+        : memref<64x64xf16, 3>, memref<?x?x64x72xf16, strided<[?, 64, 1, ?]>, 1>
+  }
+  return
+}"""
+        staged_file = work / 'col-major-staged.mlir'
+        run(col_store, ['--convert-weftbase-to-thread', '--finalize-thread-tiling'], staged_file)
+        staged_text = staged_file.read_text()
+        assert 'memref<64x72xf16, 3>' in staged_text, staged_text
+        assert 'memref.subview' in staged_text, staged_text
+        assert 'memref<8xf16, strided<[1], offset: ?>, 1>' in staged_text, staged_text
+        assert 'vector.store' in staged_text and 'weft.alignment = 16 : i64' in staged_text, staged_text
+        print('PASS strided BufferViewOp, materializeAsyncView trailing strides, and DCU column-major staged global store')
+
 
 if __name__ == '__main__':
     main()

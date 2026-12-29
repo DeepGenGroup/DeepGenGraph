@@ -1740,8 +1740,12 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
   }
   // Preserve fragment scheduling opportunities, then hoist invariant storage
   // and address calculations after physical storage planning and unrolling.
+  // Use generic LICM instead of AffineLICM: upstream AffineLICM checks only
+  // direct operands of region-bearing ops (such as scf.if) and can hoist an
+  // scf.if with a loop-invariant condition out of an affine.for even when its
+  // nested region captures the outer loop IV.
   passes.addNestedPass<func::FuncOp>(mlir::bufferization::createBufferLoopHoistingPass());
-  passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopInvariantCodeMotionPass());
+  passes.addNestedPass<func::FuncOp>(mlir::createLoopInvariantCodeMotionPass());
   passes.addNestedPass<func::FuncOp>(mlir::affine::createAffineLoopNormalizePass(true));
   passes.addPass(mlir::weft::createVectorSafeCanonicalizerPass());
   passes.addPass(mlir::createCSEPass());

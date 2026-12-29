@@ -876,50 +876,32 @@ class Compiler:
         return None
 
     def dropout_scale(self, seed, offset, p, inv_keep):
-        """Philox4x32-10 with the 32-bit seed/counter convention of tl.rand."""
+        """Philox4x32-10 dropout scale backed by weft.philox_rand4x (4-way counter)."""
         seed, offset = self.as_value(seed, ty.index), self.as_value(offset, ty.index)
         p, inv_keep = self.as_value(p, ty.f32), self.as_value(inv_keep, ty.f32)
         b = self.builder
         i32 = ty.i32
-
-        def word(value):
-            return b.operation(f"arith.constant {value} : i32", (i32,))
-
-        def binary(op, x, y):
-            return b.operation(f"arith.{op} {x}, {y} : i32", (i32,))
-
         zero, one = self.constant(0., ty.f32), self.constant(1., ty.f32)
         active = b.operation(f"arith.cmpf ogt, {p}, {zero} : f32", (ty.i1,))
-        counter = b.operation(f"arith.index_cast {offset} : index to i32", (i32,))
-        key = b.operation(f"arith.index_cast {seed} : index to i32", (i32,))
-        # Keep the round loop compact when the mask is cloned into fragments.
-        lo, hi, step = (self.constant(n, ty.index) for n in (0, 10, 1))
-        hi = b.operation(f"arith.select {active}, {hi}, {lo} : index", (ty.index,))
-        z = word(0)
-        ma, mb = word(0xD2511F53), word(0xCD9E8D57)
-        ka, kb = word(0x9E3779B9), word(0xBB67AE85)
-        state = [b.fresh() for _ in range(6)]
-        initial = (counter, z, z, z, key, z)
-        args = ", ".join(f"{v} = {x}" for v, x in zip(state, initial))
-        types = ", ".join(["i32"] * 6)
-        result = b.fresh()
-        b.line(f"{result}:6 = scf.for {b.fresh()} = {lo} to {hi} step {step} "
-               f"iter_args({args}) -> ({types}) {{")
-        x, y, u, v, k0, k1 = state
-        al, ah = b.operation(f"arith.mului_extended {x}, {ma} : i32", (i32, i32))
-        bl, bh = b.operation(f"arith.mului_extended {u}, {mb} : i32", (i32, i32))
-        new_x = binary("xori", binary("xori", bh, y), k0)
-        new_u = binary("xori", binary("xori", ah, v), k1)
-        next_a, next_b = binary("addi", k0, ka), binary("addi", k1, kb)
-        b.line(f"scf.yield {new_x}, {bl}, {new_u}, {al}, {next_a}, {next_b} : {types}")
-        b.line("}")
-        sign = binary("shrsi", f"{result}#0", word(31))
-        magnitude = binary("xori", f"{result}#0", sign)
-        f = b.operation(f"arith.sitofp {magnitude} : i32 to f32", (ty.f32,))
-        uniform = self.binary("mul", f, 4.6566127342e-10)
+        result = Value(b.fresh(), ty.f32)
+        b.line(f"{result} = scf.if {active} -> (f32) {{")
+        off_i32 = b.operation(f"arith.index_cast {offset} : index to i32", (i32,))
+        seed_i32 = b.operation(f"arith.index_cast {seed} : index to i32", (i32,))
+        c2 = b.operation("arith.constant 2 : i32", (i32,))
+        c3 = b.operation("arith.constant 3 : i32", (i32,))
+        counter = b.operation(f"arith.shrui {off_i32}, {c2} : i32", (i32,))
+        lane_i32 = b.operation(f"arith.andi {off_i32}, {c3} : i32", (i32,))
+        lane = b.operation(f"arith.index_cast {lane_i32} : i32 to index", (ty.index,))
+        rand4 = b.fresh()
+        b.line(f"{rand4} = weft.philox_rand4x {seed_i32}, {counter} : vector<4xf32>")
+        uniform = b.operation(f"vector.extract {rand4}[{lane}] : f32 from vector<4xf32>", (ty.f32,))
         keep = b.operation(f"arith.cmpf ogt, {uniform}, {p} : f32", (ty.i1,))
-        value = b.operation(f"arith.select {keep}, {inv_keep}, {zero} : f32", (ty.f32,))
-        return b.operation(f"arith.select {active}, {value}, {one} : f32", (ty.f32,))
+        scaled = b.operation(f"arith.select {keep}, {inv_keep}, {zero} : f32", (ty.f32,))
+        b.line(f"scf.yield {scaled} : f32")
+        b.line("} else {")
+        b.line(f"scf.yield {one} : f32")
+        b.line("}")
+        return result
 
     def mask(self, a):
         callback = a["body"]

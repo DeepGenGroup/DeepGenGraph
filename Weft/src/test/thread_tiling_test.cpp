@@ -145,6 +145,7 @@ int main(int argc, char **argv) {
   mlir::registerPass([] { return mlir::weft::createIRDeepOptimizePass(); });
   mlir::registerPass([] { return mlir::weft::createLowerWeftAsyncCopyPass(); });
   mlir::registerPass([] { return mlir::weft::createLowerWeftSchedBarrierPass(); });
+  mlir::registerPass([] { return mlir::weft::createLowerWeftPhiloxRand4xPass(); });
   mlir::registerPass([] { return mlir::weft::createLowerGPUShuffleToROCDLPass(); });
   mlir::registerPass([] { return mlir::pipeline::createPipelineSchedulePass(); });
   mlir::registerPass([] { return mlir::pipeline::createPreparePipelinePass(); });

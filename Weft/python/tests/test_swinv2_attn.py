@@ -6,6 +6,7 @@ import json
 import os
 import re
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import Context
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,15 +47,16 @@ class SwinV2Tests(unittest.TestCase):
         pv = [(m, 64, n) for m, n in blocks]
         transposed = [(64, n, m) for m, n in blocks]
         for graph, expected in ((fwd, scores + pv), (bwd, scores * 2 + pv + transposed * 2)):
-            self.assertIn("weft.block_warps = array<i64: 1, 1>", graph)
-            self.assertIn("thread_num = 64", graph)
+            self.assertIn("weft.block_warps = array<i64: 4, 1>", graph)
+            self.assertIn("thread_num = 256", graph)
             operands = re.findall(r"weftgraph.gemm .*?tensor<(\d+)x(\d+)xf16>, tensor<(\d+)x(\d+)xf16>", graph)
             self.assertEqual(len(operands), graph.count("weftgraph.gemm "))
             self.assertCountEqual([(int(m), int(n), int(k)) for m, k, _, n in operands], expected)
             self.assertNotIn("weftgraph.online_softmax ", graph)
             self.assertEqual(graph.count("weftgraph.exp2 "), 4)
             self.assertEqual(graph.count("weftgraph.mask("), 4)
-            self.assertIn("arith.mului_extended", graph)
+            self.assertEqual(graph.count("weft.philox_rand4x "), 4)
+            self.assertNotIn("arith.mului_extended", graph)
             self.assertIn("%LSE:", graph)
             self.assertNotIn("%T:", graph)
             self.assertNotIn("x80xf", graph)
@@ -80,15 +82,21 @@ class SwinV2Tests(unittest.TestCase):
                     self.assertEqual(build["target"]["GPU_ARCH"], "gfx936")
                     ir = path.read_text()
                     self.assertIn(f"amdgpu_kernel void @{kernel.__name__}", ir)
+                    group = re.search(r"!reqd_work_group_size !(\d+)", ir)
+                    self.assertIsNotNone(group)
+                    self.assertIn(f"!{group[1]} = !{{i32 256, i32 1, i32 1}}", ir)
                     self.assertIn("v_mmac_f32_16x16x16_f16", ir)
                     self.assertIn("@llvm.amdgcn.exp2.f32", ir)
+                    self.assertIn("@__weft_philox_rand4x(", ir)
+                    self.assertIn("noinline", ir)
+                    self.assertLessEqual(ir.count("call <4 x float> @__weft_philox_rand4x("), 10)
                     if kernel is swin.KERNELS[0]:
                         self.assertIn("@llvm.amdgcn.rsq.f32", ir)
                         self.assertIn("@llvm.amdgcn.log.f32", ir)
 
     def test_scaled_dk(self):
         # The unscaled dZ peak is ~100000, but dK fits easily after normalization.
-        for row, col in ((0, 0), (71, 71)):
+        for row, col in ((0, 0), (16, 71), (32, 0), (63, 71), (71, 71)):
             with self.subTest(row=row):
                 x = torch.zeros(1, 72, 3, 1, 64, dtype=torch.float16)
                 x[:, :, 0, :, 0] = 4
@@ -113,39 +121,17 @@ class SwinV2Tests(unittest.TestCase):
             swin._check(67, 12, 3, "cpu", drop_p=0.25)
         self.assertEqual([call.args[0] for call in launch.call_args_list], list(swin.KERNELS))
 
-    def test_old_binary_dispatch(self):
-        self.addCleanup(swin._compiled.cache_clear)
-        self.addCleanup(swin._abi.cache_clear)
-        calls = []
-
-        def check_abi(binary, *args):
-            meta = binary.metadata
-            values = dict(zip((arg.name for arg in meta.arguments), args, strict=True))
-            dims = {name: values[name] for name in meta.symbols}
-            calls.append((meta.name, meta.launch_config(**dims)["gridDims"]))
-            if meta.name == "swinv2_fused_bwd":
-                self.assertEqual(values["DR"].shape, (3, 2, 72, 72))
-                self.assertEqual(values["DK"].shape, (33, 2, 72, 64))
-                self.assertEqual(values["OT"].shape, (33, 2, 64, 72))
-            if meta.name == "swinv2_fused_bwd_v2":
-                self.assertEqual(values["DR"].shape, (5, 2, 72, 72))
-                self.assertEqual(values["DK"].shape, (33, 2, 64, 72))
-                self.assertEqual(values["Sum"].shape, (33, 2, 72, 1))
-
-        with TemporaryDirectory() as tmp, patch("weft.CompiledKernel.__call__", check_abi):
-            x = torch.randn(33, 72, 3, 2, 64, dtype=torch.float16, requires_grad=True)
-            args = x, torch.ones(2), torch.zeros(2, 72, 72)
-            for suffix, nx, chunks in (("", 2, 3), ("_v2", 1, 5)):
-                calls.clear()
-                paths = [Path(tmp) / f"{phase}{suffix}.hsaco" for phase in ("fwd", "bwd")]
-                for path in paths:
-                    path.write_bytes(f"swinv2_fused_{path.stem}\0".encode())
-                out = swin.swinv2_fused_qkv_attention(*args, hsaco_paths=paths)
-                torch.autograd.grad(out, x, torch.ones_like(out))
-                self.assertEqual(calls, [(f"swinv2_fused_fwd{suffix}", [nx, 2, 33]),
-                                         (f"swinv2_fused_bwd{suffix}", [nx, 2, chunks])])
-            with self.assertRaisesRegex(ValueError, "versions must match"):
-                swin.swinv2_fused_qkv_attention(*args, hsaco_paths=[Path(tmp) / "fwd.hsaco", paths[1]])
+    def test_fused_forward_outputs(self):
+        qkv = torch.randn(2, 72, 3, 2, 64, dtype=torch.float16, requires_grad=True)
+        out, lse, rq, rk = swin._forward(
+            qkv, torch.ones(2, 1, 1), torch.zeros(2, 72, 72), torch.empty(0, 72, 72),
+            0., torch.zeros(1, dtype=torch.int32), "", "")
+        self.assertEqual(out.shape, (2, 72, 128))
+        self.assertTrue(out.requires_grad)
+        for stat in (lse, rq, rk):
+            self.assertEqual(stat.shape, (2, 2, 72, 1))
+            self.assertEqual(stat.dtype, torch.float32)
+            self.assertFalse(stat.requires_grad)
 
     def test_zero_norm_tail_and_periodic_mask(self):
         # Reuse three masks across all 33 windows and include both tail keys.
@@ -166,15 +152,60 @@ class SwinV2Tests(unittest.TestCase):
         # The deployment runtime may only expose the original Launcher API.
         tensor = Mock(is_cuda=True, device=torch.device("cuda:1"))
         times = {"weft": (1., 2., 3.), "baseline": (2., 4., 6.)}
+        def capture_forward_only(*args):
+            swin._CAPTURE.get().append((Mock(), (tensor,)))
+            return "ok"
+
         with (patch("weft.runtime.Launcher", object),
               patch.object(torch, "randn", return_value=tensor),
               patch.object(torch, "linspace"),
               patch.object(torch.cuda, "device") as device,
-              patch.object(swin, "_validate", return_value="ok"),
+              patch.object(swin, "_validate", side_effect=capture_forward_only),
+              patch.object(swin, "_kernel_medians") as replay,
               patch.object(swin, "_benchmark", return_value=times),
-              redirect_stdout(StringIO())):
+              redirect_stdout(StringIO()) as output):
             self.assertEqual(swin._check(4, 12, 0, "cuda:1", repeat=3), times)
         device.assert_called_once_with(tensor.device)
+        replay.assert_not_called()
+        self.assertIn("kernel-only skipped", output.getvalue())
+
+    def test_gpu_benchmark_captures_backward_in_caller_context(self):
+        tensor = Mock(is_cuda=True, device=torch.device("cuda:1"))
+        binaries = {kernel: Mock() for kernel in swin.KERNELS}
+        captured = []
+
+        def validate(*args):
+            fwd, bwd = swin.KERNELS
+            swin._launch(fwd, tensor)
+            # A GPU autograd worker starts with a separate Python context.
+            if torch.autograd.is_multithreading_enabled():
+                Context().run(swin._launch, bwd, tensor)
+            else:
+                swin._launch(bwd, tensor)
+            return "ok"
+
+        def replay(calls, *args):
+            captured.extend(calls)
+            return (1., 2., 3.)
+
+        def benchmark(*args):
+            self.assertFalse(torch.autograd.is_multithreading_enabled())
+            return {"weft": (1., 2., 3.), "baseline": (2., 4., 6.)}
+
+        with (torch.autograd.set_multithreading_enabled(True),
+              patch.object(torch, "randn", return_value=tensor),
+              patch.object(torch, "linspace"),
+              patch.object(torch.cuda, "device"),
+              patch("weft.runtime.Launcher.reuse_modules"),
+              patch.object(swin, "_compiled", side_effect=lambda k, path: binaries[k]),
+              patch.object(swin, "_validate", side_effect=validate),
+              patch.object(swin, "_kernel_medians", side_effect=replay),
+              patch.object(swin, "_benchmark", side_effect=benchmark),
+              redirect_stdout(StringIO())):
+            swin._check(4, 12, 0, "cuda:1", repeat=3)
+            self.assertTrue(torch.autograd.is_multithreading_enabled())
+        self.assertIsNone(swin._CAPTURE.get())
+        self.assertEqual(captured, [(binaries[k], (tensor,)) for k in swin.KERNELS])
 
     def test_event_medians(self):
         # Fwd and bwd outliers occur on different iterations. The total must
@@ -250,10 +281,10 @@ class SwinV2Tests(unittest.TestCase):
         kernel.launch.side_effect = bind
         with (patch.object(torch.cuda, "current_stream", return_value=stream),
               patch.object(torch, "Event", side_effect=lambda **kwargs: Event())):
-            result = swin._kernel_medians([(kernel, (1,)), (kernel, (3,)), (kernel, (4,))], "cuda:0", 2, 3)
+            result = swin._kernel_medians([(kernel, (1,)), (kernel, (7,))], "cuda:0", 2, 3)
         self.assertEqual(result, (1, 7, 8))
-        self.assertEqual(calls, [1, 3, 4] * 5)
-        self.assertEqual(kernel.launch.call_count, 3)
+        self.assertEqual(calls, [1, 7] * 5)
+        self.assertEqual(kernel.launch.call_count, 2)
         stream.synchronize.assert_called_once()
 
     def test_run_hsaco_dispatch(self):
@@ -261,10 +292,12 @@ class SwinV2Tests(unittest.TestCase):
         # execution only at launch so the test needs neither HIP nor weftc.
         self.addCleanup(swin._compiled.cache_clear)
         calls = []
-        kernels = {k.__name__: k for k in (*swin.KERNELS, *swin.LEGACY_KERNELS)}
+        kernels = {k.__name__: k for k in swin.KERNELS}
+        self.assertEqual(list(kernels), ["swinv2_fused_fwd_v3", "swinv2_fused_bwd_v3"])
         check = swin._check
 
         def simulate_launch(binary, *args):
+            self.assertEqual(binary.metadata.block, (256, 1, 1))
             calls.append((binary.metadata.name, str(binary.hsaco)))
             swin._launch(kernels[binary.metadata.name], *args)
 
@@ -281,11 +314,10 @@ class SwinV2Tests(unittest.TestCase):
             paths = [str(Path(tmp).resolve() / f"{name}.hsaco") for name in kernels]
             for path in paths:
                 Path(path).write_bytes(b"test")
-            fused, legacy = paths[:2], paths[2:]
             with redirect_stdout(StringIO()) as output:
-                swin.run(["--stage", "run", "--device", "1", "--hsaco", *fused,
+                swin.run(["--stage", "run", "--device", "1", "--hsaco", *paths,
                           "--warmup", "1", "--repeat", "2"])
-            self.assertEqual(calls, list(zip(kernels, fused)) * 6 * (1 + 1 + 2))
+            self.assertEqual(calls, list(zip(kernels, paths)) * 6 * (1 + 1 + 2))
             rows = [line for line in output.getvalue().splitlines() if "median |" in line]
             self.assertEqual([line.split()[0] for line in rows], ["fwd", "bwd", "total"] * 6)
             for line in rows:
@@ -293,21 +325,10 @@ class SwinV2Tests(unittest.TestCase):
                     self.assertIn(field, line)
             calls.clear()
             with redirect_stdout(StringIO()):
-                swin.run(["--stage", "run", "--device", "1", "--hsaco", *legacy, "--repeat", "0"])
-            self.assertEqual(calls, [(k.__name__, path) for k, path in zip(swin.LEGACY_KERNELS, legacy)] * 6)
-            # Cross the old 32-window launch boundary for both binary formats.
-            for binaries, entries in ((fused, swin.KERNELS), (legacy, swin.LEGACY_KERNELS)):
-                calls.clear()
-                with self.subTest(binaries=len(binaries)), redirect_stdout(StringIO()):
-                    check(33, 12, 3, "cpu", drop_p=0.25, hsaco_paths=binaries)
-                    self.assertEqual(calls, [(k.__name__, path) for k, path in zip(entries, binaries)])
+                check(33, 12, 3, "cpu", drop_p=0.25, hsaco_paths=paths)
+            self.assertEqual(calls, list(zip(kernels, paths)))
             with patch.object(swin, "_check") as check_named, redirect_stdout(StringIO()):
-                swin.run(["--stage", "run", "--fwd-hsaco", fused[0], "--bwd-hsaco", fused[1]])
-                self.assertEqual(check_named.call_args.kwargs["hsaco_paths"], tuple(fused))
-                check_named.reset_mock()
-                paths = legacy
-                swin.run(["--stage", "run", "--bwd-kv-hsaco", paths[2],
-                          "--fwd-hsaco", paths[0], "--bwd-q-hsaco", paths[1], "--full"])
+                swin.run(["--stage", "run", "--fwd-hsaco", paths[0], "--bwd-hsaco", paths[1], "--full"])
                 self.assertEqual(check_named.call_args_list[0].args[:2], (900, 12))
                 self.assertEqual(check_named.call_args_list[2].args[:2], (225, 24))
                 for call in check_named.call_args_list:
@@ -315,14 +336,17 @@ class SwinV2Tests(unittest.TestCase):
                     self.assertEqual((call.kwargs["warmup"], call.kwargs["repeat"]), (10, 50))
 
     def test_invalid_hsaco_options(self):
+        with self.assertRaisesRegex(ValueError, "requires FWD BWD"):
+            swin._hsaco_paths(["a", "b", "c"])
         for argv, message in (
             (["--repeat", "-1"], "nonnegative"),
             (["--warmup", "-1"], "nonnegative"),
             (["--stage", "run"], "requires --hsaco"),
             (["--stage", "run", "--fwd-hsaco", "a"], "requires --hsaco"),
-            (["--stage", "run", "--hsaco", "a", "b", "c", "--fwd-hsaco", "d"], "use either"),
-            (["--stage", "check", "--hsaco", "a", "b", "c"], "require --stage run"),
-            (["--stage", "run", "--hsacopath", __file__, __file__, __file__ + ".missing"], "swinv2_bwd_kv"),
+            (["--stage", "run", "--hsaco", "a", "b", "--fwd-hsaco", "d"], "use either"),
+            (["--stage", "run", "--hsaco", "a", "b", "c"], "unrecognized arguments"),
+            (["--stage", "check", "--hsaco", "a", "b"], "require --stage run"),
+            (["--stage", "run", "--hsacopath", __file__, __file__ + ".missing"], "swinv2_fused_bwd_v3"),
         ):
             with self.subTest(argv=argv), redirect_stderr(StringIO()) as err:
                 with self.assertRaises(SystemExit) as raised:
@@ -348,7 +372,7 @@ class SwinV2Tests(unittest.TestCase):
     def test_original_triton(self):
         from examples.triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
 
-        for batch, heads, masked, p in ((2, 12, False, 0.), (4, 24, True, 0.), (3, 2, True, 0.25)):
+        for batch, heads, masked in ((2, 12, False), (4, 24, True)):
             with self.subTest(heads=heads, masked=masked):
                 torch.manual_seed(42)
                 x = torch.randn(batch, 72, 3, heads, 64, dtype=torch.float16, requires_grad=True)
@@ -357,10 +381,8 @@ class SwinV2Tests(unittest.TestCase):
                 mask = (torch.rand(2, 72, 72) < 0.25).float() * -100. if masked else None
                 grad = torch.randn(batch, 72, heads * 64, dtype=torch.float16)
                 inputs = (x, scale, bias)
-                torch.manual_seed(123)
-                actual = swin.swinv2_fused_qkv_attention(*inputs, mask, p)
-                torch.manual_seed(123)
-                expected = triton_attn(*inputs, mask, p)
+                actual = swin.swinv2_fused_qkv_attention(*inputs, mask, 0.)
+                expected = triton_attn(*inputs, mask, 0.)
                 torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
                 grads = torch.autograd.grad(actual, inputs, grad)
                 refs = torch.autograd.grad(expected, inputs, grad)

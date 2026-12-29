@@ -133,10 +133,14 @@ struct PromoteGlobalToSharedAsyncPass
       }
       if (alignment > gm.guaranteed)
         issue->setAttr("weft.guard_source_alignment", b.getUnitAttr());
-      // Full-tile specialization proves dynamic row pitches at runtime. Keep
-      // that proof with the transfer even when no loop is software-pipelined.
+      // Full-tile specialization or static kernel_signature proofs supply
+      // dynamic row-pitch alignment. Keep that proof with the transfer even
+      // when no loop is software-pipelined.
       if (Attribute strideAlignment = copy->getAttr("weft.dynamic_stride_alignment"))
         issue->setAttr("weft.dynamic_stride_alignment", strideAlignment);
+      else if (int64_t align = weft::staticDynamicStrideAlignment(copy.getSrc());
+               align >= 4)
+        issue->setAttr("weft.dynamic_stride_alignment", b.getI64IntegerAttr(align));
       if (Attribute group = copy->getAttr(pipeline::staticPipelineAttr))
         issue->setAttr(pipeline::staticPipelineAttr, group);
       auto wait = b.create<weft::WaitBufferReadyOp>(loc, issue.getToken());

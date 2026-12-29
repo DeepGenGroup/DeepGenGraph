@@ -1508,4 +1508,19 @@ def Weft_MaskFragOp : Weft_Op<"mask_frag", [RecursiveMemoryEffects,
   let hasVerifier = 1;
 }
 
+def Weft_PhiloxRand4xOp : Weft_Op<"philox_rand4x", [Pure]> {
+  let summary = "Generate four uniform f32 values in [0, 1) via Philox4x32-10";
+  let description = [{
+    Evaluates 10 rounds of Philox4x32 with key (seed, 0) and counter
+    (counter, 0, 0, 0), converting all four 32-bit output words (x, y, u, v)
+    to uniform f32 values in [0, 1). Lowers to a call to a single internal
+    noinline device helper function so unrolled fragment IR and machine code
+    do not duplicate the 10-round loop.
+  }];
+  let arguments = (ins I32:$seed, I32:$counter);
+  let results = (outs AnyVectorOfNonZeroRank:$result);
+  let assemblyFormat = "$seed `,` $counter attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
 #endif // WEFT_OPS

@@ -502,6 +502,84 @@ bool coversTile(Interval origin, Interval limit, int64_t extent) {
       !llvm::AddOverflow(origin->high, extent - 1, last) && last < limit->low;
 }
 
+bool coveredByGrid(Value origin, Value length, int64_t extent);
+
+bool isNonnegativeIndex(Value v, unsigned depth = 0) {
+  if (!v || !v.getType().isIndex() || depth > 16) return false;
+  CopyBounds bounds;
+  if (auto range = bounds.value(v); range && range->low >= 0) return true;
+  if (isPositiveBufferDim(v)) return true;
+  if (v.getDefiningOp<gpu::BlockIdOp>() || v.getDefiningOp<gpu::ThreadIdOp>())
+    return true;
+  if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+    APInt one;
+    if (matchPattern(sub.getRhs(), m_ConstantInt(&one)) && one == 1) {
+      Value lhs = sub.getLhs();
+      if (isPositiveBufferDim(lhs)) return true;
+      if (auto add = lhs.getDefiningOp<arith::AddIOp>())
+        return isPositiveBufferDim(add.getLhs()) && isPositiveBufferDim(add.getRhs());
+    }
+    return false;
+  }
+  if (auto div = v.getDefiningOp<arith::DivUIOp>()) {
+    APInt c;
+    bool posDivisor = isPositiveBufferDim(div.getRhs()) ||
+                      (matchPattern(div.getRhs(), m_ConstantInt(&c)) && c.isStrictlyPositive());
+    return posDivisor && isNonnegativeIndex(div.getLhs(), depth + 1);
+  }
+  if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
+    // For 0 <= chunk < chunks and size = floor(num / chunks) with num >= 0,
+    // 0 <= chunk * size < num, so the product cannot wrap signed indices.
+    auto checkChunkScale = [&](Value chunk, Value scale) -> bool {
+      auto div = scale.getDefiningOp<arith::DivUIOp>();
+      if (!div) return false;
+      return coveredByGrid(chunk, div.getRhs(), 1) &&
+             isNonnegativeIndex(scale, depth + 1);
+    };
+    return checkChunkScale(mul.getLhs(), mul.getRhs()) ||
+           checkChunkScale(mul.getRhs(), mul.getLhs());
+  }
+  if (auto sel = v.getDefiningOp<arith::SelectOp>())
+    return isNonnegativeIndex(sel.getTrueValue(), depth + 1) &&
+           isNonnegativeIndex(sel.getFalseValue(), depth + 1);
+  if (auto minOp = v.getDefiningOp<arith::MinSIOp>())
+    return isNonnegativeIndex(minOp.getLhs(), depth + 1) &&
+           isNonnegativeIndex(minOp.getRhs(), depth + 1);
+  if (auto minOp = v.getDefiningOp<arith::MinUIOp>())
+    return isNonnegativeIndex(minOp.getLhs(), depth + 1) ||
+           isNonnegativeIndex(minOp.getRhs(), depth + 1);
+  if (auto maxOp = v.getDefiningOp<arith::MaxSIOp>())
+    return isNonnegativeIndex(maxOp.getLhs(), depth + 1) ||
+           isNonnegativeIndex(maxOp.getRhs(), depth + 1);
+  return false;
+}
+
+bool valueBoundedAboveBy(Value v, Value limit, unsigned depth = 0) {
+  if (!v || !limit || depth > 16) return false;
+  if (v == limit) return true;
+  if (auto minOp = v.getDefiningOp<arith::MinSIOp>())
+    return valueBoundedAboveBy(minOp.getLhs(), limit, depth + 1) ||
+           valueBoundedAboveBy(minOp.getRhs(), limit, depth + 1);
+  if (auto minOp = v.getDefiningOp<arith::MinUIOp>())
+    return valueBoundedAboveBy(minOp.getLhs(), limit, depth + 1) ||
+           valueBoundedAboveBy(minOp.getRhs(), limit, depth + 1);
+  if (auto minOp = v.getDefiningOp<affine::AffineMinOp>()) {
+    auto map = minOp.getAffineMap();
+    auto operands = minOp.getMapOperands();
+    for (AffineExpr expr : map.getResults()) {
+      if (auto d = dyn_cast<AffineDimExpr>(expr)) {
+        if (valueBoundedAboveBy(operands[d.getPosition()], limit, depth + 1))
+          return true;
+      } else if (auto s = dyn_cast<AffineSymbolExpr>(expr)) {
+        if (valueBoundedAboveBy(operands[map.getNumDims() + s.getPosition()],
+                                limit, depth + 1))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Every possible lower-bound result must have the loop's zero residue, and
 // at least one result must be proven nonnegative (either a nonnegative
 // constant or an interval-bounded expression such as block_id * SPLIT).
@@ -521,6 +599,13 @@ bool nonnegativeAlignedLower(affine::AffineForOp loop) {
     } else if (auto range = bounds.expression(expr, lowerOperands,
                                               lowerMap.getNumDims());
                range && range->low >= 0) {
+      nonnegative = true;
+    } else if (auto d = dyn_cast<AffineDimExpr>(expr);
+               d && isNonnegativeIndex(lowerOperands[d.getPosition()])) {
+      nonnegative = true;
+    } else if (auto s = dyn_cast<AffineSymbolExpr>(expr);
+               s && isNonnegativeIndex(
+                        lowerOperands[lowerMap.getNumDims() + s.getPosition()])) {
       nonnegative = true;
     }
   }
@@ -697,6 +782,33 @@ bool boundedByLength(Value origin, Value length, int64_t extent) {
     };
     return isLengthMinusOne(umin.getLhs()) || isLengthMinusOne(umin.getRhs());
   }
+  // A loop IV with nonnegative lower bound and upper bound <= min(..., length)
+  // satisfies 0 <= iv < upper <= length on every executing iteration.
+  if (auto loop = affine::getForInductionVarOwner(origin)) {
+    if (loop.getStepAsInt() > 0 && nonnegativeAlignedLower(loop)) {
+      auto upperMap = loop.getUpperBoundMap();
+      auto upperOperands = loop.getUpperBoundOperands();
+      for (AffineExpr expr : upperMap.getResults()) {
+        if (auto d = dyn_cast<AffineDimExpr>(expr)) {
+          if (valueBoundedAboveBy(upperOperands[d.getPosition()], length))
+            return true;
+        } else if (auto s = dyn_cast<AffineSymbolExpr>(expr)) {
+          if (valueBoundedAboveBy(
+                  upperOperands[upperMap.getNumDims() + s.getPosition()],
+                  length))
+            return true;
+        }
+      }
+    }
+  }
+  if (auto loop = scf::getForInductionVarOwner(origin)) {
+    APInt step;
+    if (matchPattern(loop.getStep(), m_ConstantInt(&step)) &&
+        step.isStrictlyPositive() &&
+        isNonnegativeIndex(loop.getLowerBound()) &&
+        valueBoundedAboveBy(loop.getUpperBound(), length))
+      return true;
+  }
   return false;
 }
 
@@ -728,8 +840,10 @@ static int64_t declaredBaseAlignment(Value root) {
 // A symbolic stride such as kvLen * 128 preserves alignment independently
 // of kvLen. Only use products from the actual descriptor's ABI expression.
 static int64_t strideDivisor(Attribute expr) {
-  if (auto c = dyn_cast<IntegerAttr>(expr); c && c.getType().isInteger(64))
-    return std::gcd<int64_t>(16, c.getInt() % 16);
+  if (auto c = dyn_cast<IntegerAttr>(expr); c && c.getType().isInteger(64)) {
+    int64_t v = c.getInt();
+    return v > 0 ? std::gcd<int64_t>(16, v % 16) : 1;
+  }
   auto dict = dyn_cast<DictionaryAttr>(expr);
   if (!dict) return 1;
   auto op = dict.getAs<StringAttr>("op");
@@ -738,7 +852,60 @@ static int64_t strideDivisor(Attribute expr) {
   return std::min<int64_t>(16, strideDivisor(args[0]) * strideDivisor(args[1]));
 }
 
+int64_t staticDynamicStrideAlignment(Value tile) {
+  auto type = dyn_cast<MemRefType>(tile.getType());
+  if (!type || type.getMemorySpaceAsInt() != 1 || type.getRank() != 2)
+    return 0;
+  unsigned bits = type.getElementTypeBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32)
+    return 0;
+  int64_t bytes = bits / 8;
+  std::array<unsigned, 2> axes{0, 1};
+  while (true) {
+    if (auto view = tile.getDefiningOp<BufferViewOp>()) {
+      unsigned leading = view.getSourceType().getRank() - view.getViewType().getRank();
+      for (auto &axis : axes) axis += leading;
+      tile = view.getSource();
+    } else if (auto transpose = tile.getDefiningOp<memref::TransposeOp>()) {
+      for (auto &axis : axes)
+        axis = cast<AffineDimExpr>(transpose.getPermutation().getResult(axis)).getPosition();
+      tile = transpose.getIn();
+    } else {
+      break;
+    }
+  }
+  auto arg = dyn_cast<BlockArgument>(tile);
+  if (!arg) return 0;
+  auto f = dyn_cast<func::FuncOp>(arg.getOwner()->getParentOp());
+  if (!f || arg.getOwner() != &f.front()) return 0;
+  auto root = dyn_cast<MemRefType>(tile.getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (!root || root.getMemorySpaceAsInt() != 1 ||
+      failed(root.getStridesAndOffset(strides, offset)))
+    return 0;
+  if (axes[0] >= strides.size() || axes[1] >= strides.size()) return 0;
+  int64_t s0 = strides[axes[0]], s1 = strides[axes[1]];
+  if (!ShapedType::isDynamic(s0) && !ShapedType::isDynamic(s1)) return 0;
+  if (s0 != 1 && s1 != 1) return 0;
+  auto signature = f->getAttrOfType<ArrayAttr>("weft.kernel_signature");
+  if (!signature || arg.getArgNumber() >= signature.size()) return 0;
+  auto entry = dyn_cast<DictionaryAttr>(signature[arg.getArgNumber()]);
+  auto strideExprs = entry ? entry.getAs<ArrayAttr>("strides") : ArrayAttr{};
+  if (!strideExprs) return 0;
+  int64_t align = 16;
+  for (unsigned axis : axes) {
+    if (!ShapedType::isDynamic(strides[axis])) continue;
+    if (axis >= strideExprs.size()) return 0;
+    int64_t div = strideDivisor(strideExprs[axis]);
+    if (div <= 0) return 0;
+    align = std::gcd<int64_t>(align, bytes * div);
+  }
+  return align >= 4 ? align : 0;
+}
+
 TileAlignment tileOriginAlignment(Value tile) {
+  Value originalTile = tile;
   auto type = cast<MemRefType>(tile.getType());
   unsigned bits = type.getElementTypeBitWidth();
   if (bits != 8 && bits != 16 && bits != 32) return {1, 1};
@@ -760,9 +927,13 @@ TileAlignment tileOriginAlignment(Value tile) {
   // Dynamic strides within the tile require a separate row-pitch proof.
   // Outer dynamic dimensions only affect the guarded origin. Without this
   // distinction even the synchronous arm of a versioned GEMM gets waits.
+  int64_t dynamicPitchAlign = 0;
   if (global && llvm::any_of(ArrayRef<int64_t>(strides).take_back(type.getRank()),
-                             [](int64_t stride) { return ShapedType::isDynamic(stride); }))
-    return {1, 1};
+                             [](int64_t stride) { return ShapedType::isDynamic(stride); })) {
+    dynamicPitchAlign = staticDynamicStrideAlignment(originalTile);
+    if (dynamicPitchAlign < 4)
+      return {1, 1};
+  }
   int64_t alignment = 16;
   int64_t guaranteed = bytes;
   ArrayAttr strideExprs;
@@ -810,6 +981,10 @@ TileAlignment tileOriginAlignment(Value tile) {
         alignment /= 2;
       }
     }
+  }
+  if (dynamicPitchAlign > 0) {
+    alignment = std::gcd(alignment, dynamicPitchAlign);
+    guaranteed = std::gcd(guaranteed, dynamicPitchAlign);
   }
   return {alignment, global ? std::min(alignment, guaranteed) : alignment};
 }
@@ -1675,6 +1850,17 @@ struct SpecializeBlockIOPass
       copy->setAttr("weft.tail_copy", b.getUnitAttr());
       ++split;
     }
+    // Attach statically proven dynamic-stride alignments from kernel_signature
+    // so non-loop and unversioned GM->SHM copies can enter async DMA, shared
+    // memory planning, and matrix-load promotion without runtime loop guards.
+    kernel.walk([&](CopyOp copy) {
+      if (copy->hasAttr("weft.dynamic_stride_alignment")) return;
+      auto dst = dyn_cast<MemRefType>(copy.getDst().getType());
+      if (!dst || dst.getMemorySpaceAsInt() != 3) return;
+      if (int64_t align = staticDynamicStrideAlignment(copy.getSrc()); align >= 4)
+        copy->setAttr("weft.dynamic_stride_alignment",
+                      OpBuilder(copy).getI64IntegerAttr(align));
+    });
     bool bypass = bypassZeroScoreAdd && !mask_add_bypass::isProtected(kernel);
     for (auto mask : scores) {
       // The whole-mask proof needs the original comparison and may erase

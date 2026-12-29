@@ -402,6 +402,8 @@ void LowerInfoMap::conflictResolve() {
     bool isBaselayoutMismatch = llvm::any_of(bufferInfoCandidates, [&](const LowerInfo &candidate) {
       return selectedInfo.logicalTransform != candidate.logicalTransform ||
              selectedInfo.warpIdDivisor != candidate.warpIdDivisor ||
+             selectedInfo.block_layout != candidate.block_layout ||
+             selectedInfo.block_layout_order != candidate.block_layout_order ||
              !isSameLinearLayout(selectedInfo.base_layout, candidate.base_layout);
     });
     
@@ -775,6 +777,17 @@ bool LowerInfoAnalysis::getDirectGemmBlockLayout(
     int64_t expectedWarps = static_cast<int64_t>(thread_num / hw->getWarpsize());
     if (layout[0] * layout[1] == expectedWarps) {
       block_layout = {layout[0], layout[1]};
+      // A short M tail may contain only one MMA row. Replicate that row
+      // across waves, keeping the same N layout for row-wise softmax.
+      // The existing ownership map elects one writer for replicated tiles.
+      if (hw->getKind() == HW_KIND_DCU && layout[1] == 1 && layout[0] > 1) {
+        if (auto gemm = dyn_cast<GemmOp>(anchor)) {
+          auto problem = getGemmProblem(gemm);
+          if (auto *mma = selectGemmInst(problem, hw))
+            if (problem.bm == mma->m)
+              block_layout[0] = 1;
+        }
+      }
       return true;
     }
     // Portable wave64-authored kernels (e.g. block=256, block_warps=(4,1))

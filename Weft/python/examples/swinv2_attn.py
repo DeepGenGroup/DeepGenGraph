@@ -7,13 +7,11 @@ PYTHONPATH=Weft/python python Weft/python/examples/swinv2_attn.py --stage run --
 
 默认前向、反向各发射一次 Weft kernel，覆盖全部窗口。
 编译前向和反向默认使用同目录下的 mha.causal.pipeline.json。
-run 也接受旧版三个二进制文件，按 fwd、bwd_q、bwd_kv 排列，各发射一次。
-新二进制的入口名分别为 swinv2_fused_fwd_v3 和 swinv2_fused_bwd_v3。
+run 按顺序加载 swinv2_fused_fwd_v3 和 swinv2_fused_bwd_v3 两个 HSACO，均需按 256 线程编译。
 默认验证小规模输入，加 --full 验证 High/Core 完整窗口数，--device 指定卡号。
 run 和 compile-run 默认预热 10 轮、测量 50 轮。--repeat 0 只验证正确性。
 输出 Weft 与 PyTorch FP32 的前向、反向、整轮中位耗时（ms）及加速比。
 使用 torch.Event 分开测量整个算子和绑定参数后的 kernel。当前 runtime 在计时期间常驻模块。
-run 自动识别旧版双文件入口，可直接测原 HSACO。使用新分块时需重新生成两个 HSACO。
 check 默认不计时，可显式指定 --repeat 测量 CPU 解释执行时间。
 
 v3 在 gfx936 上使用 64+16 的 Q/KV 分块、联合 softmax 和 LSE。
@@ -32,47 +30,32 @@ import torch
 import weft.language as wl
 from weft import compile_kernel, kernel_global, load_kernel
 from weft.language import _BlockIdx
-from weft.metadata import KernelArgument, KernelMetadata
 
 
 DEFAULT_PIPELINE = Path(__file__).with_name("mha.causal.pipeline.json")
 N, D = 72, 64
 LOG2E = 1.4426950408889634
 B, H, W = wl.dim("batch"), wl.dim("heads"), wl.dim("windows")
-R = wl.dim("drop_rows")
 # 传入的 Q/K/V 和 dQ/dK/dV 均为原始 (B_, N, 3, H, D) 的视图。
-QKV = wl.global_mem((B, H, N, D), wl.f16, strides=(N*3*H*D, D, 3*H*D, 1))
-QKVT = wl.global_mem((B, H, D, N), wl.f16, strides=(N*3*H*D, D, 1, 3*H*D))
-Output = wl.global_mem((B, H, N, D), wl.f16, strides=(N*H*D, D, H*D, 1))
-Scale = wl.global_mem((H, 1, 1), wl.f32)
-Bias = wl.global_mem((H, N, N), wl.f32)
-Mask = wl.global_mem((W, N, N), wl.f32)
-Drop = wl.global_mem((R, N, N), wl.f32)
-Row = wl.global_mem((B, H, N, 1), wl.f32)
-Col = wl.global_mem((B, H, 1, N), wl.f32)
-OutputT = wl.global_mem((B, H, D, N), wl.f16, strides=(N*H*D, D, 1, H*D))
-BiasT = wl.global_mem((H, N, N), wl.f32, strides=(N*N, 1, N))
-CHUNK = 8
-C = wl.cdiv(B, CHUNK)
-ScalePart = wl.global_mem((C, H, N, 1), wl.f32)
-BiasPart = wl.global_mem((C, H, N, N), wl.f32)
-# mode=1 时零步长占位，屏蔽全部访存，直接填充 0 或 1。mode=2 时读取实际输入。
-MS = (wl.dim("mask_mode") - 1) * N * N
-TS = (wl.dim("drop_mode") - 1) * N * N
-BatchMask = wl.global_mem((B, N, N), wl.f32, strides=(MS, N, 1))
-BatchMaskT = wl.global_mem((B, N, N), wl.f32, strides=(MS, 1, N))
-Keep = wl.global_mem((B, H, N, N), wl.f32, strides=(H*TS, TS, N, 1))
-KeepT = wl.global_mem((B, H, N, N), wl.f32, strides=(H*TS, TS, 1, N))
+QKV = wl.global_mem((B, H, N, D), wl.f16, strides=(N*3*H*D, D, 3*H*D, 1), alignment=16)
+QKVT = wl.global_mem((B, H, D, N), wl.f16, strides=(N*3*H*D, D, 1, 3*H*D), alignment=16)
+Output = wl.global_mem((B, H, N, D), wl.f16, strides=(N*H*D, D, H*D, 1), alignment=16)
+Scale = wl.global_mem((H, 1, 1), wl.f32, alignment=16)
+Bias = wl.global_mem((H, N, N), wl.f32, alignment=16)
+Mask = wl.global_mem((W, N, N), wl.f32, alignment=16)
+Row = wl.global_mem((B, H, N, 1), wl.f32, alignment=16)
+Col = wl.global_mem((B, H, 1, N), wl.f32, alignment=16)
+OutputT = wl.global_mem((B, H, D, N), wl.f16, strides=(N*H*D, D, 1, H*D), alignment=16)
 
-
-# v3 使用与 Triton 一致的四个子块。16×16 的最小子块只需一个 wave64。
+# 每个 block 的四个 wave64 沿 M 维分工。主块每个 wave 负责 16 行，
+# 16 行尾块采用复制布局，仅第一个 wave 写回有效行。
 Seed = wl.global_mem((1, 1), wl.i32)
 Chunks = wl.dim("chunks")
-DSPart = wl.global_mem((Chunks, H, 1, 1), wl.f32)
-DRPart = wl.global_mem((Chunks, H, N, N), wl.f32)
+DSPart = wl.global_mem((Chunks, H, 1, 1), wl.f32, alignment=16)
+DRPart = wl.global_mem((Chunks, H, N, N), wl.f32, alignment=16)
 
 
-@kernel_global(grid=(1, H, B), block=(64, 1, 1), block_warps=(1, 1),
+@kernel_global(grid=(1, H, B), block=(256, 1, 1), block_warps=(4, 1),
                pipeline=DEFAULT_PIPELINE, attention_tiles=False,
                outputs=("O", "LSE", "RQ", "RK"))
 def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
@@ -139,7 +122,7 @@ def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
         wl.store(O, wl.cast(parts[0] + parts[1], wl.f16), starts=(b, h, i, 0), mask=qm)
 
 
-@kernel_global(grid=(1, H, Chunks), block=(64, 1, 1), block_warps=(1, 1),
+@kernel_global(grid=(1, H, Chunks), block=(256, 1, 1), block_warps=(4, 1),
                pipeline=DEFAULT_PIPELINE, attention_tiles=False,
                outputs=("DQ", "DK", "DV", "DS", "DR"))
 def swinv2_fused_bwd_v3(
@@ -229,7 +212,7 @@ def swinv2_fused_bwd_v3(
                       wl.reduce(z1 * cosines[1], axis=1, kind="add"))
             ds = ds + wl.reduce(ds_row, axis=0, kind="add")
 
-            # 整个 Q 块共享一个峰值，dQ 和 dK 都在转 FP16 前缩放。
+            # 主块的 4 个 wave 合并行峰值，确保 dQ 和 dK 使用相同的 FP16 缩放。
             row_peak = wl.max(wl.reduce(wl.max(z0, z0 * -1.), axis=1, kind="max"),
                               wl.reduce(wl.max(z1, z1 * -1.), axis=1, kind="max"))
             peak = wl.max(wl.reduce(row_peak, axis=0, kind="max"), 1e-12)
@@ -278,43 +261,22 @@ def swinv2_fused_bwd_v3(
 
 
 KERNELS = (swinv2_fused_fwd_v3, swinv2_fused_bwd_v3)
-swinv2_fused_fwd, swinv2_fused_bwd = KERNELS
 
 
-def _forward_buffers(qkv, old=False):
+def _forward_buffers(qkv):
     batch, _, _, heads, _ = qkv.shape
     out = qkv.new_empty((batch, N, heads * D))
-    stats = qkv.new_empty((batch, heads, N, 1), dtype=torch.float32)
-    total = torch.empty_like(stats) if old else stats.new_empty((0,))
-    return out, stats, total, torch.empty_like(stats), torch.empty_like(stats)
+    lse = qkv.new_empty((batch, heads, N, 1), dtype=torch.float32)
+    return out, lse, torch.empty_like(lse), torch.empty_like(lse)
 
 
-def _v3_args(mask, seed, p):
-    # 未启用 mask 时借用 bias 的第一块作为占位，所有 mask 访存都被屏蔽。
-    return (len(mask) or 1, int(bool(len(mask))), seed.view(1, 1), p, 1. / (1. - p))
+def _mask_args(mask, seed, p):
+    # mask 为空时传入 bias[:1] 占位，has_mask=0 屏蔽所有 mask 访存。
+    return len(mask) or 1, int(bool(len(mask))), seed.view(1, 1), p, 1. / (1. - p)
 
 
 def _num_chunks(batch, heads):
     return min(batch, (768 + heads - 1) // heads)
-
-
-def _mask_inputs(qkv, mask, p, seed):
-    # 空 mask 表示不加偏置。此时借用占位视图，避免发射清零或填 1 的 kernel。
-    batch, _, _, heads, _ = qkv.shape
-    mask_mode = 2 if len(mask) else 1
-    if not len(mask):
-        mask = qkv.new_empty((N, N), dtype=torch.float32).expand(batch, N, N)
-    if not p:
-        keep = mask[0].expand(batch, heads, N, N)
-        return mask, keep, mask_mode, 1
-    return mask, _dropout(qkv, p, seed), mask_mode, 2
-
-
-def _dropout(qkv, p, seed):
-    batch, _, _, heads, _ = qkv.shape
-    rng = torch.Generator(device=qkv.device).manual_seed(seed.item())
-    keep = torch.rand((batch, heads, N, N), device=qkv.device, dtype=torch.float32, generator=rng)
-    return keep.gt_(p).div_(1. - p)
 
 
 def _qkv_views(qkv):
@@ -325,83 +287,53 @@ def _qkv_views(qkv):
 @torch.library.custom_op("weft::swinv2_attn", mutates_args=())
 def _forward(qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, mask: torch.Tensor,
              p: float, seed: torch.Tensor, fwd_hsaco: str, bwd_hsaco: str
-             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, _, _, heads, _ = qkv.shape
-    version = _abi(fwd_hsaco, "fwd")
-    if version != _abi(bwd_hsaco, "bwd"):
-        raise ValueError("forward and backward HSACO versions must match")
-    out, maximum, total, rq, rk = _forward_buffers(qkv, version < 3)
+    out, lse, rq, rk = _forward_buffers(qkv)
     o = out.view(batch, N, heads, D).transpose(1, 2)
     q, k, v = _qkv_views(qkv)
-    if version == 3:
-        _launch(swinv2_fused_fwd_v3, q, k.mT, v, scale, bias, mask if len(mask) else bias[:1],
-                rq, rk.mT, o, maximum, batch, heads, *_v3_args(mask, seed, p), hsaco=fwd_hsaco)
-    else:
-        mask, keep, mask_mode, drop_mode = _mask_inputs(qkv, mask, p, seed)
-        _launch(V1_FWD if version == 1 else V2_FWD, q, k.mT, v, scale, bias, mask, keep,
-                rq, rk.mT, o, maximum, total, batch, heads, mask_mode, drop_mode, hsaco=fwd_hsaco)
-    return out, maximum, total, rq, rk
+    _launch(swinv2_fused_fwd_v3, q, k.mT, v, scale, bias, mask if len(mask) else bias[:1],
+            rq, rk.mT, o, lse, batch, heads, *_mask_args(mask, seed, p), hsaco=fwd_hsaco)
+    return out, lse, rq, rk
 
 
 @_forward.register_fake
 def _forward_fake(qkv, scale, bias, mask, p, seed, fwd_hsaco, bwd_hsaco):
-    return _forward_buffers(qkv, _abi(fwd_hsaco, "fwd") < 3)
+    return _forward_buffers(qkv)
 
 
 @torch.library.custom_op("weft::swinv2_attn_bwd", mutates_args=())
 def _backward(grad: torch.Tensor, qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor,
-              mask: torch.Tensor, seed: torch.Tensor, out: torch.Tensor,
-              maximum: torch.Tensor, total: torch.Tensor, rq: torch.Tensor,
+              mask: torch.Tensor, seed: torch.Tensor, lse: torch.Tensor, rq: torch.Tensor,
               rk: torch.Tensor, p: float, bwd_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, _, _, heads, _ = qkv.shape
     do = grad.contiguous().view(batch, N, heads, D).transpose(1, 2)
     dqkv = torch.empty_like(qkv)
     q, k, v = _qkv_views(qkv)
     dq, dk, dv = _qkv_views(dqkv)
-    version = _abi(bwd_hsaco, "bwd")
-    if version == 3:
-        chunks = _num_chunks(batch, heads)
-        ds = scale.new_empty((chunks, heads, 1, 1))
-        dr = bias.new_empty((chunks, heads, N, N))
-        _launch(swinv2_fused_bwd_v3, q, k, q.mT, k.mT, v.mT, scale, bias, mask if len(mask) else bias[:1],
-                rq, rk, rq.mT, rk.mT, maximum, do, do.mT, dq, dk.mT, dv.mT, ds, dr,
-                batch, heads, *_v3_args(mask, seed, p), chunks, hsaco=bwd_hsaco)
-        return dqkv, ds.sum(0), dr.sum(0)
-    mask, keep, mask_mode, drop_mode = _mask_inputs(qkv, mask, p, seed)
-    v1 = version == 1
-    chunk = 16 if v1 else CHUNK
-    chunks = (batch + chunk - 1) // chunk
-    ds = scale.new_empty((chunks, heads, N, 1))
+    chunks = _num_chunks(batch, heads)
+    ds = scale.new_empty((chunks, heads, 1, 1))
     dr = bias.new_empty((chunks, heads, N, N))
-    if v1:
-        o = out.view(batch, N, heads, D).transpose(1, 2)
-        _launch(V1_BWD, q, k, v, q.mT, k.mT, v.mT, scale, bias, bias.mT,
-                mask, mask.mT, keep, keep.mT, rq, rk, rq.mT, rk.mT, maximum, total,
-                maximum.mT, total.mT, o.mT, do, do.mT, dq, dk, dv, ds, dr,
-                batch, heads, mask_mode, drop_mode, hsaco=bwd_hsaco)
-    else:
-        _launch(V2_BWD, q, k, q.mT, k.mT, v.mT, scale, bias, mask, keep,
-                rq, rk, rq.mT, rk.mT, maximum, total, do, do.mT, dq, dk.mT, dv.mT, ds, dr,
-                batch, heads, mask_mode, drop_mode, hsaco=bwd_hsaco)
-    # 与 Triton 一样，归并各 block 独立写出的共享参数梯度。
-    return dqkv, ds.sum((0, 2)).view_as(scale), dr.sum(0)
+    _launch(swinv2_fused_bwd_v3, q, k, q.mT, k.mT, v.mT, scale, bias, mask if len(mask) else bias[:1],
+            rq, rk, rq.mT, rk.mT, lse, do, do.mT, dq, dk.mT, dv.mT, ds, dr,
+            batch, heads, *_mask_args(mask, seed, p), chunks, hsaco=bwd_hsaco)
+    return dqkv, ds.sum(0), dr.sum(0)
 
 
 @_backward.register_fake
-def _backward_fake(grad, qkv, scale, bias, mask, seed, out, maximum, total, rq, rk, p, bwd_hsaco):
+def _backward_fake(grad, qkv, scale, bias, mask, seed, lse, rq, rk, p, bwd_hsaco):
     return torch.empty_like(qkv), torch.empty_like(scale), torch.empty_like(bias)
 
 
 def _setup_context(ctx, inputs, output):
     qkv, scale, bias, mask, ctx.p, seed, _, ctx.bwd_hsaco = inputs
+    _, lse, rq, rk = output
     ctx.set_materialize_grads(False)
-    ctx.mark_non_differentiable(*output[1:])
-    # 只有 v1 需要前向结果计算 delta。
-    out = output[0] if _abi(ctx.bwd_hsaco, "bwd") == 1 else qkv.new_empty((0,))
-    ctx.save_for_backward(qkv, scale, bias, mask, seed, out, *output[1:])
+    ctx.mark_non_differentiable(lse, rq, rk)
+    ctx.save_for_backward(qkv, scale, bias, mask, seed, lse, rq, rk)
 
 
-def _grad(ctx, grad, _dmax, _dtotal, _drq, _drk):
+def _grad(ctx, grad, _dlse, _drq, _drk):
     grads = _backward(grad, *ctx.saved_tensors, ctx.p, ctx.bwd_hsaco)
     return (*grads, None, None, None, None, None)
 
@@ -409,275 +341,22 @@ def _grad(ctx, grad, _dmax, _dtotal, _drq, _drk):
 _forward.register_autograd(_grad, setup_context=_setup_context)
 
 
-# 旧双文件入口只做 ABI 绑定。不同的入口名防止误用 v2 的网格或参数。
-@lru_cache(maxsize=12)
-def _abi(path, phase):
-    if path:
-        data = Path(path).read_bytes()
-        name = f"swinv2_fused_{phase}".encode()
-        for version, suffix in ((3, b"_v3"), (2, b"_v2"), (1, b"")):
-            if any(name + suffix + end in data for end in (b"\0", b".kd\0")):
-                return version
-    return 3
-
-
-# v1/v2 的二进制入口仍按原参数顺序、网格和统计量加载。
-_OLD_FWD_ARGS = dict(Q=QKV, KT=QKVT, V=QKV, S=Scale, RB=Bias, A=BatchMask, T=Keep,
-                     RQ=Row, RK=Col, O=Output, Max=Row, Sum=Row,
-                     batch=wl.index, heads=wl.index, mask_mode=wl.index, drop_mode=wl.index)
-_OLD_FWD_SIGNATURE = tuple(KernelArgument(k, v) for k, v in _OLD_FWD_ARGS.items())
-V2_FWD = KernelMetadata("swinv2_fused_fwd_v2", _OLD_FWD_SIGNATURE, (1, H, B),
-                        (256, 1, 1), ("O", "Max", "Sum", "RQ", "RK"))
-V2_BWD_ARGS = dict(Q=QKV, Key=QKV, QT=QKVT, KT=QKVT, VT=QKVT, S=Scale, RB=Bias,
-                   A=BatchMask, T=Keep, RQ=Row, RK=Row, RQT=Col, RKT=Col,
-                   Max=Row, Sum=Row, DO=Output, DOT=OutputT, DQ=QKV, DK=QKVT,
-                   DV=QKVT, DS=ScalePart, DR=BiasPart, batch=wl.index, heads=wl.index,
-                   mask_mode=wl.index, drop_mode=wl.index)
-V2_BWD = KernelMetadata("swinv2_fused_bwd_v2", tuple(KernelArgument(k, v) for k, v in V2_BWD_ARGS.items()),
-                        (1, H, C), (256, 1, 1), ("DQ", "DK", "DV", "DS", "DR"))
-
-V1_FWD = KernelMetadata("swinv2_fused_fwd", _OLD_FWD_SIGNATURE, (2, H, B),
-                        (256, 1, 1), ("O", "Max", "Sum", "RQ", "RK"))
-V1_C = wl.cdiv(B, 16)
-V1_BWD_ARGS = dict(
-    Q=QKV, Key=QKV, V=QKV, QT=QKVT, KT=QKVT, VT=QKVT, S=Scale,
-    RB=Bias, RBT=BiasT, A=BatchMask, AT=BatchMaskT, T=Keep, TT=KeepT,
-    RQ=Row, RK=Row, RQT=Col, RKT=Col, Max=Row, Sum=Row, MaxT=Col, SumT=Col,
-    OT=OutputT, DO=Output, DOT=OutputT, DQ=QKV, DK=QKV, DV=QKV,
-    DS=wl.global_mem((V1_C, H, N, 1), wl.f32), DR=wl.global_mem((V1_C, H, N, N), wl.f32),
-    batch=wl.index, heads=wl.index, mask_mode=wl.index, drop_mode=wl.index)
-V1_BWD = KernelMetadata("swinv2_fused_bwd", tuple(KernelArgument(k, v) for k, v in V1_BWD_ARGS.items()),
-                        (2, H, V1_C), (256, 1, 1), ("DQ", "DK", "DV", "DS", "DR"))
-
-
-# 仅供旧版三个 HSACO 使用，保留原有符号、参数顺序、grid 和 64 线程 ABI。
-LEGACY_M, K = 16, 80
-LEGACY_GRID = (wl.cdiv(N, LEGACY_M), H, B)
-Scores = wl.global_mem((B, H, N, N), wl.f32)
-Prob = wl.global_mem((B, H, N, N), wl.f16)
-ScoresT = wl.global_mem((B, H, N, N), wl.f32, strides=(H*N*N, N*N, 1, N))
-ProbT = wl.global_mem((B, H, N, N), wl.f16, strides=(H*N*N, N*N, 1, N))
-
-
-@kernel_global(grid=LEGACY_GRID, block=(64, 1, 1), block_warps=(1, 1),
-               attention_tiles=False, outputs=("O", "Max", "Sum"))
-def swinv2_fwd(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask, T: Drop,
-               RQ: Row, RK: Col, O: Output, Max: Row, Sum: Row,
-               batch: wl.index, heads: wl.index, windows: wl.index,
-               drop_rows: wl.index, offset: wl.index):
-    b = _BlockIdx().z
-    h = _BlockIdx().y
-    i = _BlockIdx().x * LEGACY_M
-    w = offset + b - (offset + b) // windows * windows
-    bh = b * heads + h
-    t = bh - bh // drop_rows * drop_rows
-
-    qm = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(LEGACY_M, D))
-    km = wl.mem_mask(starts=(0, 0), limits=(D, N), shape=(D, K))
-    vm = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
-    sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(LEGACY_M, K))
-    rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(LEGACY_M, 1))
-    cm = wl.mem_mask(starts=(0, 0), limits=(1, N), shape=(1, K))
-
-    q = wl.load(Q, starts=(b, h, i, 0), shape=(LEGACY_M, D), mask=qm, other=0.)
-    k = wl.load(KT, starts=(b, h, 0, 0), shape=(D, K), mask=km, other=0.)
-    rq = wl.load(RQ, starts=(b, h, i, 0), shape=(LEGACY_M, 1), mask=rm, other=0.)
-    rk = wl.load(RK, starts=(b, h, 0, 0), shape=(1, K), mask=cm, other=0.)
-    scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
-    qs = wl.cast(wl.cast(q, wl.f32) * (rq * (scale * LOG2E)), wl.f16)
-    kh = wl.cast(wl.cast(k, wl.f32) * rk, wl.f16)
-    scores = wl.gemm(qs, kh, wl.zeros((LEGACY_M, K), wl.f32))
-    bias = wl.load(RB, starts=(h, i, 0), shape=(LEGACY_M, K), mask=sm, other=float("-inf"))
-    mask = wl.load(A, starts=(w, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    scores = scores + bias * LOG2E + mask * LOG2E
-
-    e, total, maximum, acc = wl.online_softmax(
-        scores, wl.zeros((LEGACY_M, 1), wl.f32), wl.full((LEGACY_M, 1), float("-inf"), wl.f32),
-        wl.zeros((LEGACY_M, D), wl.f32), axis=1, exp_mode="exp2-v1")
-    wl.store(Max, maximum, starts=(b, h, i, 0), mask=rm)
-    wl.store(Sum, total, starts=(b, h, i, 0), mask=rm)
-    keep = wl.load(T, starts=(t, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    p = wl.cast(e / total * keep, wl.f16)
-    v = wl.load(V, starts=(b, h, 0, 0), shape=(K, D), mask=vm, other=0.)
-    o = wl.gemm(p, v, acc)
-    wl.store(O, wl.cast(o, wl.f16), starts=(b, h, i, 0), mask=qm)
-
-
-@kernel_global(grid=LEGACY_GRID, block=(64, 1, 1), block_warps=(1, 1),
-               attention_tiles=False, outputs=("DQ", "DZ", "PD", "DS"))
-def swinv2_bwd_q(Q: QKV, KT: QKVT, VT: QKVT, S: Scale, RB: Bias, A: Mask, T: Drop,
-                 RQ: Row, RK: Col, DO: Output, LSE: Row, Key: QKV, RKey: Row, DQ: QKV, DZ: Scores,
-                 PD: Prob, DS: Row, batch: wl.index, heads: wl.index,
-                 windows: wl.index, drop_rows: wl.index, offset: wl.index):
-    b = _BlockIdx().z
-    h = _BlockIdx().y
-    i = _BlockIdx().x * LEGACY_M
-    w = offset + b - (offset + b) // windows * windows
-    bh = b * heads + h
-    t = bh - bh // drop_rows * drop_rows
-    qm = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(LEGACY_M, D))
-    km = wl.mem_mask(starts=(0, 0), limits=(D, N), shape=(D, K))
-    sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(LEGACY_M, K))
-    rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(LEGACY_M, 1))
-    cm = wl.mem_mask(starts=(0, 0), limits=(1, N), shape=(1, K))
-    q = wl.load(Q, starts=(b, h, i, 0), shape=(LEGACY_M, D), mask=qm, other=0.)
-    k = wl.load(KT, starts=(b, h, 0, 0), shape=(D, K), mask=km, other=0.)
-    rq = wl.load(RQ, starts=(b, h, i, 0), shape=(LEGACY_M, 1), mask=rm, other=0.)
-    rk = wl.load(RK, starts=(b, h, 0, 0), shape=(1, K), mask=cm, other=0.)
-    scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
-    qh = wl.cast(q, wl.f32) * rq
-    kh = wl.cast(wl.cast(k, wl.f32) * rk, wl.f16)
-    cosine = wl.gemm(wl.cast(qh, wl.f16), kh, wl.zeros((LEGACY_M, K), wl.f32))
-    bias = wl.load(RB, starts=(h, i, 0), shape=(LEGACY_M, K), mask=sm, other=float("-inf"))
-    mask = wl.load(A, starts=(w, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    lse = wl.load(LSE, starts=(b, h, i, 0), shape=(LEGACY_M, 1), mask=rm, other=0.)
-    scores = cosine * (scale * LOG2E) + bias * LOG2E + mask * LOG2E
-    p = wl.exp2(scores - lse)
-
-    do = wl.load(DO, starts=(b, h, i, 0), shape=(LEGACY_M, D), mask=qm, other=0.)
-    vt = wl.load(VT, starts=(b, h, 0, 0), shape=(D, K), mask=km, other=0.)
-    keep = wl.load(T, starts=(t, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    dp = wl.gemm(do, vt, wl.zeros((LEGACY_M, K), wl.f32)) * keep
-    dz = p * (dp - wl.reduce(p * dp, axis=1, kind="add"))
-    ds = wl.reduce(dz * cosine, axis=1, kind="add")
-    wl.store(DS, ds, starts=(b, h, i, 0), mask=rm)
-    wl.store(DZ, dz, starts=(b, h, i, 0), mask=sm)
-    wl.store(PD, wl.cast(p * keep, wl.f16), starts=(b, h, i, 0), mask=sm)
-
-    # 按行缩放后再转 FP16，避免大梯度溢出或小梯度下溢。
-    peak = wl.max(wl.reduce(wl.max(dz, dz * -1.), axis=1, kind="max"), 1e-12)
-    # 后端不支持计算所得 tile 的 transB，改用同一 K 缓冲区的行主序视图。
-    vm = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
-    nm = wl.mem_mask(starts=(0, 0), limits=(N, 1), shape=(K, 1))
-    key = wl.load(Key, starts=(b, h, 0, 0), shape=(K, D), mask=vm, other=0.)
-    rkey = wl.load(RKey, starts=(b, h, 0, 0), shape=(K, 1), mask=nm, other=0.)
-    kn = wl.cast(wl.cast(key, wl.f32) * rkey, wl.f16)
-    dq = wl.gemm(wl.cast(dz / peak, wl.f16), kn, wl.zeros((LEGACY_M, D), wl.f32))
-    dq = dq * (peak * scale)
-    dq = (dq - qh * wl.reduce(qh * dq, axis=1, kind="add")) * rq
-    wl.store(DQ, wl.cast(dq, wl.f16), starts=(b, h, i, 0), mask=qm)
-
-
-@kernel_global(grid=LEGACY_GRID, block=(64, 1, 1), block_warps=(1, 1),
-               attention_tiles=False, outputs=("DK", "DV"))
-def swinv2_bwd_kv(Q: QKV, Key: QKV, S: Scale, RQ: Row, RK: Row, DO: Output,
-                  DZT: ScoresT, PDT: ProbT, DK: QKV, DV: QKV, batch: wl.index, heads: wl.index):
-    b = _BlockIdx().z
-    h = _BlockIdx().y
-    i = _BlockIdx().x * LEGACY_M
-    qm = wl.mem_mask(starts=(0, 0), limits=(N, D), shape=(K, D))
-    km = wl.mem_mask(starts=(i, 0), limits=(N, D), shape=(LEGACY_M, D))
-    sm = wl.mem_mask(starts=(i, 0), limits=(N, N), shape=(LEGACY_M, K))
-    rm = wl.mem_mask(starts=(i, 0), limits=(N, 1), shape=(LEGACY_M, 1))
-    cm = wl.mem_mask(starts=(0, 0), limits=(N, 1), shape=(K, 1))
-    dz = wl.load(DZT, starts=(b, h, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    peak = wl.max(wl.reduce(wl.max(dz, dz * -1.), axis=1, kind="max"), 1e-12)
-    q = wl.load(Q, starts=(b, h, 0, 0), shape=(K, D), mask=qm, other=0.)
-    rq = wl.load(RQ, starts=(b, h, 0, 0), shape=(K, 1), mask=cm, other=0.)
-    qh = wl.cast(wl.cast(q, wl.f32) * rq, wl.f16)
-    dk = wl.gemm(wl.cast(dz / peak, wl.f16), qh, wl.zeros((LEGACY_M, D), wl.f32))
-    scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
-    dk = dk * (peak * scale)
-    k = wl.load(Key, starts=(b, h, i, 0), shape=(LEGACY_M, D), mask=km, other=0.)
-    rk = wl.load(RK, starts=(b, h, i, 0), shape=(LEGACY_M, 1), mask=rm, other=0.)
-    kh = wl.cast(wl.cast(wl.cast(k, wl.f32) * rk, wl.f16), wl.f32)
-    dk = (dk - kh * wl.reduce(kh * dk, axis=1, kind="add")) * rk
-    wl.store(DK, wl.cast(dk, wl.f16), starts=(b, h, i, 0), mask=km)
-    pd = wl.load(PDT, starts=(b, h, i, 0), shape=(LEGACY_M, K), mask=sm, other=0.)
-    do = wl.load(DO, starts=(b, h, 0, 0), shape=(K, D), mask=qm, other=0.)
-    dv = wl.gemm(pd, do, wl.zeros((LEGACY_M, D), wl.f32))
-    wl.store(DV, wl.cast(dv, wl.f16), starts=(b, h, i, 0), mask=km)
-
-
-LEGACY_KERNELS = (swinv2_fwd, swinv2_bwd_q, swinv2_bwd_kv)
-
-
-def _legacy_keep(qkv, p, seed):
-    if not p:
-        return qkv.new_ones((1, N, N), dtype=torch.float32)
-    return _dropout(qkv, p, seed).flatten(0, 1)
-
-
-def _inv_norm(x):
-    return x.float().square().sum(-1, keepdim=True).clamp_min_(1e-24).rsqrt_()
-
-
-@torch.library.custom_op("weft::swinv2_legacy_attn", mutates_args=())
-def _legacy_forward(qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, mask: torch.Tensor,
-                    p: float, seed: torch.Tensor, fwd_hsaco: str, bwd_q_hsaco: str,
-                    bwd_kv_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch, _, _, heads, _ = qkv.shape
-    q, k, v = _qkv_views(qkv)
-    rq, rk = _inv_norm(q), _inv_norm(k)
-    keep = _legacy_keep(qkv, p, seed)
-    out = qkv.new_empty((batch, N, heads * D))
-    o = out.view(batch, N, heads, D).transpose(1, 2)
-    lse, total = torch.empty_like(rq), torch.empty_like(rq)
-    _launch(swinv2_fwd, q, k.mT, v, scale, bias, mask, keep, rq, rk.mT, o, lse, total,
-            batch, heads, len(mask), len(keep), 0, hsaco=fwd_hsaco)
-    lse.add_(total.log2_())
-    return out, lse, rq, rk
-
-
-@_legacy_forward.register_fake
-def _legacy_forward_fake(qkv, scale, bias, mask, p, seed, fwd_hsaco, bwd_q_hsaco, bwd_kv_hsaco):
-    out, lse, _, rq, rk = _forward_buffers(qkv)
-    return out, lse, rq, rk
-
-
-@torch.library.custom_op("weft::swinv2_legacy_attn_bwd", mutates_args=())
-def _legacy_backward(grad: torch.Tensor, qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor,
-                     mask: torch.Tensor, seed: torch.Tensor, lse: torch.Tensor, rq: torch.Tensor,
-                     rk: torch.Tensor, p: float, bwd_q_hsaco: str,
-                     bwd_kv_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch, _, _, heads, _ = qkv.shape
-    do = grad.contiguous().view(batch, N, heads, D).transpose(1, 2)
-    dqkv = torch.empty_like(qkv)
-    q, k, v = _qkv_views(qkv)
-    dq, dk, dv = _qkv_views(dqkv)
-    keep = _legacy_keep(qkv, p, seed)
-    # 旧版 ABI 需要两个反向 kernel 通过全批次 dZ 和 P_drop 交换数据。
-    dz = bias.new_empty((batch, heads, N, N))
-    pd = torch.empty_like(dz, dtype=torch.float16)
-    ds = torch.empty_like(lse)
-    _launch(swinv2_bwd_q, q, k.mT, v.mT, scale, bias, mask, keep, rq, rk.mT, do, lse, k, rk,
-            dq, dz, pd, ds, batch, heads, len(mask), len(keep), 0, hsaco=bwd_q_hsaco)
-    _launch(swinv2_bwd_kv, q, k, scale, rq, rk, do, dz.mT, pd.mT, dk, dv,
-            batch, heads, hsaco=bwd_kv_hsaco)
-    return dqkv, ds.sum((0, 2)).view_as(scale), dz.sum(0)
-
-
-@_legacy_backward.register_fake
-def _legacy_backward_fake(grad, qkv, scale, bias, mask, seed, lse, rq, rk, p, bwd_q_hsaco, bwd_kv_hsaco):
-    return torch.empty_like(qkv), torch.empty_like(scale), torch.empty_like(bias)
-
-
-def _legacy_setup_context(ctx, inputs, output):
-    qkv, scale, bias, mask, ctx.p, seed, _, ctx.bwd_q_hsaco, ctx.bwd_kv_hsaco = inputs
-    ctx.set_materialize_grads(False)
-    ctx.mark_non_differentiable(*output[1:])
-    ctx.save_for_backward(qkv, scale, bias, mask, seed, *output[1:])
-
-
-def _legacy_grad(ctx, grad, _dlse, _drq, _drk):
-    grads = _legacy_backward(grad, *ctx.saved_tensors, ctx.p, ctx.bwd_q_hsaco, ctx.bwd_kv_hsaco)
-    return (*grads, None, None, None, None, None, None)
-
-
-_legacy_forward.register_autograd(_legacy_grad, setup_context=_legacy_setup_context)
-
-
 def _philox_keep(seed, offset, p, inv_keep):
-    """按 tl.rand 的偏移生成参考值，int64 保留每次 32 位乘法的高低位。"""
+    """按 weft.philox_rand4x 的 4-way 偏移约定生成参考值，int64 保留每次 32 位乘法的高低位。"""
     word = 0xffffffff
-    x, y, u, v = offset & word, 0, 0, 0
-    a, b = seed, 0
+    offset = offset.to(torch.int64) if torch.is_tensor(offset) else torch.tensor(offset, dtype=torch.int64)
+    counter = (offset & word) >> 2
+    lane = offset & 3
+    x, y, u, v = counter, 0, 0, 0
+    a, b = seed & word, 0
     for _ in range(10):
         ax, bu = x * 0xd2511f53, u * 0xcd9e8d57
         x, y = ((bu >> 32) & word) ^ y ^ a, bu & word
         u, v = ((ax >> 32) & word) ^ v ^ b, ax & word
         a, b = (a + 0x9e3779b9) & word, (b + 0xbb67ae85) & word
-    random = torch.minimum(x, word - x).float() * 4.6566127342e-10
+    words = torch.stack((x, y, u, v), dim=0)
+    chosen = words.gather(0, lane.unsqueeze(0)).squeeze(0)
+    random = torch.minimum(chosen, word - chosen).float() * 4.6566127342e-10
     return (random > p).float() * inv_keep
 
 
@@ -701,28 +380,11 @@ class _CpuTiles:
         return _philox_keep(seed, offset, p, inv_keep) if p else 1.
 
     static_range = PipelinedFor = staticmethod(range)
-    to_register = staticmethod(lambda tile: tile)
     minimum = staticmethod(min)
-
-    @staticmethod
-    def alloc_buffer(typ):
-        return torch.empty(typ.shape, dtype=getattr(torch, {"f16": "float16", "f32": "float32"}[typ.dtype.name]))
 
     @staticmethod
     def if_value(condition, then, otherwise):
         return then if condition else otherwise
-
-    @staticmethod
-    def full(shape, value, dtype):
-        return torch.full(shape, value, dtype=dtype)
-
-    @staticmethod
-    def online_softmax(scores, total, maximum, acc, *, axis, exp_mode):
-        assert axis == 1 and exp_mode == "exp2-v1"
-        m = torch.maximum(maximum, scores.amax(dim=-1, keepdim=True))
-        factor = torch.exp2(maximum - m)
-        e = torch.exp2(scores - m)
-        return e, total * factor + e.sum(dim=-1, keepdim=True), m, acc * factor
 
     @staticmethod
     def zeros(shape, dtype):
@@ -765,10 +427,6 @@ class _CpuTiles:
 
     @classmethod
     def store(cls, destination, value, *, starts, mask=None):
-        if len(starts) == 2:
-            # 每个 head 对应的 block 使用独立的共享内存。
-            destination.resize_(value.shape).copy_(value)
-            return
         m, n = mask or value.shape[-2:]
         destination[cls._region(starts, (m, n))] = value[..., :m, :n]
 
@@ -776,8 +434,7 @@ class _CpuTiles:
 @lru_cache(maxsize=12)
 def _compiled(kernel, hsaco):
     if hsaco:
-        metadata = kernel if isinstance(kernel, KernelMetadata) else kernel.metadata
-        return load_kernel(hsaco, metadata=metadata)
+        return load_kernel(hsaco, metadata=kernel.metadata)
     return compile_kernel(kernel, stage="hsaco", gpu_arch="gfx936")
 
 
@@ -819,10 +476,10 @@ def _launch(kernel, *args, hsaco=""):
 
 
 def _hsaco_paths(paths):
-    if not isinstance(paths, (tuple, list)) or len(paths) not in (2, 3):
-        raise ValueError("hsaco_paths requires FWD BWD or FWD BWD_Q BWD_KV")
+    if not isinstance(paths, (tuple, list)) or len(paths) != 2:
+        raise ValueError("hsaco_paths requires FWD BWD")
     result = []
-    for kernel, path in zip(KERNELS if len(paths) == 2 else LEGACY_KERNELS, paths):
+    for kernel, path in zip(KERNELS, paths):
         binary = Path(path).expanduser().resolve()
         if not binary.is_file() or not binary.stat().st_size:
             raise ValueError(f"{kernel.__name__}: missing or empty HSACO file: {binary}")
@@ -832,7 +489,7 @@ def _hsaco_paths(paths):
 
 def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0, training=True,
                                *, hsaco_paths=None):
-    """(B_,72,3,H,64) -> (B_,72,H*64)。hsaco_paths 支持 (fwd, bwd) 或旧版 (fwd, bwd_q, bwd_kv)。"""
+    """(B_,72,3,H,64) -> (B_,72,H*64)。hsaco_paths 为可选的 (fwd, bwd) 两个 v3 文件。"""
     if qkv.ndim != 5 or qkv.shape[1:3] != (N, 3) or qkv.shape[-1] != D:
         raise ValueError(f"expected (B_,72,3,H,64), got {tuple(qkv.shape)}")
     batch, _, _, heads, _ = qkv.shape
@@ -843,31 +500,22 @@ def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0,
     if qkv.device.type != "cpu" and not (qkv.is_cuda and torch.version.hip):
         raise RuntimeError("SwinV2 requires HIP PyTorch or CPU DSL interpretation")
     binaries = ("", "") if hsaco_paths is None else _hsaco_paths(hsaco_paths)
-    legacy = len(binaries) == 3
     if attn_mask is None:
-        attn_mask = (rel_bias.new_zeros((1, N, N), dtype=torch.float32) if legacy else
-                     rel_bias.new_empty((0, N, N), dtype=torch.float32))
+        attn_mask = rel_bias.new_empty((0, N, N), dtype=torch.float32)
     else:
         if attn_mask.ndim != 3 or not len(attn_mask) or attn_mask.shape[1:] != (N, N):
             raise ValueError("expected attn_mask[nW,72,72] with nW > 0")
         attn_mask = attn_mask.float().contiguous()
-        if not legacy and _abi(binaries[0], "fwd") < 3:
-            # 反向循环按窗口顺序寻址。TQ.md 的 B=1 输入可直接复用原 mask。
-            if len(attn_mask) < batch:
-                copies = (batch + len(attn_mask) - 1) // len(attn_mask)
-                attn_mask = attn_mask.repeat(copies, 1, 1)
-            attn_mask = attn_mask[:batch]
     if any(x.device != qkv.device for x in (scale, rel_bias, attn_mask)):
         raise ValueError("all inputs must be on the same device")
     p = float(drop_p) if training else 0.
     seed = (torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv.device)
             if p else qkv.new_zeros((1,), dtype=torch.int32))
-    forward = _legacy_forward if legacy else _forward
-    return forward(qkv.half().contiguous(), scale.float().reshape(heads, 1, 1).contiguous(),
-                   rel_bias.float().contiguous(), attn_mask, p, seed, *binaries)[0]
+    return _forward(qkv.half().contiguous(), scale.float().reshape(heads, 1, 1).contiguous(),
+                    rel_bias.float().contiguous(), attn_mask, p, seed, *binaries)[0]
 
 
-def _baseline(qkv, scale, bias, mask, p, *, philox=True):
+def _baseline(qkv, scale, bias, mask, p):
     """独立 FP32 PyTorch 参考，输出精度与 Weft 一致。"""
     import torch.nn.functional as F
 
@@ -878,13 +526,8 @@ def _baseline(qkv, scale, bias, mask, p, *, philox=True):
     prob = scores.softmax(-1)
     if p:
         seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv.device).item()
-        if philox:
-            offsets = torch.arange(prob.numel(), device=qkv.device).view_as(prob)
-            prob = prob * _philox_keep(seed, offsets, p, 1. / (1. - p))
-        else:
-            rng = torch.Generator(device=qkv.device).manual_seed(seed)
-            keep = torch.rand(prob.shape, generator=rng, device=qkv.device) > p
-            prob = prob * keep / (1. - p)
+        offsets = torch.arange(prob.numel(), device=qkv.device).view_as(prob)
+        prob = prob * _philox_keep(seed, offsets, p, 1. / (1. - p))
     return (prob @ v).transpose(1, 2).flatten(2).half()
 
 
@@ -955,21 +598,20 @@ def _kernel_medians(calls, device, warmup, repeat):
 
     stream = torch.cuda.current_stream(device)
     with ExitStack() as stack:
-        launches = [stack.enter_context(binary.launch(*args)) for binary, args in calls]
+        forward, backward = (stack.enter_context(binary.launch(*args)) for binary, args in calls)
         events = [[torch.Event(device=device, enable_timing=True) for _ in range(3)]
                   for _ in range(repeat)]
         for row in events:
             for event in row:
                 event.record(stream)
         for _ in range(warmup):
-            for launch in launches:
-                launch()
+            forward()
+            backward()
         for start, middle, end in events:
             start.record(stream)
-            launches[0]()
+            forward()
             middle.record(stream)
-            for launch in launches[1:]:
-                launch()
+            backward()
             end.record(stream)
         events[-1][-1].synchronize()
         return tuple(median(row[a].elapsed_time(row[b]) for row in events)
@@ -995,8 +637,7 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
         return swinv2_fused_qkv_attention(*inputs, mask, drop_p, training, hsaco_paths=hsaco_paths)
 
     def baseline_fn():
-        philox = not hsaco_paths or (len(hsaco_paths) == 2 and _abi(hsaco_paths[0], "fwd") == 3)
-        return _baseline(*inputs, mask, drop_p if training else 0., philox=philox)
+        return _baseline(*inputs, mask, drop_p if training else 0.)
 
     case = f"B_={batch} H={heads} nW={windows} drop_p={drop_p} training={training}"
     # 首次校验完成编译。直接在所选设备的当前流上计时，兼容旧版 Weft runtime。
@@ -1004,8 +645,12 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
         calls = []
         if qkv.is_cuda:
             stack.enter_context(torch.cuda.device(qkv.device))
-            if repeat and hasattr(Launcher, "reuse_modules"):
-                stack.enter_context(Launcher.reuse_modules(qkv.device))
+            if repeat:
+                # GPU 反向默认可在工作线程执行，无法继承调用线程中记录
+                # kernel 参数和常驻模块的 ContextVar。仅在计时期间限制线程。
+                stack.enter_context(torch.autograd.set_multithreading_enabled(False))
+                if hasattr(Launcher, "reuse_modules"):
+                    stack.enter_context(Launcher.reuse_modules(qkv.device))
         token = _CAPTURE.set(calls if qkv.is_cuda and repeat else None)
         try:
             errors = _validate(weft_fn, baseline_fn, inputs, grad)
@@ -1014,11 +659,14 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
         print(f"PASS {case} | relative L2: {errors}", flush=True)
         if not repeat:
             return
-        if calls:
-            times = _kernel_medians(calls, qkv.device, warmup, repeat)
+        if qkv.is_cuda:
+            if len(calls) == 2:
+                times = _kernel_medians(calls, qkv.device, warmup, repeat)
+                print(f"  kernel-only median | fwd_ms={times[0]:.6f} bwd_ms={times[1]:.6f} "
+                      f"total_ms={times[2]:.6f}", flush=True)
+            else:
+                print(f"  kernel-only skipped | expected 2 launches, captured {len(calls)}", flush=True)
             calls.clear()
-            print(f"  kernel-only median | fwd_ms={times[0]:.6f} bwd_ms={times[1]:.6f} "
-                  f"total_ms={times[2]:.6f}", flush=True)
         result = _benchmark(weft_fn, baseline_fn, inputs, grad, warmup, repeat)
     for phase, ours, baseline in zip(("fwd", "bwd", "total"), result["weft"], result["baseline"]):
         speedup = f"{baseline / ours:.3f}x" if ours > 0 else "n/a"
@@ -1033,12 +681,10 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description="Weft Swin V2 cosine window attention")
     parser.add_argument("--stage", choices=("compile", "check", "compile-run", "run"), default="check",
                         help="compile to LLVM, check DSL on CPU, build and check on HIP, or check existing HSACOs")
-    parser.add_argument("--hsaco", "--hsacopath", nargs="+", metavar="HSACO",
-                        help="FWD BWD or legacy FWD BWD_Q BWD_KV for --stage run")
+    parser.add_argument("--hsaco", "--hsacopath", nargs=2, metavar=("FWD", "BWD"),
+                        help="forward and backward v3 binaries for --stage run")
     parser.add_argument("--fwd-hsaco", "--hsaco-fwd", help="forward binary")
     parser.add_argument("--bwd-hsaco", "--hsaco-bwd", help="fused backward binary")
-    parser.add_argument("--bwd-q-hsaco", "--hsaco-bwd-q", help="swinv2_bwd_q binary")
-    parser.add_argument("--bwd-kv-hsaco", "--hsaco-bwd-kv", help="swinv2_bwd_kv binary")
     parser.add_argument("--device", type=int, default=0, help="HIP device index")
     parser.add_argument("--warmup", type=int, default=10, help="warmup pairs before timing (default: 10)")
     parser.add_argument("--repeat", type=int, help="timed pairs (HIP default: 50, CPU default: 0, 0 disables timing)")
@@ -1049,16 +695,13 @@ def run(argv=None):
         args.repeat = 50 if args.stage in ("run", "compile-run") else 0
     if args.warmup < 0 or args.repeat < 0:
         parser.error("--warmup and --repeat must be nonnegative")
-    if args.bwd_hsaco and (args.bwd_q_hsaco or args.bwd_kv_hsaco):
-        parser.error("use either --bwd-hsaco or --bwd-q-hsaco and --bwd-kv-hsaco")
-    named = ((args.fwd_hsaco, args.bwd_hsaco) if args.bwd_hsaco else
-             (args.fwd_hsaco, args.bwd_q_hsaco, args.bwd_kv_hsaco))
+    named = (args.fwd_hsaco, args.bwd_hsaco)
     paths = None
     if args.stage == "run":
         if args.hsaco and any(named):
             parser.error("use either --hsaco or named HSACO options")
         if not args.hsaco and not all(named):
-            parser.error("--stage run requires --hsaco FWD BWD, --hsaco FWD BWD_Q BWD_KV or matching named options")
+            parser.error("--stage run requires --hsaco FWD BWD or matching named options")
         try:
             paths = _hsaco_paths(args.hsaco or named)
         except (ValueError, OSError) as exc:
@@ -1076,14 +719,8 @@ def run(argv=None):
             parser.error(f"HIP device {args.device} is unavailable")
         device = f"cuda:{args.device}"
         if paths:
-            for kernel, path in zip(KERNELS if len(paths) == 2 else LEGACY_KERNELS, paths):
-                name = kernel.__name__
-                if len(paths) == 2:
-                    phase = "fwd" if kernel is swinv2_fused_fwd_v3 else "bwd"
-                    version = _abi(path, phase)
-                    if version < 3:
-                        name = f"swinv2_fused_{phase}" + ("_v2" if version == 2 else "")
-                print(f"{name} = {path}", flush=True)
+            for kernel, path in zip(KERNELS, paths):
+                print(f"{kernel.__name__} = {path}", flush=True)
     else:
         device = "cpu"
         torch.set_num_threads(min(torch.get_num_threads(), 8))

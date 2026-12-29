@@ -65,6 +65,13 @@ LogicalResult ConvertPackOp::verify() {
   return success();
 }
 
+LogicalResult PhiloxRand4xOp::verify() {
+  if (getResult().getType() !=
+      VectorType::get({4}, Float32Type::get(getContext())))
+    return emitOpError("requires vector<4xf32> result");
+  return success();
+}
+
 LogicalResult LDSLoadOp::verify() {
   auto type = cast<MemRefType>(getSource().getType());
   auto space = dyn_cast_or_null<IntegerAttr>(type.getMemorySpace());
@@ -2103,7 +2110,56 @@ void BufferViewOp::build(OpBuilder &builder, OperationState &state,
 
   Type elemType = srcType ? srcType.getElementType() : builder.getNoneType();
   Attribute memSpace = srcType ? srcType.getMemorySpace() : Attribute{};
-  auto viewType = MemRefType::get(viewShape, elemType, AffineMap(), memSpace);
+  MemRefLayoutAttrInterface layout;
+  if (srcType && static_cast<int64_t>(viewShape.size()) <= srcType.getRank()) {
+    SmallVector<int64_t> srcStrides;
+    int64_t srcOffset = 0;
+    if (succeeded(srcType.getStridesAndOffset(srcStrides, srcOffset))) {
+      int64_t viewRank = viewShape.size();
+      int64_t leading = srcType.getRank() - viewRank;
+      SmallVector<int64_t> viewStrides(srcStrides.begin() + leading,
+                                       srcStrides.end());
+      int64_t viewOffset = srcOffset;
+      if (!ShapedType::isDynamic(viewOffset) && indexMap &&
+          indexMap.getNumResults() == static_cast<unsigned>(srcType.getRank())) {
+        for (int64_t i = 0; i < srcType.getRank(); ++i) {
+          auto c = dyn_cast<AffineConstantExpr>(indexMap.getResult(i));
+          if (!c) {
+            viewOffset = ShapedType::kDynamic;
+            break;
+          }
+          if (c.getValue() == 0)
+            continue;
+          if (ShapedType::isDynamic(srcStrides[i])) {
+            viewOffset = ShapedType::kDynamic;
+            break;
+          }
+          viewOffset += c.getValue() * srcStrides[i];
+        }
+      } else {
+        viewOffset = ShapedType::kDynamic;
+      }
+      bool isCompactIdentity = (viewOffset == 0);
+      if (isCompactIdentity) {
+        int64_t expectedStride = 1;
+        for (int64_t i = viewRank - 1; i >= 0; --i) {
+          if (viewStrides[i] != expectedStride) {
+            isCompactIdentity = false;
+            break;
+          }
+          expectedStride = ShapedType::isDynamic(viewShape[i])
+              ? ShapedType::kDynamic
+              : expectedStride * viewShape[i];
+        }
+      }
+      if (!isCompactIdentity)
+        layout = StridedLayoutAttr::get(builder.getContext(), viewOffset,
+                                        viewStrides);
+    }
+  }
+  auto viewType = layout
+      ? MemRefType::get(viewShape, elemType, layout, memSpace)
+      : MemRefType::get(viewShape, elemType, AffineMap(), memSpace);
 
   state.addOperands(source);
   state.addOperands(indices);
@@ -2158,6 +2214,22 @@ LogicalResult BufferViewOp::verify() {
       return emitOpError("result shape at dim ")
              << i << " (" << viewType.getDimSize(i)
              << ") must equal range (" << ranges[i] << ")";
+    }
+  }
+  if (!viewType.getLayout().isIdentity()) {
+    SmallVector<int64_t> srcStrides, viewStrides;
+    int64_t srcOffset = 0, viewOffset = 0;
+    if (failed(srcType.getStridesAndOffset(srcStrides, srcOffset)) ||
+        failed(viewType.getStridesAndOffset(viewStrides, viewOffset)))
+      return emitOpError("non-identity view requires strided source and result memrefs");
+    int64_t leading = srcType.getRank() - viewType.getRank();
+    for (int64_t i = 0; i < viewType.getRank(); ++i) {
+      int64_t expected = srcStrides[leading + i];
+      int64_t actual = viewStrides[i];
+      if (actual != expected && !ShapedType::isDynamic(actual))
+        return emitOpError("result stride at dim ")
+               << i << " (" << actual
+               << ") must match source trailing stride (" << expected << ")";
     }
   }
 

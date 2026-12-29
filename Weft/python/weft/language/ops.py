@@ -69,7 +69,7 @@ def load_u32(source):
     pass
 @Intrinsic
 def dropout_scale(seed, offset, p, inv_keep):
-    """Return 1 when disabled or a Philox dropout scale for one scalar offset."""
+    """Return 1 when disabled or a 4-way Philox4x32-10 dropout scale for one scalar offset."""
     pass
 @Intrinsic
 def reduce(value, *, axis, kind): pass

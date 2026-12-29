@@ -224,6 +224,41 @@ static void testGemmLayoutContracts(MLIRContext &context) {
   }
 }
 
+static void testFourWaveRowTail(MLIRContext &context) {
+  auto module = parseSourceString<ModuleOp>(R"mlir(
+    module {
+      func.func @rows(%main: memref<64x64xf16, 3>, %tail: memref<16x64xf16, 3>,
+                      %key: memref<64x16xf16, 3>, %acc: memref<64x16xf32>,
+                      %last: memref<16x16xf32>)
+          attributes {thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>} {
+        %a = weft.gemm(%main, %key, %acc) {transA = false, transB = false}
+            : memref<64x64xf16, 3>, memref<64x16xf16, 3>, memref<64x16xf32> -> memref<64x16xf32>
+        %b = weft.gemm(%tail, %key, %last) {transA = false, transB = false}
+            : memref<16x64xf16, 3>, memref<64x16xf16, 3>, memref<16x16xf32> -> memref<16x16xf32>
+        return
+      }
+    }
+  )mlir", &context);
+  check(bool(module), "parse four-wave row tail fixture");
+  auto func = *module->getOps<func::FuncOp>().begin();
+  auto *layouts = LowerInfoAnalysis::run(func);
+  Builder b(&context);
+  func.walk([&](GemmOp gemm) {
+    auto *info = layouts->getLowerInfo(gemm.getC(), gemm);
+    check(info != nullptr, "row tile has a layout");
+    auto access = info->getLogicalAccess(256);
+    check(bool(access), "one MMA row must have a nonzero repeat count");
+    for (int64_t tid = 0; tid < 256; ++tid) {
+      SmallVector<Attribute> inputs(7, b.getIndexAttr(0)), result;
+      inputs[0] = b.getIndexAttr(tid);
+      check(succeeded(access->coordinates.constantFold(inputs, result)), "fold wave coordinates");
+      auto row = cast<IntegerAttr>(result[0]).getInt();
+      auto first = access->shape[0] == 64 ? (tid / 64) * 16 : 0;
+      check(row >= first && row < first + 16, "wave addresses its assigned MMA row");
+    }
+  });
+}
+
 int main(int argc, char **argv) {
   DialectRegistry registry;
   registry.insert<WeftDialect, arith::ArithDialect, func::FuncDialect,
@@ -302,6 +337,7 @@ int main(int argc, char **argv) {
                 Attr::Normal,
         "a reduction across column waves is not classified as warp-local");
   testGemmLayoutContracts(context);
+  testFourWaveRowTail(context);
   testChainedGemm(context);
   testIndependentLoopAxes(context);
   llvm::outs() << "LowerInfo deferred broadcast inference tests passed\n";

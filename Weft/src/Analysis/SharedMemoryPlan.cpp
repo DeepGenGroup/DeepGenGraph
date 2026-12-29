@@ -40,15 +40,20 @@ std::optional<coordXY_t> globalStrides(Value source, AsyncCopyGmToShmOp issue = 
   coordXY_t result{strides[axes[0]], strides[axes[1]]};
   for (int64_t stride : result) {
     if (ShapedType::isDynamic(stride)) {
-      // A guarded copy proves pitch alignment, not a concrete pitch. Leave
-      // the dynamic marker intact for the per-packet proof in evaluate().
-      if (!issue) return std::nullopt;
+      // A guarded async copy proves pitch alignment, not a concrete pitch.
+      // Leave the dynamic marker intact for the per-packet proof in evaluate().
+      // A synchronous copy only needs a known unit-stride axis for row-minor
+      // layout/swizzle planning and skips DMA packet proofs in evaluate().
+      if (!issue) continue;
       auto proof = issue->getAttrOfType<IntegerAttr>("weft.dynamic_stride_alignment");
       if (!proof || proof.getInt() <= 0) return std::nullopt;
     } else if (stride <= 0) {
       return std::nullopt;
     }
   }
+  if (!issue && result[0] != 1 && result[1] != 1 &&
+      llvm::any_of(result, [](int64_t s) { return ShapedType::isDynamic(s); }))
+    return std::nullopt;
   return result;
 }
 

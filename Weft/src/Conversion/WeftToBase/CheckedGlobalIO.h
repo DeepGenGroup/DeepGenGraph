@@ -12,6 +12,10 @@ struct TileAlignment {
   int64_t guaranteed;
 };
 TileAlignment tileOriginAlignment(Value tile);
+// If `tile` is a 2D global view with a dynamic tile stride and a known
+// unit-stride axis, return the byte alignment (4, 8, or 16) statically proven
+// for every dynamic tile stride from `weft.kernel_signature`, or 0 if unproven.
+int64_t staticDynamicStrideAlignment(Value tile);
 // Prove both logical validity and physical global bounds for a complete tile,
 // for reads or writes (including copy offsets and nested buffer views).
 // A partial mask needs a separate prefix proof or checked-copy lowering.

@@ -24,6 +24,7 @@ int main(int argc, char **argv) {
   registry.insert<mlir::weft::WeftDialect>();
   mlir::registerPass([] { return mlir::weft::createLowerWeftAsyncCopyPass(); });
   mlir::registerPass([] { return mlir::weft::createLowerWeftSchedBarrierPass(); });
+  mlir::registerPass([] { return mlir::weft::createLowerWeftPhiloxRand4xPass(); });
   return mlir::asMainReturnCode(
       mlir::MlirOptMain(argc, argv, "Fragment optimization tests\n", registry));
 }

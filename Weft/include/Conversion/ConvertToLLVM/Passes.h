@@ -26,6 +26,8 @@ std::unique_ptr<mlir::Pass> createCoalesceWaitsAndBarriersPass();
 std::unique_ptr<mlir::Pass> createLowerWeftAsyncCopyPass(bool useAsyncCopy = true);
 // Keep scheduling boundaries explicit until the final target lowering.
 std::unique_ptr<mlir::Pass> createLowerWeftSchedBarrierPass(Target target = Target::ROCm);
+// Lower weft.philox_rand4x to a single internal noinline helper call.
+std::unique_ptr<mlir::Pass> createLowerWeftPhiloxRand4xPass();
 std::unique_ptr<mlir::Pass> createFuseFragmentAccumulatorPass();
 std::unique_ptr<mlir::Pass> createApproximateThreadMathPass();
 std::unique_ptr<mlir::Pass> createThreadMaskAddBypassPass();

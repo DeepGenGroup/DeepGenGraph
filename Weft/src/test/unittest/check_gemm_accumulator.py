@@ -86,6 +86,59 @@ def main():
                     assert 'arith.addf' not in final
     print('PASS nonzero and loop-carried seeds: typed/vector lowering, four layouts, no accumulator fusion passes')
 
+    # Shared weft.zero across a b-permute producer GEMM (QK) and a terminal
+    # contiguous-C GEMM (PV) must not create shared scratch or layout converts.
+    shared_zero = '''func.func @shared_zero(%q: memref<64x64xf16, 3>,
+                                           %k: memref<64x64xf16, 3>,
+                                           %v: memref<64x64xf16, 3>,
+                                           %out: memref<64x64xf32, 1>)
+      attributes {thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>} {
+      %zero = weft.zero : memref<64x64xf32>
+      %qk = weft.gemm(%q, %k, %zero) {transA = false, transB = false}
+          : memref<64x64xf16, 3>, memref<64x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+      %p = weft.cast %qk : memref<64x64xf32> -> memref<64x64xf16>
+      %pv = weft.gemm(%p, %v, %zero) {transA = false, transB = false}
+          : memref<64x64xf16>, memref<64x64xf16, 3>, memref<64x64xf32> -> memref<64x64xf32>
+      weft.copy %pv to %out [affine_map<() -> (2)>] : memref<64x64xf32>, memref<64x64xf32, 1>
+      return
+    }'''
+    for layout in ('b-permute', 'inner-inst-b-permute'):
+        for typed in (False, True):
+            flag = '--convert-weftbase-to-fragment' if typed else '--convert-weftbase-to-thread'
+            ir = run(shared_zero, flag + '=matrix-loads=false wmma-layout=' + layout)
+            passes = ['--convert-fragment-to-thread'] if typed else []
+            final = run(ir, *passes, '--finalize-thread-tiling', '--canonicalize', '--cse')
+            assert 'memref.alloc' not in final, f'{layout} typed={typed}:\n{final}'
+            assert 'weft.to_threadTile' not in final and 'weft.from_threadTile' not in final
+
+    # Mismatched ToThreadTile(FromThreadTile(constant splat)) must fold directly
+    # to a target-shaped constant without allocating shared scratch.
+    splat_bridge = '''#map0 = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0 floordiv 64 * 16 + d0 mod 16, d0 floordiv 16 mod 4 * 4 + d6 + d4 * 16)>
+#map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0 floordiv 64 * 16 + d0 mod 16, d0 floordiv 16 mod 4 + d4 * 16 + d6 * 4)>
+func.func @splat_bridge() -> vector<1x16xf32> attributes {thread_num = 256 : i32} {
+  %c = arith.constant dense<0.0> : vector<1x16xf32>
+  %blk = weft.from_threadTile %c {
+    block_layout = array<i64: 4, 1>, block_layout_order = array<i64: 0, 1>,
+    block_repeat = array<i64: 1, 4>, ignore_dim = -1 : i64,
+    thread_widths = array<i64: 1, 4>, thread_creg_order = array<i64: 0, 1>,
+    tile_layout = #map0, tiled = true, warp_inst_unroll = array<i64: 1, 1>,
+    warp_layout = array<i64: 16, 4>, warp_layout_order = array<i64: 1, 0>,
+    warp_repeat = array<i64: 1, 1>, warp_repeat_order = array<i64: 0, 1>
+  } : vector<1x16xf32> -> memref<64x64xf32>
+  %out = weft.to_threadTile %blk {
+    block_layout = array<i64: 4, 1>, block_layout_order = array<i64: 0, 1>,
+    block_repeat = array<i64: 1, 4>, ignore_dim = -1 : i64,
+    thread_widths = array<i64: 1, 1>, thread_creg_order = array<i64: 0, 1>,
+    tile_layout = #map1, tiled = true, warp_inst_unroll = array<i64: 1, 1>,
+    warp_layout = array<i64: 16, 4>, warp_layout_order = array<i64: 1, 0>,
+    warp_repeat = array<i64: 1, 4>, warp_repeat_order = array<i64: 0, 1>
+  } : memref<64x64xf32> -> vector<1x16xf32>
+  return %out : vector<1x16xf32>
+}'''
+    final_splat = run(splat_bridge, '--finalize-thread-tiling', '--canonicalize')
+    assert 'memref.alloc' not in final_splat and 'weft.to_threadTile' not in final_splat, final_splat
+    print('PASS shared weft.zero and mismatched constant splat bridge elide shared scratch')
+
 
 if __name__ == '__main__':
     main()
