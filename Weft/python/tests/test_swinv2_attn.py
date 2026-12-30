@@ -72,6 +72,31 @@ class SwinV2Tests(unittest.TestCase):
         for name in ("DQ", "DK", "DV", "DS", "DR"):
             self.assertIn(f"%{name}:", bwd)
 
+    def test_constexpr_specialization_prunes_mask_and_dropout(self):
+        for kernel in swin.KERNELS:
+            ids = set()
+            for has_mask, use_dropout in swin.SPECIALIZATIONS:
+                specialized = swin._specialize(kernel, has_mask, use_dropout)
+                meta = specialized.metadata
+                self.assertEqual(meta.constexpr_map, {"HAS_MASK": has_mask, "USE_DROPOUT": use_dropout})
+                self.assertNotIn("HAS_MASK", [arg.name for arg in meta.arguments])
+                self.assertNotIn("USE_DROPOUT", [arg.name for arg in meta.arguments])
+                ids.add(meta.specialization_id)
+                graph = swin.wl.compile(specialized, verify=False).text
+                if has_mask:
+                    self.assertIn("weftgraph.load %A[", graph)
+                else:
+                    self.assertNotIn("weftgraph.load %A[", graph)
+                if use_dropout:
+                    self.assertIn("memref.load %SeedPtr[", graph)
+                    self.assertEqual(graph.count("weftgraph.mask("), 4)
+                    self.assertEqual(graph.count("weft.philox_rand4x "), 4)
+                else:
+                    self.assertNotIn("memref.load %SeedPtr[", graph)
+                    self.assertEqual(graph.count("weftgraph.mask("), 0)
+                    self.assertEqual(graph.count("weft.philox_rand4x "), 0)
+            self.assertEqual(len(ids), 4)
+
     @unittest.skipUnless(os.getenv("WEFT_TEST_GFX936") == "1", "requires weftc")
     def test_offline_gfx936(self):
         with TemporaryDirectory() as tmp:
@@ -299,7 +324,9 @@ class SwinV2Tests(unittest.TestCase):
         def simulate_launch(binary, *args):
             self.assertEqual(binary.metadata.block, (256, 1, 1))
             calls.append((binary.metadata.name, str(binary.hsaco)))
-            swin._launch(kernels[binary.metadata.name], *args)
+            cmap = binary.metadata.constexpr_map
+            swin._launch(kernels[binary.metadata.name], *args,
+                         has_mask=cmap.get("HAS_MASK"), use_dropout=cmap.get("USE_DROPOUT"))
 
         def check_on_cpu(batch, heads, windows, device, **kwargs):
             self.assertEqual(device, "cuda:1")
@@ -334,6 +361,49 @@ class SwinV2Tests(unittest.TestCase):
                 for call in check_named.call_args_list:
                     self.assertEqual(call.kwargs["hsaco_paths"], tuple(paths))
                     self.assertEqual((call.kwargs["warmup"], call.kwargs["repeat"]), (10, 50))
+
+    def test_run_hsaco_dir_dispatches_by_constexpr_metadata(self):
+        self.addCleanup(swin._compiled.cache_clear)
+        self.addCleanup(swin._discover_hsaco_variants.cache_clear)
+        kernels = {k.__name__: k for k in swin.KERNELS}
+        dispatched = []
+        check = swin._check
+
+        def simulate_launch(binary, *args):
+            cmap = binary.metadata.constexpr_map
+            dispatched.append((binary.metadata.name, cmap["HAS_MASK"], cmap["USE_DROPOUT"], str(binary.hsaco)))
+            swin._launch(kernels[binary.metadata.name], *args,
+                         has_mask=cmap["HAS_MASK"], use_dropout=cmap["USE_DROPOUT"])
+
+        def check_on_cpu(batch, heads, windows, device, **kwargs):
+            check(batch, heads, windows, "cpu", **kwargs)
+
+        with (TemporaryDirectory() as tmp,
+              patch("weft.runtime.require_hip"),
+              patch.object(torch.cuda, "device_count", return_value=1),
+              patch.object(swin, "compile_kernel", side_effect=AssertionError("unexpected compile")),
+              patch("weft.CompiledKernel.__call__", simulate_launch),
+              patch.object(swin, "_check", check_on_cpu)):
+            expected_paths = {}
+            for kernel in swin.KERNELS:
+                for has_mask, use_dropout in swin.SPECIALIZATIONS:
+                    spec = swin._specialize(kernel, has_mask, use_dropout)
+                    sub = Path(tmp) / f"{kernel.__name__}-{spec.metadata.variant_suffix}"
+                    sub.mkdir()
+                    spec.metadata.write(sub / "metadata.json")
+                    binary = sub / "kernel.hsaco"
+                    binary.write_bytes(b"test")
+                    expected_paths[(kernel.__name__, has_mask, use_dropout)] = str(binary.resolve())
+            with redirect_stdout(StringIO()):
+                swin.run(["--stage", "run", "--hsaco-dir", tmp, "--repeat", "0"])
+            # 6 check cases: (F,F), (T,F), (F,F), (T,F), (T,T), (T,F) for fwd+bwd each
+            expected_specs = [(False, False), (True, False), (False, False),
+                              (True, False), (True, True), (True, False)]
+            expected = []
+            for hm, ud in expected_specs:
+                for name in ("swinv2_fused_fwd_v3", "swinv2_fused_bwd_v3"):
+                    expected.append((name, hm, ud, expected_paths[(name, hm, ud)]))
+            self.assertEqual(dispatched, expected)
 
     def test_invalid_hsaco_options(self):
         with self.assertRaisesRegex(ValueError, "requires FWD BWD"):

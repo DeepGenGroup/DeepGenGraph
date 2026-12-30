@@ -63,6 +63,103 @@ def load_kernel(hsaco, *, metadata=None):
                           metadata=metadata, hsaco=binary, completed_stage=stage)
 
 
+def load_kernel_variants(source, *, kernel=None):
+    """Discover compiled HSACO/CUBIN artifacts keyed by metadata constexpr values.
+
+    Supports both:
+    - single-file bundled HSACO/CUBIN with ``metadata.json`` containing
+      ``"bundle": true, "variants": [...]`` (all specializations in one binary);
+    - directories or paths of separate per-variant builds/binaries.
+
+    Returns ``{(kernel_name, metadata.constexpr_key): CompiledKernel}`` or,
+    when ``kernel`` (a Kernel or kernel name string) is provided,
+    ``{metadata.constexpr_key: CompiledKernel}`` filtered to that kernel.
+    """
+    import json
+    from .language.kernel import Kernel
+    from .metadata import KernelMetadata
+
+    target_name = kernel.__name__ if isinstance(kernel, Kernel) else kernel
+    if target_name is not None and not isinstance(target_name, str):
+        raise TypeError("kernel filter must be a Kernel or kernel name string")
+
+    sources = [source] if isinstance(source, (str, Path)) else list(source)
+    candidates = []
+    for item in sources:
+        path = Path(item).expanduser().resolve()
+        if path.is_dir():
+            if (path / "metadata.json").is_file():
+                candidates.append(path)
+            else:
+                # Skip nested variants/ subdirectories inside a bundle directory.
+                for meta in sorted(path.rglob("metadata.json")):
+                    parent = meta.parent
+                    if any((anc / "metadata.json").is_file() and anc != parent
+                           for anc in parent.parents if path in anc.parents or anc == path):
+                        continue
+                    candidates.append(parent)
+        elif path.is_file():
+            candidates.append(path)
+        else:
+            raise FileNotFoundError(path)
+
+    variants = {}
+    seen_entries = set()
+
+    def _register(compiled):
+        meta = compiled.metadata
+        if target_name is not None and meta.name != target_name:
+            return
+        dedup = (compiled.hsaco.resolve(), meta.symbol)
+        if dedup in seen_entries:
+            return
+        seen_entries.add(dedup)
+        key = meta.constexpr_key if target_name is not None else (meta.name, meta.constexpr_key)
+        if key in variants:
+            raise ValueError(
+                f"duplicate compiled binary for {meta.name} with constexprs={meta.constexpr_map}: "
+                f"{variants[key].hsaco} and {compiled.hsaco}")
+        variants[key] = compiled
+
+    def _find_binary_in_dir(directory):
+        for name in ("kernel.hsaco", "kernel.cubin"):
+            candidate = directory / name
+            if candidate.is_file() and candidate.stat().st_size:
+                return candidate.resolve()
+        found = [p for p in sorted(directory.iterdir())
+                 if p.is_file() and p.suffix in (".hsaco", ".cubin") and p.stat().st_size]
+        return found[0].resolve() if len(found) == 1 else None
+
+    for entry in candidates:
+        meta_path = (entry / "metadata.json") if entry.is_dir() else (entry.parent / "metadata.json")
+        if not meta_path.is_file():
+            raise FileNotFoundError(meta_path)
+        meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta_data.get("bundle"):
+            binary = _find_binary_in_dir(entry) if entry.is_dir() else entry.resolve()
+            if binary is None:
+                continue
+            for item_meta in meta_data.get("variants", ()):
+                meta = KernelMetadata.from_dict(item_meta)
+                _register(load_kernel(binary, metadata=meta))
+            continue
+        if entry.is_dir():
+            build_manifest = entry / "build.json"
+            if build_manifest.is_file():
+                compiled = CompiledKernel.load(entry)
+                if compiled.hsaco is None:
+                    continue
+            else:
+                binary = _find_binary_in_dir(entry)
+                if binary is None:
+                    continue
+                compiled = load_kernel(binary)
+        else:
+            compiled = load_kernel(entry.resolve())
+        _register(compiled)
+    return variants
+
+
 def run_kernel(kernel, *args, **kwargs):
     """Return an LLVM Path for compile, or the declared output buffer(s) after execution."""
     return _invoke_kernel(kernel, *args, **kwargs)[1]
@@ -72,7 +169,8 @@ def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=Non
                cubin=None, cubinpath=None,
                output_dir=None, compiler=None, codegen=None,
                timeout=600, opt_level=3, env=None, pipeline=None,
-               llvm_dir=None, rocm_bc=None, gpu_arch=None, **kwargs):
+               llvm_dir=None, rocm_bc=None, gpu_arch=None,
+               constexprs=None, **kwargs):
     """Compile to LLVM, compile and execute, or execute a supplied binary.
 
     ``compile`` needs no tensors/GPU and returns the LLVM IR path.
@@ -88,6 +186,15 @@ def _invoke_kernel(kernel, *args, stage="compile-run", hsaco=None, hsacopath=Non
     if len(binary_specs) > 1:
         raise ValueError("specify only one of hsaco, hsacopath, cubin, cubinpath")
     hsaco = binary_specs[0] if binary_specs else None
+    constexpr_names = {name for name, _, _ in kernel.constexpr_params}
+    merged_constexprs = dict(constexprs) if constexprs is not None else {}
+    for name in list(kwargs):
+        if name in constexpr_names:
+            if name in merged_constexprs:
+                raise TypeError(f"duplicate constexpr argument: {name}")
+            merged_constexprs[name] = kwargs.pop(name)
+    if merged_constexprs:
+        kernel = kernel.specialize(merged_constexprs)
     if stage == "run":
         if hsaco is None:
             raise ValueError("stage='run' requires hsaco or cubin")

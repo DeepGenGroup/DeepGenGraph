@@ -71,6 +71,97 @@ class SignatureTests(unittest.TestCase):
         with self.assertRaisesRegex(fr.CompileError, 'arbitrary Python'):
             _ = kernel.signature
 
+    def test_constexpr_specialization_prunes_ir_and_distinguishes_metadata(self):
+        from weft import load_kernel_variants
+        kernel = self.kernel('''
+            T = fr.global_mem((16, 16), fr.f32)
+            @kernel_global(grid=(1, 1, 1), block=(64, 1, 1), outputs=("dst",))
+            def test(src: T, dst: T, gain: fr.f32,
+                     USE_GAIN: fr.constexpr = True,
+                     MODE: fr.constexpr = 1):
+                x = fr.load(src, starts=(0, 0), shape=(16, 16))
+                if USE_GAIN:
+                    x = x * gain
+                if MODE == 2:
+                    x = x + x
+                fr.store(dst, x, starts=(0, 0))
+        ''')
+        # Runtime ABI excludes constexpr parameters.
+        self.assertEqual([arg.name for arg in kernel.signature], ['src', 'dst', 'gain'])
+        self.assertEqual(kernel.constexprs, (('USE_GAIN', True), ('MODE', 1)))
+
+        k_no_gain = kernel.specialize(USE_GAIN=False, MODE=1)
+        k_gain_m2 = kernel.specialize(USE_GAIN=True, MODE=2)
+        g_no_gain = fr.compile(k_no_gain, verify=False).text
+        g_gain_m2 = fr.compile(k_gain_m2, verify=False).text
+        self.assertNotIn('weftgraph.mul', g_no_gain)
+        self.assertNotIn('weftgraph.add', g_no_gain)
+        self.assertIn('weftgraph.mul', g_gain_m2)
+        self.assertIn('weftgraph.add', g_gain_m2)
+
+        # Metadata carries constexprs + specialization_id, distinguishes bool vs int.
+        m0 = k_no_gain.metadata
+        m1 = k_gain_m2.metadata
+        m_int_flag = kernel.specialize(USE_GAIN=1, MODE=1).metadata
+        m_bool_flag = kernel.specialize(USE_GAIN=True, MODE=1).metadata
+        self.assertNotEqual(m0.specialization_id, m1.specialization_id)
+        self.assertNotEqual(m_int_flag, m_bool_flag)
+        self.assertNotEqual(m_int_flag.specialization_id, m_bool_flag.specialization_id)
+        saved = m0.to_dict()
+        self.assertEqual(saved['symbol'], 'test__USE_GAIN_False__MODE_1')
+        self.assertEqual(saved['constexprs'], {'USE_GAIN': False, 'MODE': 1})
+        self.assertEqual(saved['specialization_id'], m0.specialization_id)
+        self.assertEqual(KernelMetadata.from_dict(saved).to_dict(), saved)
+        self.assertEqual(KernelMetadata.from_dict(saved).constexprs, m0.constexprs)
+        self.assertEqual(KernelMetadata.from_dict(saved).specialization_id, m0.specialization_id)
+        self.assertIn('func.func @test__USE_GAIN_False__MODE_1(', g_no_gain)
+        self.assertIn('func.func @test__USE_GAIN_True__MODE_2(', g_gain_m2)
+
+        # Variant discovery distinguishes both multi-file and single-HSACO bundled metadata.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            for tag, meta in (('v0', m0), ('v1', m1)):
+                sub = Path(tmp) / tag
+                sub.mkdir()
+                meta.write(sub / 'metadata.json')
+                (sub / 'kernel.hsaco').write_bytes(b'hsaco-' + tag.encode())
+            variants = load_kernel_variants(tmp, kernel=kernel)
+            self.assertEqual(set(variants.keys()), {m0.constexpr_key, m1.constexpr_key})
+            self.assertEqual(variants[m0.constexpr_key].hsaco.read_bytes(), b'hsaco-v0')
+            self.assertEqual(variants[m1.constexpr_key].hsaco.read_bytes(), b'hsaco-v1')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import json
+            bundle_dir = Path(tmp) / 'bundle'
+            bundle_dir.mkdir()
+            (bundle_dir / 'kernel.hsaco').write_bytes(b'single-hsaco-bundle')
+            (bundle_dir / 'metadata.json').write_text(json.dumps({
+                'version': 1, 'bundle': True, 'kernel': 'test',
+                'variants': [m0.to_dict(), m1.to_dict()],
+            }))
+            variants = load_kernel_variants(bundle_dir, kernel=kernel)
+            self.assertEqual(set(variants.keys()), {m0.constexpr_key, m1.constexpr_key})
+            self.assertEqual(variants[m0.constexpr_key].hsaco, variants[m1.constexpr_key].hsaco)
+            self.assertEqual(variants[m0.constexpr_key].metadata.symbol, 'test__USE_GAIN_False__MODE_1')
+            self.assertEqual(variants[m1.constexpr_key].metadata.symbol, 'test__USE_GAIN_True__MODE_2')
+
+        # Required constexpr without default raises CompileError; runtime default rejected.
+        req_kernel = self.kernel('''
+            @kernel_global()
+            def test(FLAG: fr.constexpr):
+                pass
+        ''')
+        with self.assertRaisesRegex(fr.CompileError, "missing value for constexpr parameter 'FLAG'"):
+            fr.compile(req_kernel, verify=False)
+        self.assertEqual(req_kernel.specialize(FLAG=False).constexprs, (('FLAG', False),))
+
+        bad_default = self.kernel('''
+            @kernel_global()
+            def test(x: fr.f32 = 1.0):
+                pass
+        ''')
+        with self.assertRaisesRegex(fr.CompileError, 'only constexpr'):
+            _ = bad_default.signature
+
     def test_output_declarations_and_legacy_metadata(self):
         kernel = self.kernel('''
             T = fr.global_mem((4, 4), fr.f32)

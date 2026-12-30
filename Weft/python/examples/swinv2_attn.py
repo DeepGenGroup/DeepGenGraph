@@ -29,7 +29,8 @@ from types import FunctionType, SimpleNamespace
 import torch
 
 import weft.language as wl
-from weft import compile_kernel, kernel_global, load_kernel
+from weft import (compile_kernel, compile_kernel_variants, kernel_global,
+                  load_kernel, load_kernel_variants)
 from weft.language import _BlockIdx
 
 
@@ -62,12 +63,15 @@ DRPart = wl.global_mem((Chunks, H, N, N), wl.f32, alignment=16)
                shm_max_budget= 32*1024 )
 def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
                         RQ: Row, RK: Col, O: Output, LSE: Row,
-                        batch: wl.index, heads: wl.index, windows: wl.index, has_mask: wl.index,
-                        SeedPtr: Seed, drop_p: wl.f32, inv_keep: wl.f32):
+                        batch: wl.index, heads: wl.index, windows: wl.index,
+                        SeedPtr: Seed, drop_p: wl.f32, inv_keep: wl.f32,
+                        HAS_MASK: wl.constexpr = True, USE_DROPOUT: wl.constexpr = True):
     b = _BlockIdx().z
     h = _BlockIdx().y
-    w = b % windows
-    seed = wl.load_u32(SeedPtr)
+    if HAS_MASK:
+        w = b % windows
+    if USE_DROPOUT:
+        seed = wl.load_u32(SeedPtr)
     scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
     ks = ()
     vs = ()
@@ -97,13 +101,15 @@ def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
             n = (64, 16)[j]
             col = j * 64
             sm = wl.mem_mask(starts=(i, col), limits=(N, N), shape=(m, n))
-            am = wl.mem_mask(starts=(i, col), limits=(N, has_mask * N), shape=(m, n))
             dot = wl.gemm(qs, ks[j], wl.zeros((m, n), wl.f32))
             # 左块的列全部有效，越界只会发生在补齐的 Q 行。填 0 避免整行 -inf。
             fill = (0., float("-inf"))[j]
             bias = wl.load(RB, starts=(h, i, col), shape=(m, n), mask=sm, other=fill)
-            mask = wl.load(A, starts=(w, i, col), shape=(m, n), mask=am, other=0.)
-            scores = scores + (dot + bias * LOG2E + mask * LOG2E,)
+            score = dot + bias * LOG2E
+            if HAS_MASK:
+                mask = wl.load(A, starts=(w, i, col), shape=(m, n), mask=sm, other=0.)
+                score = score + mask * LOG2E
+            scores = scores + (score,)
 
         # 两个 KV 块共享一份最大值和分母，先归一化再做 PV。
         peak = wl.max(wl.reduce(scores[0], axis=1, kind="max"), wl.reduce(scores[1], axis=1, kind="max"))
@@ -116,10 +122,13 @@ def swinv2_fused_fwd_v3(Q: QKV, KT: QKVT, V: QKV, S: Scale, RB: Bias, A: Mask,
         for j in wl.static_range(2):
             n = (64, 16)[j]
             col = j * 64
-            keep = wl.mask(starts=((b * heads + h) * N + i, col), sizes=(m, n), dtype=wl.f32,
-                           body=lambda r, c: wl.dropout_scale(seed, r * N + c,
-                                                              drop_p, inv_keep))
-            p = wl.cast((e0, e1)[j] * inv * keep, wl.f16)
+            prob = (e0, e1)[j] * inv
+            if USE_DROPOUT:
+                keep = wl.mask(starts=((b * heads + h) * N + i, col), sizes=(m, n), dtype=wl.f32,
+                               body=lambda r, c: wl.dropout_scale(seed, r * N + c,
+                                                                  drop_p, inv_keep))
+                prob = prob * keep
+            p = wl.cast(prob, wl.f16)
             parts = parts + (wl.gemm(p, vs[j], wl.zeros((m, D), wl.f32)),)
         wl.store(O, wl.cast(parts[0] + parts[1], wl.f16), starts=(b, h, i, 0), mask=qm)
 
@@ -131,10 +140,12 @@ def swinv2_fused_bwd_v3(
         Q: QKV, Key: QKV, QT: QKVT, KT: QKVT, VT: QKVT, S: Scale, RB: Bias, A: Mask,
         RQ: Row, RK: Row, RQT: Col, RKT: Col, LSE: Row, DO: Output, DOT: OutputT,
         DQ: QKV, DK: QKVT, DV: QKVT, DS: DSPart, DR: DRPart,
-        batch: wl.index, heads: wl.index, windows: wl.index, has_mask: wl.index,
-        SeedPtr: Seed, drop_p: wl.f32, inv_keep: wl.f32, chunks: wl.index):
+        batch: wl.index, heads: wl.index, windows: wl.index,
+        SeedPtr: Seed, drop_p: wl.f32, inv_keep: wl.f32, chunks: wl.index,
+        HAS_MASK: wl.constexpr = True, USE_DROPOUT: wl.constexpr = True):
     h = _BlockIdx().y
-    seed = wl.load_u32(SeedPtr)
+    if USE_DROPOUT:
+        seed = wl.load_u32(SeedPtr)
     chunk = _BlockIdx().z
     scale = wl.load(S, starts=(h, 0, 0), shape=(1, 1))
     size = wl.udiv(batch + chunks - 1, chunks)
@@ -146,7 +157,8 @@ def swinv2_fused_bwd_v3(
     dr11 = wl.zeros((16, 16), wl.f32)
     ds = wl.zeros((1, 1), wl.f32)
     for b in wl.PipelinedFor(first, last):
-        w = b % windows
+        if HAS_MASK:
+            w = b % windows
         ks = ()
         kns = ()
         rks = ()
@@ -185,20 +197,26 @@ def swinv2_fused_bwd_v3(
                 n = (64, 16)[j]
                 col = j * 64
                 sm = wl.mem_mask(starts=(i, col), limits=(N, N), shape=(m, n))
-                am = wl.mem_mask(starts=(i, col), limits=(N, has_mask * N), shape=(m, n))
                 cosine = wl.gemm(wl.cast(qh, wl.f16), ks[j], wl.zeros((m, n), wl.f32))
                 bias = wl.load(RB, starts=(h, i, col), shape=(m, n), mask=sm, other=float("-inf"))
-                mask = wl.load(A, starts=(w, i, col), shape=(m, n), mask=am, other=0.)
-                scores = cosine * (scale * LOG2E) + bias * LOG2E + mask * LOG2E
+                scores = cosine * (scale * LOG2E) + bias * LOG2E
+                if HAS_MASK:
+                    mask = wl.load(A, starts=(w, i, col), shape=(m, n), mask=sm, other=0.)
+                    scores = scores + mask * LOG2E
                 p = wl.exp2(scores - lse)
-                keep = wl.mask(starts=((b * heads + h) * N + i, col), sizes=(m, n), dtype=wl.f32,
-                               body=lambda r, c: wl.dropout_scale(seed, r * N + c,
-                                                                  drop_p, inv_keep))
-                dp = wl.gemm(do, vts[j], wl.zeros((m, n), wl.f32)) * keep
+                dp = wl.gemm(do, vts[j], wl.zeros((m, n), wl.f32))
+                if USE_DROPOUT:
+                    keep = wl.mask(starts=((b * heads + h) * N + i, col), sizes=(m, n), dtype=wl.f32,
+                                   body=lambda r, c: wl.dropout_scale(seed, r * N + c,
+                                                                      drop_p, inv_keep))
+                    dp = dp * keep
+                    pd = wl.cast(p * keep, wl.f16)
+                else:
+                    pd = wl.cast(p, wl.f16)
                 cosines = cosines + (cosine,)
                 probs = probs + (p,)
                 dps = dps + (dp,)
-                pds = pds + (wl.cast(p * keep, wl.f16),)
+                pds = pds + (pd,)
 
             delta = (wl.reduce(probs[0] * dps[0], axis=1, kind="add") +
                      wl.reduce(probs[1] * dps[1], axis=1, kind="add"))
@@ -263,6 +281,12 @@ def swinv2_fused_bwd_v3(
 
 
 KERNELS = (swinv2_fused_fwd_v3, swinv2_fused_bwd_v3)
+SPECIALIZATIONS = ((False, False), (True, False), (False, True), (True, True))
+
+
+@lru_cache(maxsize=16)
+def _specialize(kernel, has_mask, use_dropout):
+    return kernel.specialize(HAS_MASK=bool(has_mask), USE_DROPOUT=bool(use_dropout))
 
 
 def _forward_buffers(qkv):
@@ -273,8 +297,8 @@ def _forward_buffers(qkv):
 
 
 def _mask_args(mask, seed, p):
-    # mask 为空时传入 bias[:1] 占位，has_mask=0 屏蔽所有 mask 访存。
-    return len(mask) or 1, int(bool(len(mask))), seed.view(1, 1), p, 1. / (1. - p)
+    # mask 为空时传入 bias[:1] 占位，并通过 HAS_MASK=False 编译期裁剪访存。
+    return len(mask) or 1, seed.view(1, 1), p, 1. / (1. - p)
 
 
 def _num_chunks(batch, heads):
@@ -294,8 +318,11 @@ def _forward(qkv: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, mask: t
     out, lse, rq, rk = _forward_buffers(qkv)
     o = out.view(batch, N, heads, D).transpose(1, 2)
     q, k, v = _qkv_views(qkv)
-    _launch(swinv2_fused_fwd_v3, q, k.mT, v, scale, bias, mask if len(mask) else bias[:1],
-            rq, rk.mT, o, lse, batch, heads, *_mask_args(mask, seed, p), hsaco=fwd_hsaco)
+    has_mask = bool(len(mask))
+    use_dropout = bool(p > 0.0)
+    _launch(swinv2_fused_fwd_v3, q, k.mT, v, scale, bias, mask if has_mask else bias[:1],
+            rq, rk.mT, o, lse, batch, heads, *_mask_args(mask, seed, p),
+            hsaco=fwd_hsaco, has_mask=has_mask, use_dropout=use_dropout)
     return out, lse, rq, rk
 
 
@@ -318,9 +345,12 @@ def _backward(grad: torch.Tensor, qkv: torch.Tensor, scale: torch.Tensor, bias: 
     chunks = _num_chunks(batch, heads)
     ds = scale.new_empty((chunks, heads, 1, 1))
     dr = bias.new_empty((chunks, heads, N, N))
-    _launch(swinv2_fused_bwd_v3, q, k, q.mT, k.mT, v.mT, scale, bias, mask if len(mask) else bias[:1],
+    has_mask = bool(len(mask))
+    use_dropout = bool(p > 0.0)
+    _launch(swinv2_fused_bwd_v3, q, k, q.mT, k.mT, v.mT, scale, bias, mask if has_mask else bias[:1],
             rq, rk, rq.mT, rk.mT, lse, do, do.mT, dq, dk.mT, dv.mT, ds, dr,
-            batch, heads, *_mask_args(mask, seed, p), chunks, hsaco=bwd_hsaco)
+            batch, heads, *_mask_args(mask, seed, p), chunks,
+            hsaco=bwd_hsaco, has_mask=has_mask, use_dropout=use_dropout)
     return dqkv, ds.sum(0), dr.sum(0)
 
 
@@ -435,7 +465,7 @@ class _CpuTiles:
         destination[cls._region(starts, (m, n))] = value[..., :m, :n]
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=32)
 def _compiled(kernel, hsaco):
     if hsaco:
         return load_kernel(hsaco, metadata=kernel.metadata)
@@ -445,9 +475,11 @@ def _compiled(kernel, hsaco):
 _CAPTURE = ContextVar("swinv2_benchmark_calls", default=None)
 
 
-def _launch(kernel, *args, hsaco=""):
+def _launch(kernel, *args, hsaco="", has_mask=None, use_dropout=None):
+    target = (_specialize(kernel, has_mask, use_dropout)
+              if has_mask is not None or use_dropout is not None else kernel)
     if hsaco or args[0].is_cuda:
-        compiled = _compiled(kernel, hsaco)
+        compiled = _compiled(target, hsaco)
         calls = _CAPTURE.get()
         if calls is not None:
             calls.append((compiled, args))
@@ -456,7 +488,7 @@ def _launch(kernel, *args, hsaco=""):
     # 复用装饰器捕获的原函数，局部替换 intrinsic，不改变全局 wl。
     from weft.metadata import evaluate
 
-    meta = kernel.metadata
+    meta = target.metadata
     dims = {a.name: v for a, v in zip(meta.arguments, args, strict=True) if a.name in meta.symbols}
     nx, ny, nz = meta.launch_config(**dims)["gridDims"]
     for arg, buf in zip(meta.arguments, args):
@@ -464,19 +496,20 @@ def _launch(kernel, *args, hsaco=""):
             shape = tuple(evaluate(x, dims) for x in arg.type.shape)
             strides = tuple(evaluate(x, dims) for x in arg.type.physical_strides)
             if buf.shape != shape or any(n > 1 and a != s for n, a, s in zip(shape, buf.stride(), strides)):
-                raise ValueError(f"{kernel.__name__}: invalid layout for {arg.name}")
+                raise ValueError(f"{target.__name__}: invalid layout for {arg.name}")
     idx = SimpleNamespace(y=torch.arange(ny))
-    scope = dict(kernel.globals(), wl=_CpuTiles, _BlockIdx=lambda: idx)
-    body = FunctionType(kernel.function.__code__, scope)
+    scope = dict(target.globals(), wl=_CpuTiles, _BlockIdx=lambda: idx)
+    body = FunctionType(target.function.__code__, scope)
+    constexpr_kwargs = meta.constexpr_map
     # 仅 CPU 解释器分批执行，避免为完整 High 形状展开整个 grid。
     for idx.x in range(nx):
-        if kernel is swinv2_fused_bwd_v3:
+        if target.__name__ == swinv2_fused_bwd_v3.__name__:
             for idx.z in range(nz):
-                body(*args)
+                body(*args, **constexpr_kwargs)
         else:
             for start in range(0, nz, 32):
                 idx.z = torch.arange(start, min(start + 32, nz))[:, None]
-                body(*args)
+                body(*args, **constexpr_kwargs)
 
 
 @lru_cache(maxsize=16)
@@ -496,6 +529,51 @@ def _hsaco_paths(paths):
     return _validated_hsaco_paths(str(paths[0]), str(paths[1]))
 
 
+@lru_cache(maxsize=8)
+def _discover_hsaco_variants(directory):
+    """按 metadata.json 中的 constexpr 取值发现前/反向各特化版本的 HSACO。"""
+    discovered = load_kernel_variants(directory)
+    fwd_by_spec = {}
+    bwd_by_spec = {}
+    for (name, _), compiled in discovered.items():
+        if name not in (swinv2_fused_fwd_v3.__name__, swinv2_fused_bwd_v3.__name__):
+            continue
+        cmap = compiled.metadata.constexpr_map
+        if "HAS_MASK" not in cmap or "USE_DROPOUT" not in cmap:
+            continue
+        spec = (bool(cmap["HAS_MASK"]), bool(cmap["USE_DROPOUT"]))
+        bucket = fwd_by_spec if name == swinv2_fused_fwd_v3.__name__ else bwd_by_spec
+        bucket[spec] = str(compiled.hsaco)
+    variants = {}
+    for spec in sorted(set(fwd_by_spec) & set(bwd_by_spec)):
+        variants[spec] = (fwd_by_spec[spec], bwd_by_spec[spec])
+    if not variants:
+        raise ValueError(
+            f"no paired swinv2_fused_fwd_v3 / swinv2_fused_bwd_v3 HSACO variants "
+            f"with metadata.json found in: {directory}")
+    return variants
+
+
+def _resolve_hsaco_pair(hsaco_paths, has_mask, use_dropout):
+    if hsaco_paths is None:
+        return ("", "")
+    spec = (bool(has_mask), bool(use_dropout))
+    if isinstance(hsaco_paths, (str, Path)):
+        variants = _discover_hsaco_variants(str(Path(hsaco_paths).expanduser().resolve()))
+        if spec not in variants:
+            raise ValueError(
+                f"missing compiled HSACO variant for HAS_MASK={spec[0]}, USE_DROPOUT={spec[1]}; "
+                f"available={sorted(variants)}")
+        return variants[spec]
+    if isinstance(hsaco_paths, dict):
+        if spec not in hsaco_paths:
+            raise ValueError(
+                f"missing HSACO variant for HAS_MASK={spec[0]}, USE_DROPOUT={spec[1]}; "
+                f"available={sorted(hsaco_paths)}")
+        return _hsaco_paths(hsaco_paths[spec])
+    return _hsaco_paths(hsaco_paths)
+
+
 @lru_cache(maxsize=16)
 def _empty_mask(device):
     return torch.empty((0, N, N), dtype=torch.float32, device=device)
@@ -513,7 +591,14 @@ def _is_compiling():
 
 def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0, training=True,
                                *, hsaco_paths=None):
-    """(B_,72,3,H,64) -> (B_,72,H*64)。hsaco_paths 为可选的 (fwd, bwd) 两个 v3 文件。"""
+    """(B_,72,3,H,64) -> (B_,72,H*64)。
+
+    hsaco_paths 可选：
+    - None：按 (HAS_MASK, USE_DROPOUT) 动态编译对应特化版本；
+    - 目录路径（str/Path）：扫描 metadata.json 自动按 constexpr 分发对应 HSACO；
+    - dict：{(has_mask, use_dropout): (fwd_hsaco, bwd_hsaco)}；
+    - (fwd_hsaco, bwd_hsaco)：固定使用指定的一对二进制文件。
+    """
     if qkv.ndim != 5 or qkv.shape[1:3] != (N, 3) or qkv.shape[-1] != D:
         raise ValueError(f"expected (B_,72,3,H,64), got {tuple(qkv.shape)}")
     batch, _, _, heads, _ = qkv.shape
@@ -523,8 +608,8 @@ def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0,
         raise ValueError("drop_p must be in [0, 1)")
     if qkv.device.type != "cpu" and not (qkv.is_cuda and torch.version.hip):
         raise RuntimeError("SwinV2 requires HIP PyTorch or CPU DSL interpretation")
-    binaries = ("", "") if hsaco_paths is None else _hsaco_paths(hsaco_paths)
     compiling = _is_compiling()
+    has_mask = attn_mask is not None
     if attn_mask is None:
         attn_mask = rel_bias.new_empty((0, N, N), dtype=torch.float32) if compiling else _empty_mask(qkv.device)
     else:
@@ -537,7 +622,9 @@ def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0,
     if any(x.device != qkv.device for x in (scale, rel_bias, attn_mask)):
         raise ValueError("all inputs must be on the same device")
     p = float(drop_p) if training else 0.
-    if p:
+    use_dropout = p > 0.0
+    binaries = _resolve_hsaco_pair(hsaco_paths, has_mask, use_dropout)
+    if use_dropout:
         seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv.device)
     else:
         seed = qkv.new_zeros((1,), dtype=torch.int32) if compiling else _zero_seed(qkv.device)
@@ -768,6 +855,8 @@ def run(argv=None):
                         help="compile to LLVM, check DSL on CPU, build and check on HIP, or check existing HSACOs")
     parser.add_argument("--hsaco", "--hsacopath", nargs=2, metavar=("FWD", "BWD"),
                         help="forward and backward v3 binaries for --stage run")
+    parser.add_argument("--hsaco-dir",
+                        help="directory of specialized build outputs (with metadata.json) for --stage run")
     parser.add_argument("--fwd-hsaco", "--hsaco-fwd", help="forward binary")
     parser.add_argument("--bwd-hsaco", "--hsaco-bwd", help="fused backward binary")
     parser.add_argument("--device", type=int, default=0, help="HIP device index")
@@ -785,19 +874,28 @@ def run(argv=None):
     named = (args.fwd_hsaco, args.bwd_hsaco)
     paths = None
     if args.stage == "run":
-        if args.hsaco and any(named):
-            parser.error("use either --hsaco or named HSACO options")
-        if not args.hsaco and not all(named):
-            parser.error("--stage run requires --hsaco FWD BWD or matching named options")
+        modes = sum(bool(x) for x in (args.hsaco, args.hsaco_dir, any(named)))
+        if modes > 1:
+            parser.error("use either --hsaco, --hsaco-dir, or named HSACO options")
+        if modes == 0 or (any(named) and not all(named)):
+            parser.error("--stage run requires --hsaco FWD BWD, --hsaco-dir DIR, or matching named options")
         try:
-            paths = _hsaco_paths(args.hsaco or named)
+            if args.hsaco_dir:
+                paths = _discover_hsaco_variants(str(Path(args.hsaco_dir).expanduser().resolve()))
+            else:
+                paths = _hsaco_paths(args.hsaco or named)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
-    elif args.hsaco or any(named):
+    elif args.hsaco or args.hsaco_dir or any(named):
         parser.error("HSACO paths require --stage run")
     if args.stage == "compile":
+        specs = [{"HAS_MASK": has_mask, "USE_DROPOUT": use_dropout}
+                 for has_mask, use_dropout in SPECIALIZATIONS]
         for kernel in KERNELS:
-            print(kernel(stage="compile", output_dir=args.output_dir, gpu_arch="gfx936"), flush=True)
+            bundle = compile_kernel_variants(
+                kernel, specs, stage="llvm", output_dir=args.output_dir, gpu_arch="gfx936")
+            symbols = ", ".join(item.metadata.symbol for item in bundle.variants)
+            print(f"{kernel.__name__} -> {bundle.llvm_ir} (variants: {symbols})", flush=True)
         return
     if args.stage in ("compile-run", "run"):
         from weft.runtime import require_hip
@@ -805,14 +903,21 @@ def run(argv=None):
         if not 0 <= args.device < torch.cuda.device_count():
             parser.error(f"HIP device {args.device} is unavailable")
         device = f"cuda:{args.device}"
-        if paths:
+        if isinstance(paths, dict):
+            for (has_mask, use_dropout), (fwd_path, bwd_path) in sorted(paths.items()):
+                print(f"[HAS_MASK={has_mask}, USE_DROPOUT={use_dropout}] "
+                      f"{swinv2_fused_fwd_v3.__name__} = {fwd_path}", flush=True)
+                print(f"[HAS_MASK={has_mask}, USE_DROPOUT={use_dropout}] "
+                      f"{swinv2_fused_bwd_v3.__name__} = {bwd_path}", flush=True)
+        elif paths:
             for kernel, path in zip(KERNELS, paths):
                 print(f"{kernel.__name__} = {path}", flush=True)
     else:
         device = "cpu"
         torch.set_num_threads(min(torch.get_num_threads(), 8))
         for kernel in KERNELS:
-            wl.compile(kernel)
+            for has_mask, use_dropout in SPECIALIZATIONS:
+                wl.compile(_specialize(kernel, has_mask, use_dropout))
     print(f"Checking {args.stage} on {device} against PyTorch FP32 (relative L2 < 0.002)", flush=True)
     if args.repeat:
         timer = "CPU DSL interpreter (wall clock)"

@@ -109,38 +109,60 @@ class Launcher:
             stream = torch.cuda.current_stream()
             functions = {}
             param_cache = {}
-            token = cls._session.set((device, stream.cuda_stream, stack, functions, param_cache))
+            modules = {}
+            token = cls._session.set((device, stream.cuda_stream, stack, functions, param_cache, modules))
             try:
                 yield
             finally:
                 cls._session.reset(token)
                 functions.clear()
                 param_cache.clear()
+                modules.clear()
                 stream.synchronize()
 
     @staticmethod
-    def _load_function(stack, path, kernel_name, *, use_cuda=False):
+    def _load_module(stack, path, *, use_cuda=False):
         if use_cuda:
             cuda = _CUDA()
-            module, function = ctypes.c_void_p(), ctypes.c_void_p()
+            module = ctypes.c_void_p()
             cuda.module_load(ctypes.byref(module), str(path).encode())
 
             def unload():
                 cuda.module_unload(module)
 
             stack.callback(unload)
-            cuda.module_get_function(ctypes.byref(function), module, kernel_name.encode())
-            return cuda, function
+            return cuda, module
         hip = _HIP()
-        module, function = ctypes.c_void_p(), ctypes.c_void_p()
+        module = ctypes.c_void_p()
         hip.check(hip.lib.hipModuleLoad(ctypes.byref(module), str(path).encode()))
 
         def unload():
             hip.check(hip.lib.hipModuleUnload(module))
 
         stack.callback(unload)
-        hip.check(hip.lib.hipModuleGetFunction(ctypes.byref(function), module, kernel_name.encode()))
-        return hip, function
+        return hip, module
+
+    @staticmethod
+    def _get_function(backend, module, kernel_name, *, use_cuda=False):
+        function = ctypes.c_void_p()
+        if use_cuda:
+            backend.module_get_function(ctypes.byref(function), module, kernel_name.encode())
+        else:
+            backend.check(backend.lib.hipModuleGetFunction(
+                ctypes.byref(function), module, kernel_name.encode()))
+        return function
+
+    @classmethod
+    def _load_function(cls, stack, path, kernel_name, *, use_cuda=False, modules=None):
+        if modules is not None:
+            loaded = modules.get(path)
+            if loaded is None:
+                loaded = cls._load_module(stack, path, use_cuda=use_cuda)
+                modules[path] = loaded
+            backend, module = loaded
+        else:
+            backend, module = cls._load_module(stack, path, use_cuda=use_cuda)
+        return backend, cls._get_function(backend, module, kernel_name, use_cuda=use_cuda)
 
     def __init__(self, metadata):
         self.metadata = metadata
@@ -278,7 +300,7 @@ class Launcher:
     def launch_binary(self, binary, *args, **kwargs):
         arguments, config = self.bind(*args, **kwargs)
         options = {"shared_mem_bytes": config["sharedMemBytes"]} if config["sharedMemBytes"] else {}
-        return loaded_hsaco(binary, self.metadata.name, arguments,
+        return loaded_hsaco(binary, self.metadata.symbol, arguments,
                             config["gridDims"], config["blockDims"], **options)
 
     def launch_resident(self, binary, *args, **kwargs):
@@ -325,17 +347,18 @@ class Launcher:
                 launch()
             return self.extract_outputs(args, kwargs)
         use_cuda = _is_cuda_runtime(torch)
-        _, _, stack, functions, _ = session
-        key = (binary, self.metadata.name)
+        _, _, stack, functions, _, modules = session
+        symbol = self.metadata.symbol
+        key = (binary, symbol)
         entry = functions.get(key)
         if entry is None:
             path = Path(binary).resolve()
             if not path.is_file():
                 raise FileNotFoundError(path)
-            resolved_key = (path, self.metadata.name)
+            resolved_key = (path, symbol)
             entry = functions.get(resolved_key)
             if entry is None:
-                entry = Launcher._load_function(stack, path, self.metadata.name, use_cuda=use_cuda)
+                entry = Launcher._load_function(stack, path, symbol, use_cuda=use_cuda, modules=modules)
                 functions[resolved_key] = entry
             functions[key] = entry
         backend, function = entry
@@ -543,6 +566,7 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
         session = Launcher._session.get()
         if session is not None and session[:2] == (device, stream.cuda_stream):
             _, _, stack, functions = session[:4]
+            modules = session[5] if len(session) > 5 else None
             key = (hsaco_path, kernel_name)
             entry = functions.get(key)
             if entry is None:
@@ -552,7 +576,8 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
                 resolved_key = (path, kernel_name)
                 entry = functions.get(resolved_key)
                 if entry is None:
-                    entry = Launcher._load_function(stack, path, kernel_name, use_cuda=use_cuda)
+                    entry = Launcher._load_function(
+                        stack, path, kernel_name, use_cuda=use_cuda, modules=modules)
                     functions[resolved_key] = entry
                 functions[key] = entry
             backend, function = entry

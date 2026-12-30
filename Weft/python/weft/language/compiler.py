@@ -117,12 +117,14 @@ class Loop:
     automatic: bool = False
 
 
-def compile(kernel, *, stage="graph_ir", verify=True, tool=None, locations=True):
+def compile(kernel, *, stage="graph_ir", verify=True, tool=None, locations=True, constexprs=None):
     """Compile a captured kernel to GraphIR; verification uses WeftGraphOpt."""
     if not isinstance(kernel, Kernel):
         raise TypeError("compile expects a @kernel_global definition")
     if stage != "graph_ir":
         raise ValueError("only stage='graph_ir' is implemented; BlockIR lowering is separate")
+    if constexprs is not None:
+        kernel = kernel.specialize(constexprs)
     module = Compiler(kernel, locations=locations).build()
     return module.verify(tool) if verify else module
 
@@ -152,29 +154,79 @@ class Compiler:
         raise CompileError(f"{self.kernel.filename}:{line}:{col + 1}: {message}\n"
                            f"  {excerpt}\n  {' ' * col}^")
 
-    def resolve_signature(self):
-        """Resolve input declarations without evaluating arbitrary annotations/body."""
+    def resolve_parameters(self):
+        """Resolve runtime ABI declarations and compile-time constexpr declarations."""
         from ..metadata import KernelArgument
         args = self.tree.args
-        if args.vararg or args.kwarg or args.kwonlyargs or args.defaults or args.posonlyargs:
-            self.error("kernel parameters must be positional named arguments without defaults", self.tree)
+        if args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs:
+            self.error("kernel parameters must be positional named arguments", self.tree)
         if self.tree.returns and not (isinstance(self.tree.returns, ast.Constant)
                                       and self.tree.returns.value is None):
             self.error("a global kernel must return None", self.tree.returns)
+        default_offset = len(args.args) - len(args.defaults)
+        # Seed known constexpr bindings so later buffer/shape annotations may reference them.
+        saved_env = dict(self.env)
+        for name, value in getattr(self.kernel, "constexpr_bindings", {}).items():
+            self.env[name] = value
         arguments = []
-        for arg in args.args:
-            if arg.annotation is None:
-                self.error(f"parameter {arg.arg} requires a buffer or scalar type", arg)
-            typ = self.annotation(arg.annotation)
-            if not isinstance(typ, (ty.BufferType, ty.DType)):
-                self.error("kernel parameters must be buffers or scalars, not tiles", arg)
-            if isinstance(typ, ty.DType) and typ not in (ty.index, ty.i1, ty.f16, ty.bf16, ty.f32, ty.f64):
-                self.error("unsupported scalar type", arg)
-            arguments.append(KernelArgument(arg.arg, typ))
-        return tuple(arguments)
+        constexpr_params = []
+        try:
+            for index_pos, arg in enumerate(args.args):
+                if arg.annotation is None:
+                    self.error(f"parameter {arg.arg} requires a buffer, scalar, or constexpr type", arg)
+                default_node = args.defaults[index_pos - default_offset] if index_pos >= default_offset else None
+                typ = self.annotation(arg.annotation)
+                if typ is ty.constexpr:
+                    if default_node is not None:
+                        default_value = self.expr(default_node)
+                        if isinstance(default_value, (Value, ty.DimExpr)):
+                            self.error(f"constexpr default for '{arg.arg}' must be a compile-time constant",
+                                       default_node)
+                        ty.validate_constexpr_value(arg.arg, default_value)
+                        constexpr_params.append((arg.arg, True, default_value))
+                        self.env.setdefault(arg.arg, default_value)
+                    else:
+                        constexpr_params.append((arg.arg, False, None))
+                    continue
+                if default_node is not None:
+                    self.error("only constexpr kernel parameters may have default values", arg)
+                if not isinstance(typ, (ty.BufferType, ty.DType)):
+                    self.error("kernel parameters must be buffers, scalars, or constexpr, not tiles", arg)
+                if isinstance(typ, ty.DType) and typ not in (ty.index, ty.i1, ty.f16, ty.bf16, ty.f32, ty.f64):
+                    self.error("unsupported scalar type", arg)
+                arguments.append(KernelArgument(arg.arg, typ))
+        finally:
+            self.env = saved_env
+        return tuple(arguments), tuple(constexpr_params)
+
+    def resolve_signature(self):
+        """Resolve input declarations without evaluating arbitrary annotations/body."""
+        return self.resolve_parameters()[0]
+
+    def resolve_constexprs(self):
+        """Resolve all declared constexpr parameters using bindings and defaults."""
+        _, constexpr_params = self.resolve_parameters()
+        bindings = getattr(self.kernel, "constexpr_bindings", {})
+        declared = {name for name, _, _ in constexpr_params}
+        unknown = sorted(set(bindings) - declared)
+        if unknown:
+            self.error(f"unknown constexpr parameter(s): {', '.join(unknown)}", self.tree)
+        resolved = []
+        for name, has_default, default_value in constexpr_params:
+            if name in bindings:
+                value = ty.validate_constexpr_value(name, bindings[name])
+            elif has_default:
+                value = default_value
+            else:
+                self.error(f"missing value for constexpr parameter '{name}'", self.tree)
+            resolved.append((name, value))
+        return tuple(resolved)
 
     def signature(self):
         """Use Kernel.signature for both IR arguments and persisted launch metadata."""
+        resolved_constexprs = self.resolve_constexprs()
+        for name, value in resolved_constexprs:
+            self.env[name] = value
         declarations = []
         for argument in self.kernel.signature:
             typ = argument.type
@@ -192,6 +244,8 @@ class Compiler:
             suffix = " {" + ", ".join(attrs) + "}" if attrs else ""
             declarations.append(f"{name}: {typ}{suffix}")
         attributes, metadata, symbols = self.function_metadata()
+        if resolved_constexprs:
+            metadata["constexprs"] = dict(resolved_constexprs)
         return declarations, attributes, metadata, symbols
 
     def build(self):
@@ -199,8 +253,9 @@ class Compiler:
         self.statements(self.tree.body)
         if not self.returned:
             self.builder.line("return", location=True)
-        name = self.kernel.__name__
-        header = f"  func.func @{name}({', '.join(declarations)}) attributes {{{', '.join(attributes)}}} {{"
+        resolved = metadata.get("constexprs", ())
+        symbol = ty.constexpr_symbol(self.kernel.__name__, resolved)
+        header = f"  func.func @{symbol}({', '.join(declarations)}) attributes {{{', '.join(attributes)}}} {{"
         text = "\n".join(["module {", header, *self.builder.lines, "  }", "}", ""])
         return GraphModule(text, self.kernel, metadata, symbols)
 

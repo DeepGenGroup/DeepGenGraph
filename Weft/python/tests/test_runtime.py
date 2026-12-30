@@ -242,6 +242,24 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch', 'sync', 'unload'])
         self.assertIsNone(runtime.Launcher._session.get())
 
+    def test_resident_single_hsaco_shares_module_across_specialized_symbols(self):
+        from weft import load_kernel, KernelMetadata
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
+        m0 = replace(kernel.metadata, constexprs=(('HAS_MASK', False),))
+        m1 = replace(kernel.metadata, constexprs=(('HAS_MASK', True),))
+        self.assertEqual(m0.symbol, f'{kernel.__name__}__HAS_MASK_False')
+        self.assertEqual(m1.symbol, f'{kernel.__name__}__HAS_MASK_True')
+        b0 = load_kernel(self.hsaco, metadata=m0)
+        b1 = load_kernel(self.hsaco, metadata=m1)
+        q, k, v, out = self.inputs
+        with runtime.Launcher.reuse_modules(q.device):
+            b0(q, k, v, out, 17, 11, BATCH)
+            b1(q, k, v, out, 17, 11, BATCH)
+            b0(q, k, v, out, 17, 11, BATCH)
+            # One hipModuleLoad for the shared HSACO, two hipModuleGetFunction lookups.
+            self.assertEqual(self.events, ['load', 'lookup', 'launch', 'lookup', 'launch', 'launch'])
+        self.assertEqual(self.events[-2:], ['sync', 'unload'])
+
     def test_split_d_checks_dma_input_alignment_at_launch(self):
         path = EXAMPLE.with_name('mha_causal_dynshape_tileD.py')
         kernel = runpy.run_path(str(path))[path.stem]

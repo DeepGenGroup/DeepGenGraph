@@ -6,9 +6,10 @@ import textwrap
 
 
 class Kernel:
-    def __init__(self, function, options):
+    def __init__(self, function, options, constexpr_bindings=None):
         self.function = function
         self.options = dict(options)
+        self.constexpr_bindings = dict(constexpr_bindings) if constexpr_bindings else {}
         self.__name__ = function.__name__
         self.__doc__ = function.__doc__
         self.filename = inspect.getsourcefile(function) or "<kernel>"
@@ -27,6 +28,40 @@ class Kernel:
 
     def get_ast(self):
         return self.ast
+
+    @property
+    def constexpr_params(self):
+        """Declared constexpr parameters as ``(name, has_default, default_value)`` tuples."""
+        from .compiler import Compiler
+        return Compiler(self, locations=False).resolve_parameters()[1]
+
+    @property
+    def constexprs(self):
+        """Resolved compile-time constant bindings in declaration order."""
+        from .compiler import Compiler
+        return Compiler(self, locations=False).resolve_constexprs()
+
+    def specialize(self, bindings=None, /, **kwargs):
+        """Return a new Kernel view with compile-time ``constexpr`` parameter bindings."""
+        from .types import validate_constexpr_value
+        merged = dict(self.constexpr_bindings)
+        if bindings is not None:
+            if not isinstance(bindings, dict):
+                raise TypeError("specialize expects a dict or keyword arguments")
+            for name, value in bindings.items():
+                if name in kwargs:
+                    raise TypeError(f"duplicate constexpr argument: {name}")
+                merged[name] = value
+        merged.update(kwargs)
+        declared = {name for name, _, _ in self.constexpr_params}
+        for name, value in merged.items():
+            if name not in declared:
+                raise ValueError(f"{self.__name__}: unknown constexpr parameter '{name}'")
+            validate_constexpr_value(name, value)
+        specialized = copy.copy(self)
+        specialized.options = dict(self.options)
+        specialized.constexpr_bindings = merged
+        return specialized
 
     @property
     def metadata(self):

@@ -1,7 +1,77 @@
 """User-visible types and symbolic host-side shape expressions."""
 from dataclasses import dataclass
+import hashlib
+import json
+import math
 import operator
 import re
+
+
+class _ConstExprType:
+    """Marker annotation for compile-time constant kernel parameters."""
+
+    def __repr__(self):
+        return "constexpr"
+
+    def __str__(self):
+        return "constexpr"
+
+
+constexpr = _ConstExprType()
+
+
+def validate_constexpr_value(name, value):
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"constexpr parameter '{name}' must be a finite float")
+        return value
+    raise TypeError(
+        f"constexpr parameter '{name}' must be bool, int, finite float, str, or None; "
+        f"got {type(value).__name__}")
+
+
+def constexpr_key(constexprs):
+    """Type-preserving hashable key for specialization lookup (distinguishes bool from int)."""
+    items = constexprs.items() if isinstance(constexprs, dict) else constexprs
+    return tuple((name, type(value).__name__, value) for name, value in items)
+
+
+def constexpr_specialization_id(kernel_name, constexprs):
+    items = tuple(constexprs.items()) if isinstance(constexprs, dict) else tuple(constexprs)
+    if not items:
+        return ""
+    payload = json.dumps(
+        [kernel_name, [[k, type(v).__name__, v] for k, v in items]],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
+def constexpr_variant_suffix(constexprs):
+    items = tuple(constexprs.items()) if isinstance(constexprs, dict) else tuple(constexprs)
+    if not items:
+        return ""
+    parts = []
+    for k, v in items:
+        token = re.sub(r"[^A-Za-z0-9_]+", "_", str(v))
+        parts.append(f"{k}_{token}")
+    return "__".join(parts)
+
+
+def constexpr_symbol(kernel_name, constexprs):
+    """Return a valid, collision-free GPU entry symbol for a specialized kernel."""
+    items = tuple(constexprs.items()) if isinstance(constexprs, dict) else tuple(constexprs)
+    if not items:
+        return kernel_name
+    suffix = constexpr_variant_suffix(items)
+    # bool ('True'/'False') and non-negative int ('0'/'1'/...) never collide.
+    # For other types (negative int, float, str, None), append a short hash to avoid collisions.
+    simple = all(type(v) is bool or (type(v) is int and v >= 0) for _, v in items)
+    if simple:
+        return f"{kernel_name}__{suffix}"
+    return f"{kernel_name}__{suffix}__{constexpr_specialization_id(kernel_name, items)[:8]}"
 
 
 @dataclass(frozen=True)

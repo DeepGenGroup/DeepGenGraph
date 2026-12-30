@@ -94,6 +94,9 @@ class CompiledKernel:
                         artifacts={name: os.path.relpath(getattr(self, name), self.directory) for name in
                                    ("graph_ir", "block_ir", "llvm_ir", "hsaco")
                                    if getattr(self, name) is not None})
+        if self.metadata.constexprs:
+            manifest["constexprs"] = self.metadata.constexpr_map
+            manifest["specialization_id"] = self.metadata.specialization_id
         path.write_text(json.dumps(manifest, indent=2) + "\n")
 
     @classmethod
@@ -123,15 +126,19 @@ class ParsedKernel:
     metadata: KernelMetadata
 
 
-def parse_and_get_ast(kernel):
+def parse_and_get_ast(kernel, *, constexprs=None):
     """Inspect the signature and launch declaration, without compiling the body."""
     if not isinstance(kernel, Kernel):
         raise TypeError("parse_and_get_ast expects a @kernel_global definition")
+    if constexprs is not None:
+        kernel = kernel.specialize(constexprs)
     frontend = ASTCompiler(kernel, locations=True)
     frontend.signature()
+    resolved_constexprs = frontend.resolve_constexprs()
     metadata = KernelMetadata(kernel.__name__, kernel.signature,
                               tuple(kernel.options["grid"]), tuple(kernel.options["block"]),
-                              tuple(kernel.options.get("outputs", ())))
+                              tuple(kernel.options.get("outputs", ())),
+                              constexprs=resolved_constexprs)
     return ParsedKernel(kernel, kernel.ast, metadata)
 
 
@@ -143,6 +150,7 @@ def ast_to_graphir(parsed, *, output_dir=None, verify=False):
     from copy import copy, deepcopy
     kernel = copy(parsed.kernel)
     kernel._ast = deepcopy(parsed.ast)
+    kernel.constexpr_bindings = dict(getattr(parsed.kernel, "constexpr_bindings", {}))
     current = parse_and_get_ast(kernel)
     module = compile_graph(kernel, verify=verify)
     # A copied Python frontend need not live in a writable source checkout.
@@ -151,7 +159,9 @@ def ast_to_graphir(parsed, *, output_dir=None, verify=False):
                       else Path.cwd() / "weft-build")
     parent = Path(output_dir or default_output).expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix=kernel.__name__ + "-", dir=parent))
+    suffix = current.metadata.variant_suffix
+    prefix = f"{kernel.__name__}-{suffix}-" if suffix else kernel.__name__ + "-"
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     result = CompiledKernel(module, directory, directory / "kernel.graph.mlir", current.metadata)
     module.write(result.graph_ir)
     result.metadata.write(directory / "metadata.json")
@@ -480,7 +490,8 @@ def llvmir_to_binary(compiled, *, toolchain=None, codegen=None,
 
 def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=None,
                    codegen=None, timeout=600, opt_level=3, env=None,
-                   pipeline=None, llvm_dir=None, rocm_bc=None, gpu_arch=None):
+                   pipeline=None, llvm_dir=None, rocm_bc=None, gpu_arch=None,
+                   constexprs=None):
     """Compose the independent stages; never import torch or launch a GPU.
 
     Each build uses an isolated directory. Missing binary tools stop at LLVM;
@@ -489,6 +500,10 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=None,
     if stage not in ("graph_ir", "block_ir", "llvm", "hsaco", "cubin"):
         raise ValueError("stage must be graph_ir, block_ir, llvm, hsaco or cubin")
     _validate_build(timeout, opt_level)
+    if constexprs is not None:
+        if not isinstance(kernel, Kernel):
+            raise TypeError("constexprs requires a @kernel_global definition")
+        kernel = kernel.specialize(constexprs)
     if pipeline is None and isinstance(kernel, Kernel):
         pipeline = kernel.options.get("pipeline")
     config = PipelineConfig.load(pipeline)
@@ -508,6 +523,209 @@ def compile_kernel(kernel, *, output_dir=None, stage="hsaco", compiler=None,
         llvmir_to_binary(compiled, codegen=codegen, timeout=timeout, opt_level=opt_level,
                          env=environment, toolchain=toolchain)
     return compiled
+
+
+_STATIC_SHARED_GLOBAL_RE = re.compile(
+    r'^(@[A-Za-z0-9_.$]+)\s*=\s*(?:(?:dso_local|unnamed_addr|local_unnamed_addr)\s+)*'
+    r'(addrspace\(3\)\s+(?:global|constant)\b)',
+    re.M,
+)
+
+
+def _internalize_shared_globals(llvm_text):
+    """Give static LDS globals internal linkage so multiple kernels link cleanly into one module."""
+    return _STATIC_SHARED_GLOBAL_RE.sub(r'\1 = internal \2', llvm_text)
+
+
+def _resolve_llvm_link(toolchain, *, env=None):
+    environment = _environment(env)
+    candidates = []
+    if toolchain is not None and toolchain.llvm_dir is not None:
+        candidates.append(toolchain.llvm_dir / "llvm-link")
+    if environment.get("LLVM_DIR"):
+        candidates.append(Path(environment["LLVM_DIR"]).expanduser().resolve() / "llvm-link")
+    candidates.extend(Path(p) for p in (
+        "/data2/xsl/install/bin/llvm-link",
+        "/workspace/deepgengraph/dtk/aillvm/bin/llvm-link",
+        "/opt/dtk/aillvm/bin/llvm-link",
+        "/opt/rocm/llvm/bin/llvm-link",
+    ))
+    found = shutil.which("llvm-link", path=environment.get("PATH", os.defpath))
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+    return None
+
+
+@dataclass
+class CompiledKernelBundle:
+    """Multiple constexpr specializations linked into one LLVM IR and one HSACO/CUBIN."""
+    kernel_name: str
+    directory: Path
+    llvm_ir: Path
+    variants: tuple[CompiledKernel, ...]
+    hsaco: Path | None = None
+    completed_stage: str = "llvm"
+    skip_reasons: list[str] = field(default_factory=list)
+
+    @property
+    def cubin(self):
+        return self.hsaco
+
+    def variant(self, constexprs=None, /, **kwargs):
+        from .language.types import constexpr_key
+        query = dict(constexprs) if constexprs is not None else {}
+        query.update(kwargs)
+        key = constexpr_key(query)
+        for item in self.variants:
+            if item.metadata.constexpr_key == key:
+                return item
+        raise KeyError(f"{self.kernel_name}: no bundled variant matching constexprs={query}")
+
+
+def compile_kernel_variants(kernel, variants, *, output_dir=None, stage="hsaco",
+                            compiler=None, codegen=None, timeout=600, opt_level=3,
+                            env=None, pipeline=None, llvm_dir=None, rocm_bc=None,
+                            gpu_arch=None):
+    """Compile multiple constexpr specializations into a single LLVM IR and single HSACO/CUBIN.
+
+    Each specialization gets a unique mangled entry symbol (``metadata.symbol``),
+    its static shared-memory globals are internalized to avoid symbol collisions,
+    and all variant LLVM modules are linked via ``llvm-link -S`` into one
+    ``kernel.ll`` that passes directly into ``GenHsaco.sh`` / ``GenCubin.sh``.
+    """
+    if not isinstance(kernel, Kernel):
+        raise TypeError("compile_kernel_variants expects a @kernel_global definition")
+    if stage not in ("llvm", "hsaco", "cubin"):
+        raise ValueError("compile_kernel_variants stage must be llvm, hsaco or cubin")
+    _validate_build(timeout, opt_level)
+    variant_specs = list(variants)
+    if not variant_specs:
+        raise ValueError("compile_kernel_variants requires at least one specialization")
+    if pipeline is None:
+        pipeline = kernel.options.get("pipeline")
+    config = PipelineConfig.load(pipeline)
+    environment = _environment(env)
+    environment.update(config.environment)
+    toolchain = Toolchain.detect(llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch, env=env)
+    codegen_path = _resolve_codegen(codegen, env=environment, is_cuda=toolchain.is_cuda)
+
+    default_output = (REPO_ROOT / "Weft/build/python-kernels"
+                      if (REPO_ROOT / "Weft/CMakeLists.txt").is_file()
+                      else Path.cwd() / "weft-build")
+    parent = Path(output_dir or default_output).expanduser().resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    bundle_dir = Path(tempfile.mkdtemp(prefix=kernel.__name__ + "-bundle-", dir=parent))
+    variants_dir = bundle_dir / "variants"
+    variants_dir.mkdir(parents=True, exist_ok=True)
+
+    seen_keys = set()
+    built_variants = []
+    staged_lls = []
+    for spec in variant_specs:
+        specialized = kernel.specialize(spec)
+        meta = specialized.metadata
+        if meta.constexpr_key in seen_keys:
+            raise ValueError(f"duplicate constexpr specialization: {meta.constexpr_map}")
+        seen_keys.add(meta.constexpr_key)
+        compiled = compile_kernel(
+            specialized, output_dir=variants_dir, stage="llvm", compiler=compiler,
+            codegen=codegen, timeout=timeout, opt_level=opt_level, env=env,
+            pipeline=config, llvm_dir=llvm_dir, rocm_bc=rocm_bc, gpu_arch=gpu_arch)
+        staged = variants_dir / f"{compiled.metadata.symbol}.staged.ll"
+        staged.write_text(_internalize_shared_globals(compiled.llvm_ir.read_text()), encoding="utf-8")
+        staged_lls.append(staged)
+        built_variants.append(compiled)
+
+    merged_ll = bundle_dir / "kernel.ll"
+    if len(staged_lls) == 1:
+        shutil.copyfile(staged_lls[0], merged_ll)
+    else:
+        llvm_link = _resolve_llvm_link(toolchain, env=environment)
+        if llvm_link is None:
+            raise KernelBuildError(
+                "llvm-link not found; required to bundle multiple constexpr variants into one .ll/.hsaco")
+        _invoke([llvm_link, "-S", *staged_lls, "-o", merged_ll],
+                bundle_dir, "link-variants.log", timeout, environment)
+    _check_artifact(merged_ll)
+    if Path(codegen_path).is_file():
+        shutil.copyfile(codegen_path, bundle_dir / ("GenCubin.sh" if toolchain.is_cuda else "GenHsaco.sh"))
+
+    bundle_meta_path = bundle_dir / "metadata.json"
+    bundle_meta = {
+        "version": 1,
+        "bundle": True,
+        "kernel": kernel.__name__,
+        "gpu_arch": toolchain.gpu_arch,
+        "variants": [item.metadata.to_dict() for item in built_variants],
+    }
+    bundle_meta_path.write_text(json.dumps(bundle_meta, indent=2) + "\n", encoding="utf-8")
+
+    bundle = CompiledKernelBundle(
+        kernel_name=kernel.__name__,
+        directory=bundle_dir,
+        llvm_ir=merged_ll,
+        variants=tuple(built_variants),
+        completed_stage="llvm",
+    )
+
+    def _save_bundle():
+        artifacts = {"llvm_ir": os.path.relpath(merged_ll, bundle_dir)}
+        if bundle.hsaco is not None:
+            artifacts["hsaco"] = os.path.relpath(bundle.hsaco, bundle_dir)
+        manifest = {
+            "bundle": True,
+            "kernel": kernel.__name__,
+            "completed_stage": bundle.completed_stage,
+            "skip_reasons": bundle.skip_reasons,
+            "target": toolchain.environment(),
+            "pipeline": config.to_dict(),
+            "variants": [
+                {"symbol": item.metadata.symbol,
+                 "constexprs": item.metadata.constexpr_map,
+                 "specialization_id": item.metadata.specialization_id}
+                for item in built_variants
+            ],
+            "artifacts": artifacts,
+        }
+        (bundle_dir / "build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    _save_bundle()
+    if stage in ("hsaco", "cubin"):
+        default_script = (DEFAULT_CUDA_CODEGEN if toolchain.is_cuda else DEFAULT_CODEGEN).resolve()
+        missing = toolchain.missing() if codegen_path == default_script else []
+        if not codegen_path.is_file():
+            missing.append(str(codegen_path))
+        if missing:
+            bundle.skip_reasons.append("binary generation skipped: missing " + ", ".join(missing))
+            _save_bundle()
+            return bundle
+        binary = bundle_dir / ("kernel.cubin" if toolchain.is_cuda else "kernel.hsaco")
+        log_name = "llvm-to-cubin.log" if toolchain.is_cuda else "llvm-to-hsaco.log"
+        binary.unlink(missing_ok=True)
+        env_run = dict(environment)
+        env_run.update(toolchain.environment())
+        _invoke(["bash", codegen_path, merged_ll, str(opt_level), binary],
+                bundle_dir, log_name, timeout, env_run)
+        _check_artifact(binary)
+        bundle.hsaco = binary
+        bundle.completed_stage = "cubin" if toolchain.is_cuda else "hsaco"
+        updated = []
+        for item in built_variants:
+            meta = item.metadata
+            if meta.gpu_arch != toolchain.gpu_arch:
+                meta = replace(meta, gpu_arch=toolchain.gpu_arch)
+            updated.append(CompiledKernel(
+                module=item.module, directory=bundle_dir, graph_ir=item.graph_ir,
+                metadata=meta, block_ir=item.block_ir, llvm_ir=merged_ll,
+                hsaco=binary, completed_stage=bundle.completed_stage))
+        bundle.variants = tuple(updated)
+        bundle_meta["variants"] = [item.metadata.to_dict() for item in bundle.variants]
+        bundle_meta_path.write_text(json.dumps(bundle_meta, indent=2) + "\n", encoding="utf-8")
+        _save_bundle()
+    return bundle
 
 
 def compile_candidates(kernel, *, pipeline=None, **kwargs):

@@ -6188,7 +6188,13 @@ public:
       rewriter.eraseOp(op);
       return success();
     }
-    for (Operation *user : op.getView().getUsers()) {
+    SmallVector<Operation *> users(op.getView().getUsers().begin(),
+                                   op.getView().getUsers().end());
+    llvm::SmallPtrSet<Operation *, 16> visited;
+    bool changed = false;
+    for (Operation *user : users) {
+      if (!visited.insert(user).second)
+        continue;
       Value buffer = op.getView(), stored;
       SmallVector<Value> indices;
       AffineMap map;
@@ -6263,9 +6269,13 @@ public:
         else
           rewriter.replaceOpWithNewOp<memref::LoadOp>(user, buffer, indices);
       }
-      return success();
+      changed = true;
     }
-    return failure();
+    if (op.getView().use_empty()) {
+      rewriter.eraseOp(op);
+      changed = true;
+    }
+    return success(changed);
   }
 };
 
