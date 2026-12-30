@@ -94,6 +94,11 @@ def _scalar(value, dtype, name):
 class Launcher:
     """A reusable ABI binder built solely from persisted kernel metadata."""
     _session = ContextVar("weft_hip_session", default=None)
+    _DTYPE_NAMES = {"i32": "int32", "f16": "float16", "bf16": "bfloat16",
+                    "f32": "float32", "f64": "float64"}
+    _SCALAR_ABI = {"index": ctypes.c_int64, "i1": ctypes.c_bool,
+                   "f16": ctypes.c_uint16, "bf16": ctypes.c_uint16,
+                   "f32": ctypes.c_float, "f64": ctypes.c_double}
 
     @classmethod
     @contextmanager
@@ -103,12 +108,14 @@ class Launcher:
         with torch.cuda.device(device), ExitStack() as stack:
             stream = torch.cuda.current_stream()
             functions = {}
-            token = cls._session.set((device, stream.cuda_stream, stack, functions))
+            param_cache = {}
+            token = cls._session.set((device, stream.cuda_stream, stack, functions, param_cache))
             try:
                 yield
             finally:
                 cls._session.reset(token)
                 functions.clear()
+                param_cache.clear()
                 stream.synchronize()
 
     @staticmethod
@@ -137,74 +144,215 @@ class Launcher:
 
     def __init__(self, metadata):
         self.metadata = metadata
+        args = metadata.arguments
+        self._names = tuple(arg.name for arg in args)
+        self._name_index = {name: i for i, name in enumerate(self._names)}
+        self._n_args = len(args)
+        self._scalars = tuple(
+            (i, arg.name, arg.type.name, self._SCALAR_ABI[arg.type.name])
+            for i, arg in enumerate(args) if not isinstance(arg.type, BufferType))
+        self._buffers = tuple(
+            (i, arg.name, arg.type, self._DTYPE_NAMES[arg.type.dtype.name], arg.type.alignment or 0)
+            for i, arg in enumerate(args) if isinstance(arg.type, BufferType))
+        symbols = metadata.symbols
+        self._symbol_slots = tuple(
+            (i, arg.name) for i, arg in enumerate(args) if arg.name in symbols)
+        self._output_indices = tuple(self._name_index[name] for name in metadata.outputs)
+        self._layout_cache = {}
 
-    def bind(self, *args, **kwargs):
-        names = [arg.name for arg in self.metadata.arguments]
-        if len(args) > len(names):
+    def _resolve_raw(self, args, kwargs):
+        if not kwargs and len(args) == self._n_args:
+            return args
+        if len(args) > self._n_args:
             raise TypeError("too many kernel arguments")
-        values = dict(zip(names, args))
+        raw = [None] * self._n_args
+        filled = 0
+        for i, value in enumerate(args):
+            raw[i] = value
+            filled += 1
         for name, value in kwargs.items():
-            if name not in names or name in values:
+            idx = self._name_index.get(name)
+            if idx is None or idx < len(args) or raw[idx] is not None:
                 raise TypeError(f"unknown or duplicate kernel argument: {name}")
-            values[name] = value
-        missing = set(names) - values.keys()
-        if missing:
-            raise TypeError(f"missing kernel arguments: {', '.join(sorted(missing))}")
-        bound = {}
-        for arg in self.metadata.arguments:
-            if not isinstance(arg.type, BufferType):
-                bound[arg.name] = _scalar(values[arg.name], arg.type.name, arg.name)
-        dimensions = {name: bound[name].value for name in self.metadata.symbols}
+            raw[idx] = value
+            filled += 1
+        if filled != self._n_args:
+            missing = sorted(name for i, name in enumerate(self._names) if raw[i] is None)
+            raise TypeError(f"missing kernel arguments: {', '.join(missing)}")
+        return raw
+
+    def extract_outputs(self, args, kwargs):
+        indices = self._output_indices
+        if not indices:
+            return None
+        raw = self._resolve_raw(args, kwargs)
+        if len(indices) == 1:
+            return raw[indices[0]]
+        return tuple(raw[i] for i in indices)
+
+    def _layout_plan(self, dim_key):
+        plan = self._layout_cache.get(dim_key)
+        if plan is not None:
+            return plan
+        dimensions = {name: val for (_, name), val in zip(self._symbol_slots, dim_key)}
         config = self.metadata.launch_config(**dimensions)
-        tensors = [arg for arg in self.metadata.arguments if isinstance(arg.type, BufferType)]
-        torch = _torch() if tensors else None
-        device = None
-        for arg in tensors:
-            typ, tensor = arg.type, values[arg.name]
+        grid = _dimensions(config["gridDims"], "grid")
+        block = _dimensions(config["blockDims"], "block")
+        shared = config["sharedMemBytes"]
+        buffer_plans = []
+        for idx, name, typ, dtype_attr, alignment in self._buffers:
             if typ.space != 1:
                 raise ValueError("HIP kernel parameters must use global buffers")
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(f"{arg.name} must be a torch.Tensor")
-            expected_dtype = getattr(torch, {"i32": "int32", "f16": "float16", "bf16": "bfloat16",
-                                             "f32": "float32", "f64": "float64"}[typ.dtype.name])
-            if tensor.dtype != expected_dtype or not tensor.is_cuda:
-                raise ValueError(f"{arg.name} requires a GPU {typ.dtype} buffer")
-            if device is not None and tensor.device != device:
-                raise ValueError("All tensor kernel arguments must be on the same device")
-            device = tensor.device
-            # data_ptr includes storage_offset, even for a contiguous slice.
-            if typ.alignment is not None and tensor.data_ptr() % typ.alignment:
-                raise ValueError(f"{arg.name} requires {typ.alignment}-byte pointer alignment")
             shape = tuple(evaluate(x, dimensions) for x in typ.shape)
             strides = tuple(evaluate(x, dimensions) for x in typ.physical_strides)
             if any(x < 0 for x in strides):
-                raise ValueError(f"{arg.name}: negative buffer strides are unsupported")
-            # Accept a matching logical view or dense physical storage ordered
-            # by declared strides (e.g. logical BHDS K with physical BHSD).
-            logical = tuple(tensor.shape) == shape and all(
-                size == 1 or actual == expected
-                for size, actual, expected in zip(shape, tensor.stride(), strides))
-            order = sorted(range(len(shape)), key=lambda i: (-strides[i], i))
-            physical_shape = tuple(shape[i] for i in order)
+                raise ValueError(f"{name}: negative buffer strides are unsupported")
+            check_dims = tuple((d, strides[d]) for d, extent in enumerate(shape) if extent != 1)
+            order = sorted(range(len(shape)), key=lambda d: (-strides[d], d))
+            physical_shape = tuple(shape[d] for d in order)
             dense, size = True, 1
-            for i in reversed(order):
-                dense &= shape[i] == 1 or strides[i] == size
-                size *= shape[i]
-            physical = dense and tensor.is_contiguous() and tuple(tensor.shape) == physical_shape
-            if not (logical or physical):
-                raise ValueError(f"{arg.name} shape/strides do not match metadata")
+            for d in reversed(order):
+                dense &= shape[d] == 1 or strides[d] == size
+                size *= shape[d]
             span = 1 + sum((extent - 1) * stride for extent, stride in zip(shape, strides))
-            available = tensor.untyped_storage().nbytes() - tensor.storage_offset() * tensor.element_size()
-            if span * tensor.element_size() > available:
-                raise ValueError(f"{arg.name} buffer is smaller than its declared layout")
-            bound[arg.name] = tensor
-        return [bound[name] for name in names], config
+            buffer_plans.append((idx, name, dtype_attr, typ.dtype, alignment,
+                                 shape, check_dims, physical_shape if dense else None, span))
+        plan = (config, grid, block, shared, tuple(buffer_plans))
+        if len(self._layout_cache) >= 64:
+            self._layout_cache.clear()
+        self._layout_cache[dim_key] = plan
+        return plan
+
+    def _validate_buffers(self, raw, buffer_plans, torch, ptr_storage=None):
+        Tensor = torch.Tensor
+        device = None
+        for idx, name, dtype_attr, dtype_obj, alignment, shape, check_dims, physical_shape, span in buffer_plans:
+            tensor = raw[idx]
+            if not isinstance(tensor, Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor")
+            if tensor.dtype != getattr(torch, dtype_attr) or not tensor.is_cuda:
+                raise ValueError(f"{name} requires a GPU {dtype_obj} buffer")
+            t_device = tensor.device
+            if device is None:
+                device = t_device
+            elif t_device != device:
+                raise ValueError("All tensor kernel arguments must be on the same device")
+            # data_ptr includes storage_offset, even for a contiguous slice.
+            if alignment or ptr_storage is not None:
+                ptr = tensor.data_ptr()
+                if alignment and ptr % alignment:
+                    raise ValueError(f"{name} requires {alignment}-byte pointer alignment")
+                if ptr_storage is not None:
+                    ptr_storage[idx].value = ptr
+            t_shape = tuple(tensor.shape)
+            logical = t_shape == shape
+            if logical and check_dims:
+                t_stride = tensor.stride()
+                for d, exp_s in check_dims:
+                    if t_stride[d] != exp_s:
+                        logical = False
+                        break
+            if not logical:
+                if not (physical_shape is not None and tensor.is_contiguous() and t_shape == physical_shape):
+                    raise ValueError(f"{name} shape/strides do not match metadata")
+            esize = tensor.element_size()
+            available = tensor.untyped_storage().nbytes() - tensor.storage_offset() * esize
+            if span * esize > available:
+                raise ValueError(f"{name} buffer is smaller than its declared layout")
+        return device
+
+    def bind(self, *args, **kwargs):
+        raw = self._resolve_raw(args, kwargs)
+        bound = [None] * self._n_args
+        for idx, name, dtype_name, _ in self._scalars:
+            bound[idx] = _scalar(raw[idx], dtype_name, name)
+        dim_key = tuple(bound[idx].value for idx, _ in self._symbol_slots)
+        config, _, _, _, buffer_plans = self._layout_plan(dim_key)
+        if buffer_plans:
+            torch = _torch()
+            self._validate_buffers(raw, buffer_plans, torch)
+            for idx, _, _, _, _ in self._buffers:
+                bound[idx] = raw[idx]
+        return bound, config
 
     def launch_binary(self, binary, *args, **kwargs):
         arguments, config = self.bind(*args, **kwargs)
         options = {"shared_mem_bytes": config["sharedMemBytes"]} if config["sharedMemBytes"] else {}
         return loaded_hsaco(binary, self.metadata.name, arguments,
                             config["gridDims"], config["blockDims"], **options)
+
+    def launch_resident(self, binary, *args, **kwargs):
+        """Fast one-shot launch inside Launcher.reuse_modules without per-call allocations."""
+        session = self._session.get()
+        if session is None:
+            with self.launch_binary(binary, *args, **kwargs) as launch:
+                launch()
+            return self.extract_outputs(args, kwargs)
+        raw = self._resolve_raw(args, kwargs)
+        param_cache = session[4]
+        cached = param_cache.get(self)
+        if cached is None:
+            storage = [None] * self._n_args
+            for idx, _, _, abi in self._scalars:
+                storage[idx] = abi(0)
+            for idx, _, _, _, _ in self._buffers:
+                storage[idx] = ctypes.c_void_p(0)
+            params = (ctypes.c_void_p * self._n_args)(
+                *(ctypes.cast(ctypes.byref(slot), ctypes.c_void_p) for slot in storage))
+            cached = (storage, params)
+            param_cache[self] = cached
+        storage, params = cached
+        for idx, name, dtype_name, abi in self._scalars:
+            val = raw[idx]
+            if dtype_name == "index":
+                if type(val) is int and -(2**63) <= val < 2**63:
+                    storage[idx].value = val
+                else:
+                    storage[idx].value = _scalar(val, dtype_name, name).value
+            elif dtype_name in ("f32", "f64") and type(val) in (int, float):
+                storage[idx].value = val
+            else:
+                storage[idx].value = _scalar(val, dtype_name, name).value
+        dim_key = tuple(storage[idx].value for idx, _ in self._symbol_slots)
+        _, grid, block, shared_mem_bytes, buffer_plans = self._layout_plan(dim_key)
+        torch = require_gpu()
+        device = (self._validate_buffers(raw, buffer_plans, torch, storage)
+                  if buffer_plans else torch.cuda.current_device())
+        stream = torch.cuda.current_stream()
+        stream_id = stream.cuda_stream
+        if session[:2] != (device, stream_id):
+            with self.launch_binary(binary, *args, **kwargs) as launch:
+                launch()
+            return self.extract_outputs(args, kwargs)
+        use_cuda = _is_cuda_runtime(torch)
+        _, _, stack, functions, _ = session
+        key = (binary, self.metadata.name)
+        entry = functions.get(key)
+        if entry is None:
+            path = Path(binary).resolve()
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            resolved_key = (path, self.metadata.name)
+            entry = functions.get(resolved_key)
+            if entry is None:
+                entry = Launcher._load_function(stack, path, self.metadata.name, use_cuda=use_cuda)
+                functions[resolved_key] = entry
+            functions[key] = entry
+        backend, function = entry
+        if use_cuda:
+            shared_mem_bytes = backend.configure_shared_memory(function, shared_mem_bytes)
+            backend.launch_kernel(function, grid, block, shared_mem_bytes,
+                                  ctypes.c_void_p(stream_id), params)
+        else:
+            backend.check(backend.lib.hipModuleLaunchKernel(
+                function, *grid, *block, shared_mem_bytes,
+                ctypes.c_void_p(stream_id), params, None))
+        indices = self._output_indices
+        if not indices:
+            return None
+        if len(indices) == 1:
+            return raw[indices[0]]
+        return tuple(raw[i] for i in indices)
 
 
 def build_launcher(metadata):
@@ -367,38 +515,51 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
     grid, block = _dimensions(grid, "grid"), _dimensions(block, "block")
     if type(shared_mem_bytes) is not int or not 0 <= shared_mem_bytes <= 0xffffffff:
         raise ValueError("shared_mem_bytes must be a nonnegative uint32")
-    path = Path(hsaco_path).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(path)
     torch = require_gpu()
     use_cuda = _is_cuda_runtime(torch)
     args = tuple(kernel_args)  # retains the tensors, not just their device pointers
-    tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-    if any(not tensor.is_cuda for tensor in tensors):
-        raise ValueError("Tensor kernel arguments must be on GPU")
-    device = tensors[0].device if tensors else torch.cuda.current_device()
-    if any(tensor.device != device for tensor in tensors):
-        raise ValueError("All tensor kernel arguments must be on the same device")
+    Tensor = torch.Tensor
+    device = None
     storage = []
     for arg in args:
-        if isinstance(arg, torch.Tensor):
+        if isinstance(arg, Tensor):
+            if not arg.is_cuda:
+                raise ValueError("Tensor kernel arguments must be on GPU")
+            if device is None:
+                device = arg.device
+            elif arg.device != device:
+                raise ValueError("All tensor kernel arguments must be on the same device")
             storage.append(ctypes.c_void_p(arg.data_ptr()))
         elif isinstance(arg, ctypes._SimpleCData):
             storage.append(arg)
         else:
             raise TypeError("Scalar kernel arguments need explicit ctypes ABI types")
+    if device is None:
+        device = torch.cuda.current_device()
     params = (ctypes.c_void_p * len(storage))(
         *(ctypes.cast(ctypes.byref(arg), ctypes.c_void_p) for arg in storage))
     with torch.cuda.device(device), ExitStack() as local:
         stream = torch.cuda.current_stream()
         session = Launcher._session.get()
         if session is not None and session[:2] == (device, stream.cuda_stream):
-            _, _, stack, functions = session
-            key = (path, kernel_name)
-            if key not in functions:
-                functions[key] = Launcher._load_function(stack, path, kernel_name, use_cuda=use_cuda)
-            backend, function = functions[key]
+            _, _, stack, functions = session[:4]
+            key = (hsaco_path, kernel_name)
+            entry = functions.get(key)
+            if entry is None:
+                path = Path(hsaco_path).resolve()
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+                resolved_key = (path, kernel_name)
+                entry = functions.get(resolved_key)
+                if entry is None:
+                    entry = Launcher._load_function(stack, path, kernel_name, use_cuda=use_cuda)
+                    functions[resolved_key] = entry
+                functions[key] = entry
+            backend, function = entry
         else:
+            path = Path(hsaco_path).resolve()
+            if not path.is_file():
+                raise FileNotFoundError(path)
             backend, function = Launcher._load_function(local, path, kernel_name, use_cuda=use_cuda)
             local.callback(stream.synchronize)
         if use_cuda:
@@ -424,6 +585,7 @@ def loaded_hsaco(hsaco_path, kernel_name, kernel_args, grid, block, shared_mem_b
             alive = False
 
 
+_LOADED_HSACO = loaded_hsaco
 loaded_cubin = loaded_hsaco
 
 

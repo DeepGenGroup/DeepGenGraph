@@ -309,7 +309,9 @@ def _backward(grad: torch.Tensor, qkv: torch.Tensor, scale: torch.Tensor, bias: 
               mask: torch.Tensor, seed: torch.Tensor, lse: torch.Tensor, rq: torch.Tensor,
               rk: torch.Tensor, p: float, bwd_hsaco: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, _, _, heads, _ = qkv.shape
-    do = grad.contiguous().view(batch, N, heads, D).transpose(1, 2)
+    if not grad.is_contiguous():
+        grad = grad.contiguous()
+    do = grad.view(batch, N, heads, D).transpose(1, 2)
     dqkv = torch.empty_like(qkv)
     q, k, v = _qkv_views(qkv)
     dq, dk, dv = _qkv_views(dqkv)
@@ -477,16 +479,36 @@ def _launch(kernel, *args, hsaco=""):
                 body(*args)
 
 
-def _hsaco_paths(paths):
-    if not isinstance(paths, (tuple, list)) or len(paths) != 2:
-        raise ValueError("hsaco_paths requires FWD BWD")
+@lru_cache(maxsize=16)
+def _validated_hsaco_paths(fwd_path, bwd_path):
     result = []
-    for kernel, path in zip(KERNELS, paths):
+    for kernel, path in zip(KERNELS, (fwd_path, bwd_path)):
         binary = Path(path).expanduser().resolve()
         if not binary.is_file() or not binary.stat().st_size:
             raise ValueError(f"{kernel.__name__}: missing or empty HSACO file: {binary}")
         result.append(str(binary))
     return tuple(result)
+
+
+def _hsaco_paths(paths):
+    if not isinstance(paths, (tuple, list)) or len(paths) != 2:
+        raise ValueError("hsaco_paths requires FWD BWD")
+    return _validated_hsaco_paths(str(paths[0]), str(paths[1]))
+
+
+@lru_cache(maxsize=16)
+def _empty_mask(device):
+    return torch.empty((0, N, N), dtype=torch.float32, device=device)
+
+
+@lru_cache(maxsize=16)
+def _zero_seed(device):
+    return torch.zeros((1,), dtype=torch.int32, device=device)
+
+
+def _is_compiling():
+    compiler = getattr(torch, "compiler", None)
+    return bool(compiler is not None and compiler.is_compiling())
 
 
 def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0, training=True,
@@ -502,19 +524,38 @@ def swinv2_fused_qkv_attention(qkv, scale, rel_bias, attn_mask=None, drop_p=0.0,
     if qkv.device.type != "cpu" and not (qkv.is_cuda and torch.version.hip):
         raise RuntimeError("SwinV2 requires HIP PyTorch or CPU DSL interpretation")
     binaries = ("", "") if hsaco_paths is None else _hsaco_paths(hsaco_paths)
+    compiling = _is_compiling()
     if attn_mask is None:
-        attn_mask = rel_bias.new_empty((0, N, N), dtype=torch.float32)
+        attn_mask = rel_bias.new_empty((0, N, N), dtype=torch.float32) if compiling else _empty_mask(qkv.device)
     else:
         if attn_mask.ndim != 3 or not len(attn_mask) or attn_mask.shape[1:] != (N, N):
             raise ValueError("expected attn_mask[nW,72,72] with nW > 0")
-        attn_mask = attn_mask.float().contiguous()
+        if attn_mask.dtype != torch.float32:
+            attn_mask = attn_mask.float()
+        if not attn_mask.is_contiguous():
+            attn_mask = attn_mask.contiguous()
     if any(x.device != qkv.device for x in (scale, rel_bias, attn_mask)):
         raise ValueError("all inputs must be on the same device")
     p = float(drop_p) if training else 0.
-    seed = (torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv.device)
-            if p else qkv.new_zeros((1,), dtype=torch.int32))
-    return _forward(qkv.half().contiguous(), scale.float().reshape(heads, 1, 1).contiguous(),
-                    rel_bias.float().contiguous(), attn_mask, p, seed, *binaries)[0]
+    if p:
+        seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv.device)
+    else:
+        seed = qkv.new_zeros((1,), dtype=torch.int32) if compiling else _zero_seed(qkv.device)
+    if qkv.dtype != torch.float16:
+        qkv = qkv.half()
+    if not qkv.is_contiguous():
+        qkv = qkv.contiguous()
+    if scale.dtype != torch.float32:
+        scale = scale.float()
+    if scale.shape != (heads, 1, 1):
+        scale = scale.reshape(heads, 1, 1)
+    if not scale.is_contiguous():
+        scale = scale.contiguous()
+    if rel_bias.dtype != torch.float32:
+        rel_bias = rel_bias.float()
+    if not rel_bias.is_contiguous():
+        rel_bias = rel_bias.contiguous()
+    return _forward(qkv, scale, rel_bias, attn_mask, p, seed, *binaries)[0]
 
 
 def _baseline(qkv, scale, bias, mask, p):

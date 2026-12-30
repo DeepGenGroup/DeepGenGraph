@@ -226,6 +226,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.events[-2:], ['sync', 'unload'])
         self.assertIsNone(runtime.Launcher._session.get())
 
+    def test_resident_compiled_kernel_fast_path(self):
+        from weft import load_kernel
+        kernel = runpy.run_path(str(EXAMPLE))[EXAMPLE.stem]
+        built = load_kernel(self.hsaco, metadata=kernel.metadata)
+        q, k, v, out = self.inputs
+        with runtime.Launcher.reuse_modules(q.device):
+            self.assertIs(built(q, k, v, out, 17, 11, BATCH), out)
+            q.ptr += 16
+            self.assertIs(built(q, k, v, out, 17, 11, BATCH), out)
+            # Dynamic shape change still validates and updates cached layout plan.
+            with self.assertRaisesRegex(ValueError, 'shape/strides'):
+                built(q, k, v, out, 17, 12, BATCH)
+            self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch'])
+        self.assertEqual(self.events, ['load', 'lookup', 'launch', 'launch', 'sync', 'unload'])
+        self.assertIsNone(runtime.Launcher._session.get())
+
     def test_split_d_checks_dma_input_alignment_at_launch(self):
         path = EXAMPLE.with_name('mha_causal_dynshape_tileD.py')
         kernel = runpy.run_path(str(path))[path.stem]

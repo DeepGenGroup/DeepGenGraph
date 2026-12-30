@@ -4,6 +4,7 @@ Dimension expressions are stored as trees, never evaluated as Python source.
 The exported ABI uses one pointer per buffer and signed i64 for index scalars.
 """
 from dataclasses import dataclass
+from functools import cached_property
 import json
 from pathlib import Path
 
@@ -119,7 +120,7 @@ class KernelMetadata:
     def is_cuda(self):
         return self.gpu_arch.startswith("sm_") if self.gpu_arch else self.dynamic_shared_bytes > 0
 
-    @property
+    @cached_property
     def symbols(self):
         result = set()
         for value in self.grid:

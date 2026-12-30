@@ -45,27 +45,41 @@ class CompiledKernel:
 
     completed_stage: str = "graph_ir"
     skip_reasons: list[str] = field(default_factory=list)
+    _launcher: object = field(default=None, init=False, repr=False, compare=False)
+
+    def _get_launcher(self):
+        from .runtime import build_launcher
+        launcher = self._launcher
+        if launcher is None or launcher.metadata is not self.metadata:
+            launcher = build_launcher(self.metadata)
+            self._launcher = launcher
+        return launcher
 
     def launch_config(self, **dimensions):
         return self.metadata.launch_config(**dimensions)
 
     def __call__(self, *args, **kwargs):
         """Launch once and wait for completion; reuse this build for new shapes."""
-        with self.launch(*args, **kwargs) as launch:
+        from . import runtime
+        if self.hsaco is None:
+            raise KernelBuildError("No GPU binary (HSACO/CUBIN) available; run llvmir_to_binary first. " +
+                                   "; ".join(self.skip_reasons))
+        launcher = self._get_launcher()
+        if (runtime.Launcher._session.get() is not None and
+                runtime.loaded_hsaco is runtime._LOADED_HSACO):
+            return launcher.launch_resident(self.hsaco, *args, **kwargs)
+        _check_artifact(self.hsaco)
+        with launcher.launch_binary(self.hsaco, *args, **kwargs) as launch:
             launch()
-        values = dict(zip((arg.name for arg in self.metadata.arguments), args))
-        values.update(kwargs)
-        outputs = tuple(values[name] for name in self.metadata.outputs)
-        return outputs[0] if len(outputs) == 1 else outputs or None
+        return launcher.extract_outputs(args, kwargs)
 
     def launch(self, *args, **kwargs):
         """Keep the module loaded while repeatedly invoking the yielded closure."""
-        from .runtime import build_launcher
         if self.hsaco is None:
             raise KernelBuildError("No GPU binary (HSACO/CUBIN) available; run llvmir_to_binary first. " +
                                    "; ".join(self.skip_reasons))
         _check_artifact(self.hsaco)
-        return build_launcher(self.metadata).launch_binary(self.hsaco, *args, **kwargs)
+        return self._get_launcher().launch_binary(self.hsaco, *args, **kwargs)
 
     @property
     def cubin(self):
