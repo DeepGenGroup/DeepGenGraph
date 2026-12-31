@@ -339,7 +339,51 @@ func.func @replicated_no_bypass(
         ], rep_file)
         assert 'BypassSharedLoads' not in rep_proc.stderr, rep_proc.stderr
         assert 'memref<16x64xf32, 3>' in rep_file.read_text()
-        print('PASS BypassSharedLoads: unmasked/masked reuse_factor=1 bypass and reuse_factor>1 guard')
+
+        # Statically incomplete 64x16xf32 tail tile (starts=(0,64), limits=(72,72)):
+        # SpecializeBlockIO must not emit an always-false full_tile_io scf.if, so
+        # BypassSharedLoads can still bypass the masked 4KB global load.
+        static_partial_ir = """#map = affine_map<() -> (2)>
+func.func @static_partial_bypass(
+    %a: memref<64x16xf16, 3>,
+    %b: memref<16x16xf16, 3>,
+    %rb: memref<?x72x72xf32, 1> {weft.base_alignment = 16 : i64},
+    %out: memref<64x16xf32, 1> {weft.base_alignment = 16 : i64})
+    attributes {thread_num = 256 : i32, weft.block_warps = array<i64: 4, 1>} {
+  %c0 = arith.constant 0 : index
+  %c64 = arith.constant 64 : index
+  %c72 = arith.constant 72 : index
+  %neg_inf = arith.constant 0xFF800000 : f32
+  %scale = arith.constant 1.44269502 : f32
+  %h = gpu.block_id y
+  %zero = weft.zero : memref<64x16xf32>
+  %dot = weft.gemm(%a, %b, %zero) {transA = false, transB = false}
+      : memref<64x16xf16, 3>, memref<16x16xf16, 3>, memref<64x16xf32> -> memref<64x16xf32>
+  %mask = weft.mem_mask(%c0, %c64, %c72, %c72) : tensor<64x16xi1>
+  %rb_shm = weft.alloc_buffer {scope = "shared", alignment = 16} -> memref<64x16xf32, 3>
+  %rb_view = weft.buffer_view %rb[%h, %c0, %c64], ranges = [64, 16]
+      : memref<?x72x72xf32, 1> -> memref<64x16xf32, strided<[72, 1], offset: ?>, 1>
+  weft.copy %rb_view to %rb_shm [#map] mask %mask : tensor<64x16xi1> other %neg_inf
+      : memref<64x16xf32, strided<[72, 1], offset: ?>, 1>, memref<64x16xf32, 3>
+  %rb_s = weft.mul %rb_shm, %scale : memref<64x16xf32, 3>, f32 -> memref<64x16xf32>
+  %sum = weft.add %dot, %rb_s : memref<64x16xf32>, memref<64x16xf32> -> memref<64x16xf32>
+  weft.copy %sum to %out [#map] : memref<64x16xf32>, memref<64x16xf32, 1>
+  return
+}"""
+        sp_file = work / 'static-partial-bypass.mlir'
+        sp_proc = run(static_partial_ir, [
+            '--weft-specialize-block-io',
+            '--weft-promote-gm-to-shm-async',
+            '--convert-weftbase-to-fragment',
+            '--convert-fragment-to-thread',
+            '--finalize-thread-tiling',
+        ], sp_file)
+        assert 'tail-branches=0' in sp_proc.stderr, sp_proc.stderr
+        assert 'BypassSharedLoads: static_partial_bypass: bypassed 1 loads (4096 bytes)' in sp_proc.stderr, sp_proc.stderr
+        sp_text = sp_file.read_text()
+        assert 'memref.alloc() alignment = 16 : memref<64x16xf32, 3>' not in sp_text, sp_text
+        assert 'memref.load %arg2' in sp_text, sp_text
+        print('PASS BypassSharedLoads: unmasked/masked/static-partial reuse_factor=1 bypass and reuse_factor>1 guard')
 
 
 if __name__ == '__main__':

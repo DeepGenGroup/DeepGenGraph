@@ -662,17 +662,17 @@ def _baseline(qkv, scale, bias, mask, p):
 
 
 @lru_cache(maxsize=1)
-def _triton_attention():
-    """延迟加载同目录 triton_swinv2_attn.py 的融合算子，避免 CPU 校验强依赖 Triton。"""
+def _triton_module():
+    """延迟加载同目录 triton_swinv2_attn.py 模块，避免 CPU 校验强依赖 Triton。"""
     if __package__:
         try:
-            from .triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
-            return triton_attn
+            from . import triton_swinv2_attn
+            return triton_swinv2_attn
         except ImportError:
             pass
     try:
-        from triton_swinv2_attn import swinv2_fused_qkv_attention as triton_attn
-        return triton_attn
+        import triton_swinv2_attn
+        return triton_swinv2_attn
     except ImportError:
         import importlib.util
         import sys
@@ -688,7 +688,11 @@ def _triton_attention():
         except BaseException:
             sys.modules.pop("triton_swinv2_attn", None)
             raise
-        return module.swinv2_fused_qkv_attention
+        return module
+
+
+def _triton_attention():
+    return _triton_module().swinv2_fused_qkv_attention
 
 
 def _triton_baseline(qkv, scale, bias, mask, drop_p, training):
@@ -757,30 +761,137 @@ def _benchmark(weft_fn, baseline_fn, inputs, grad, warmup, repeat):
     return {name: tuple(median(column) for column in zip(*rows)) for name, rows in samples.items()}
 
 
-def _kernel_medians(calls, device, warmup, repeat):
-    """参数和流固定，仅重放 Weft 调用。将所有事件入队后再同步。"""
+def _time_single_kernel(fn, device, warmup, repeat):
+    """参数和流固定，仅重放单个 GPU kernel。预热后将所有事件连续入队再统一同步。"""
     from statistics import median
 
     stream = torch.cuda.current_stream(device)
+    events = [(torch.Event(device=device, enable_timing=True),
+               torch.Event(device=device, enable_timing=True))
+              for _ in range(repeat)]
+    for start, end in events:
+        start.record(stream)
+        end.record(stream)
+    for _ in range(warmup):
+        fn()
+    for start, end in events:
+        start.record(stream)
+        fn()
+        end.record(stream)
+    events[-1][1].synchronize()
+    return median(start.elapsed_time(end) for start, end in events)
+
+
+def _triton_kernel_launchers(qkv, scale, bias, mask, grad, drop_p, training):
+    """为 Triton 前/反向纯 kernel 预分配 buffer 并返回 (fwd_fn, bwd_fn) 闭包。"""
+    triton_mod = _triton_module()
+    with torch.no_grad():
+        qkv16 = qkv.detach().to(torch.float16)
+        if qkv16.stride(-1) != 1:
+            qkv16 = qkv16.contiguous()
+        scale_1d = scale.detach().reshape(-1).contiguous()
+        rel_bias = bias.detach().contiguous()
+
+        b_total, n_len, _, heads, d_len = qkv16.shape
+        out_4d = torch.empty((b_total, n_len, heads, d_len), dtype=qkv16.dtype, device=qkv16.device)
+        lse = torch.empty((b_total * heads, n_len), dtype=torch.float32, device=qkv16.device)
+        rq = torch.empty((b_total * heads, n_len), dtype=torch.float32, device=qkv16.device)
+        rk = torch.empty((b_total * heads, n_len), dtype=torch.float32, device=qkv16.device)
+
+        use_drop = bool(training and drop_p > 0.0)
+        if use_drop:
+            seed_t = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=qkv16.device)
+        else:
+            seed_t = torch.zeros((1,), dtype=torch.int32, device=qkv16.device)
+
+        has_mask = mask is not None
+        if has_mask:
+            mk = mask.detach().contiguous()
+            nw = mk.shape[0]
+            mk_strides = (mk.stride(0), mk.stride(1), mk.stride(2))
+        else:
+            mk = rel_bias
+            nw = 1
+            mk_strides = (0, 0, 0)
+
+        inv_keep = 1.0 / (1.0 - drop_p) if use_drop else 1.0
+        fwd_runner = triton_mod._swinv2_fwd_64_16_kernel[(b_total * heads,)]
+        fwd_args = (
+            qkv16, scale_1d, rel_bias, mk, seed_t, out_4d, lse, rq, rk,
+            qkv16.stride(0), qkv16.stride(1), qkv16.stride(2), qkv16.stride(3), qkv16.stride(4),
+            out_4d.stride(0), out_4d.stride(1), out_4d.stride(2), out_4d.stride(3),
+            rel_bias.stride(0), rel_bias.stride(1), rel_bias.stride(2),
+            mk_strides[0], mk_strides[1], mk_strides[2],
+            heads, nw,
+        )
+        fwd_kwargs = dict(
+            HAS_MASK=has_mask,
+            USE_DROPOUT=use_drop,
+            drop_p=float(drop_p),
+            inv_keep_p=float(inv_keep),
+            N=N,
+            D=D,
+            num_warps=4,
+        )
+
+        do_4d = grad.detach().contiguous().view(b_total, n_len, heads, d_len)
+        dqkv = torch.empty((b_total, n_len, 3, heads, d_len), dtype=qkv16.dtype, device=qkv16.device)
+        num_chunks = min(b_total, max(1, (768 + heads - 1) // heads))
+        d_scale_part = torch.empty((num_chunks, heads), dtype=torch.float32, device=qkv16.device)
+        d_rb_part = torch.empty((num_chunks, heads, n_len, n_len), dtype=torch.float32, device=qkv16.device)
+
+        bwd_runner = triton_mod._swinv2_bwd_64_16_unified_kernel[(heads, num_chunks)]
+        bwd_args = (
+            qkv16, scale_1d, rel_bias, mk, seed_t, lse, rq, rk,
+            do_4d, dqkv, d_scale_part, d_rb_part,
+            qkv16.stride(0), qkv16.stride(1), qkv16.stride(2), qkv16.stride(3), qkv16.stride(4),
+            do_4d.stride(0), do_4d.stride(1), do_4d.stride(2), do_4d.stride(3),
+            dqkv.stride(0), dqkv.stride(1), dqkv.stride(2), dqkv.stride(3), dqkv.stride(4),
+            rel_bias.stride(0), rel_bias.stride(1), rel_bias.stride(2),
+            mk_strides[0], mk_strides[1], mk_strides[2],
+            b_total, heads, nw, num_chunks,
+        )
+        bwd_kwargs = dict(
+            HAS_MASK=has_mask,
+            USE_DROPOUT=use_drop,
+            drop_p=float(drop_p),
+            inv_keep_p=float(inv_keep),
+            N=N,
+            D=D,
+            num_warps=4,
+        )
+
+    def fwd_fn():
+        fwd_runner(*fwd_args, **fwd_kwargs)
+
+    def bwd_fn():
+        bwd_runner(*bwd_args, **bwd_kwargs)
+
+    return fwd_fn, bwd_fn
+
+
+def _pure_kernel_benchmark(calls, triton_launchers, device, warmup, repeat):
+    """分别测量 Weft 与 Triton 前向、反向纯 GPU kernel 的中位耗时（ms）。"""
+    stream = torch.cuda.current_stream(device)
     with ExitStack() as stack:
-        forward, backward = (stack.enter_context(binary.launch(*args)) for binary, args in calls)
-        events = [[torch.Event(device=device, enable_timing=True) for _ in range(3)]
-                  for _ in range(repeat)]
-        for row in events:
-            for event in row:
-                event.record(stream)
-        for _ in range(warmup):
-            forward()
-            backward()
-        for start, middle, end in events:
-            start.record(stream)
-            forward()
-            middle.record(stream)
-            backward()
-            end.record(stream)
-        events[-1][-1].synchronize()
-        return tuple(median(row[a].elapsed_time(row[b]) for row in events)
-                     for a, b in ((0, 1), (1, 2), (0, 2)))
+        weft_fwd, weft_bwd = (stack.enter_context(binary.launch(*args)) for binary, args in calls)
+        if triton_launchers is not None:
+            triton_fwd, triton_bwd = triton_launchers
+            # 先执行一轮确保 Triton JIT 完成编译，且 lse/rq/rk 已写入有效数值。
+            triton_fwd()
+            triton_bwd()
+            stream.synchronize()
+            weft_fwd_ms = _time_single_kernel(weft_fwd, device, warmup, repeat)
+            triton_fwd_ms = _time_single_kernel(triton_fwd, device, warmup, repeat)
+            weft_bwd_ms = _time_single_kernel(weft_bwd, device, warmup, repeat)
+            triton_bwd_ms = _time_single_kernel(triton_bwd, device, warmup, repeat)
+            return {
+                "weft": (weft_fwd_ms, weft_bwd_ms),
+                "triton": (triton_fwd_ms, triton_bwd_ms),
+            }
+        weft_fwd_ms = _time_single_kernel(weft_fwd, device, warmup, repeat)
+        weft_bwd_ms = _time_single_kernel(weft_bwd, device, warmup, repeat)
+        return {"weft": (weft_fwd_ms, weft_bwd_ms), "triton": None}
 
 
 def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_paths=None,
@@ -832,18 +943,32 @@ def _check(batch, heads, windows, device, drop_p=0., training=True, *, hsaco_pat
         if not repeat:
             return
         if qkv.is_cuda:
+            print("\n  --- PureKernel ---", flush=True)
             if len(calls) == 2:
-                times = _kernel_medians(calls, qkv.device, warmup, repeat)
-                print(f"  kernel-only median | fwd_ms={times[0]:.6f} bwd_ms={times[1]:.6f} "
-                      f"total_ms={times[2]:.6f}", flush=True)
+                triton_launchers = (
+                    _triton_kernel_launchers(qkv, scale, bias, mask, grad, drop_p, training)
+                    if use_triton else None
+                )
+                pk = _pure_kernel_benchmark(calls, triton_launchers, qkv.device, warmup, repeat)
+                if pk["triton"] is not None:
+                    for phase, ours, ref in zip(("fwd", "bwd"), pk["weft"], pk["triton"]):
+                        speedup = f"{ref / ours:.3f}x" if ours > 0 else "n/a"
+                        print(f"  {phase:<5} median | weft_ms={ours:9.6f}  triton_ms={ref:9.6f}  "
+                              f"speedup={speedup}", flush=True)
+                else:
+                    for phase, ours in zip(("fwd", "bwd"), pk["weft"]):
+                        print(f"  {phase:<5} median | weft_ms={ours:9.6f}", flush=True)
             else:
-                print(f"  kernel-only skipped | expected 2 launches, captured {len(calls)}", flush=True)
+                print(f"  skipped | expected 2 launches, captured {len(calls)}", flush=True)
             calls.clear()
         result = _benchmark(weft_fn, bench_baseline_fn, inputs, grad, warmup, repeat)
+    base_col = "triton_ms" if use_triton else "pytorch_ms"
+    print("\n  --- E2E ---", flush=True)
     for phase, ours, ref in zip(("fwd", "bwd", "total"), result["weft"], result["baseline"]):
         speedup = f"{ref / ours:.3f}x" if ours > 0 else "n/a"
-        print(f"  {phase:<5} median | weft_ms={ours:.6f} baseline_ms={ref:.6f} speedup={speedup}",
+        print(f"  {phase:<5} median | weft_ms={ours:9.6f}  {base_col}={ref:9.6f}  speedup={speedup}",
               flush=True)
+    print(flush=True)
     return result
 
 

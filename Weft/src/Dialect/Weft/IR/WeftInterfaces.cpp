@@ -1,6 +1,7 @@
 #include "Dialect/Weft/IR/WeftDialect.h"
 #include "Dialect/Weft/IR/WeftInterfaces.cpp.inc"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -14,6 +15,53 @@ bool registerValues(Operation *op) {
   };
   return llvm::all_of(op->getOperandTypes(), reg) &&
          llvm::all_of(op->getResultTypes(), reg);
+}
+
+int64_t inferWaveSize(Operation *op) {
+  if (auto f = op->getParentOfType<func::FuncOp>()) {
+    auto threads = f->getAttrOfType<IntegerAttr>("thread_num");
+    auto warps = f->getAttrOfType<DenseI64ArrayAttr>("weft.block_warps");
+    if (threads && warps && warps.size() == 2 && warps[0] > 0 && warps[1] > 0) {
+      int64_t count = warps[0] * warps[1];
+      if (threads.getInt() > 0 && threads.getInt() % count == 0) {
+        int64_t ws = threads.getInt() / count;
+        if (ws == 32 || ws == 64) return ws;
+      }
+    }
+  }
+  return 64;
+}
+
+bool isThreadIdX(Value v) {
+  auto tid = v.getDefiningOp<gpu::ThreadIdOp>();
+  return tid && tid.getDimension() == gpu::Dimension::x;
+}
+
+bool isWaveUniformAffineExpr(AffineExpr expr, unsigned numDims,
+                             ArrayRef<bool> isTidInput, int64_t waveSize) {
+  if (isa<AffineConstantExpr>(expr)) return true;
+  if (auto dim = dyn_cast<AffineDimExpr>(expr))
+    return dim.getPosition() < isTidInput.size() && !isTidInput[dim.getPosition()];
+  if (auto sym = dyn_cast<AffineSymbolExpr>(expr)) {
+    unsigned idx = numDims + sym.getPosition();
+    return idx < isTidInput.size() && !isTidInput[idx];
+  }
+  auto bin = dyn_cast<AffineBinaryOpExpr>(expr);
+  if (!bin) return false;
+  if (bin.getKind() == AffineExprKind::FloorDiv) {
+    auto rhs = dyn_cast<AffineConstantExpr>(bin.getRHS());
+    if (rhs && rhs.getValue() >= waveSize && rhs.getValue() % waveSize == 0) {
+      if (auto dim = dyn_cast<AffineDimExpr>(bin.getLHS());
+          dim && dim.getPosition() < isTidInput.size() && isTidInput[dim.getPosition()])
+        return true;
+      if (auto sym = dyn_cast<AffineSymbolExpr>(bin.getLHS())) {
+        unsigned idx = numDims + sym.getPosition();
+        if (idx < isTidInput.size() && isTidInput[idx]) return true;
+      }
+    }
+  }
+  return isWaveUniformAffineExpr(bin.getLHS(), numDims, isTidInput, waveSize) &&
+         isWaveUniformAffineExpr(bin.getRHS(), numDims, isTidInput, waveSize);
 }
 } // namespace
 
@@ -42,6 +90,40 @@ ControlUniformity getControlUniformity(Value value, unsigned depth) {
   }
   if (isa<WaveAnyOp, SoftmaxRebaseRequiredOp>(op)) return U::Wave;
   if (isa<gpu::BlockIdOp, gpu::BlockDimOp, gpu::GridDimOp>(op)) return U::Workgroup;
+  if (auto apply = dyn_cast<affine::AffineApplyOp>(op)) {
+    AffineMap map = apply.getAffineMap();
+    if (map.getNumResults() == 1) {
+      SmallVector<bool> isTidInput(apply.getNumOperands(), false);
+      bool hasTid = false;
+      U nonTidUniformity = U::Workgroup;
+      for (auto [i, operand] : llvm::enumerate(apply.getOperands())) {
+        if (isThreadIdX(operand)) {
+          isTidInput[i] = true;
+          hasTid = true;
+        } else {
+          nonTidUniformity = meet(nonTidUniformity, getControlUniformity(operand, depth + 1));
+        }
+      }
+      if (hasTid && nonTidUniformity != U::Unknown &&
+          isWaveUniformAffineExpr(map.getResult(0), map.getNumDims(), isTidInput, inferWaveSize(op)))
+        return U::Wave;
+    }
+  }
+  if (auto div = dyn_cast<arith::DivUIOp>(op)) {
+    APInt rhs;
+    int64_t ws = inferWaveSize(op);
+    if (isThreadIdX(div.getLhs()) && matchPattern(div.getRhs(), m_ConstantInt(&rhs)) &&
+        rhs.getSExtValue() >= ws && rhs.getSExtValue() % ws == 0)
+      return U::Wave;
+  }
+  if (auto shr = dyn_cast<arith::ShRUIOp>(op)) {
+    APInt shift;
+    int64_t ws = inferWaveSize(op);
+    if (isThreadIdX(shr.getLhs()) && matchPattern(shr.getRhs(), m_ConstantInt(&shift)) &&
+        shift.getSExtValue() >= 0 && shift.getSExtValue() < 32 &&
+        (int64_t{1} << shift.getSExtValue()) >= ws)
+      return U::Wave;
+  }
   if (!value.getType().isIntOrIndex() ||
       (!isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp>(op) &&
        op->getName().getDialectNamespace() != "arith")) return U::Unknown;

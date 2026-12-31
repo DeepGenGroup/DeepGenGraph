@@ -1059,7 +1059,17 @@ static void insertConvertLayoutOps(LowerInfoMap &infoMap) {
           kernel ? kernel->getAttrOfType<IntegerAttr>("thread_num") : IntegerAttr{};
       auto fromType = getFullThreadTileType(conversion.input, conversion.from);
       auto toType = getFullThreadTileType(conversion.input, conversion.to);
-      if (threads && succeeded(fromType) && succeeded(toType) && *fromType == *toType &&
+      // Do not elide a layout handoff when a replicated short-M producer
+      // (fewer active warps) feeds a full-workgroup consumer: staging the
+      // small scalar/tile through shared memory lets inactive warps skip the
+      // entire replicated producer compute chain.
+      int64_t fromActiveWarps =
+          flat_size(conversion.from.get_block_layout()) * conversion.from.warpIdDivisor;
+      int64_t toActiveWarps =
+          flat_size(conversion.to.get_block_layout()) * conversion.to.warpIdDivisor;
+      bool crossesActiveWarpDomain = fromActiveWarps < toActiveWarps;
+      if (!crossesActiveWarpDomain && threads && succeeded(fromType) &&
+          succeeded(toType) && *fromType == *toType &&
           sameThreadTileCoordinates(
               effectiveThreadTileMap(conversion.from, block, *fromType,
                                      conversion.user->getContext()),
@@ -4569,6 +4579,10 @@ struct LayoutReadBackElement {
   // 从共享中转矩阵读取目标线程应持有的一个元素，返回更新后的 vector。
   Value emit(ArrayRef<Value> ivs, Value output) {
     auto indices = buildMappedAccessIndices(rewriter, loc, info, tid, ivs, ivs.size());
+    auto scratchTy = cast<MemRefType>(scratch.getType());
+    for (unsigned dim = 0; dim < scratchTy.getRank(); ++dim)
+      if (scratchTy.getDimSize(dim) == 1)
+        indices[dim] = createIndexConstant(rewriter, loc, 0);
     Value scalar = rewriter.create<affine::AffineLoadOp>(loc, scratch, indices);
     return scalar;
   }
@@ -4783,7 +4797,12 @@ public:
     // Compare the composed logical-coordinate maps, not descriptor fields or
     // vector shapes alone. This also covers computed tiles typed as shared
     // memrefs: their FromThreadTile bridge is still a register SSA value.
-    if (*fromTy == *toTy && sameThreadTileCoordinates(
+    int64_t fromActiveWarps =
+        flat_size(fromInfo.get_block_layout()) * fromInfo.warpIdDivisor;
+    int64_t toActiveWarps =
+        flat_size(toInfo.get_block_layout()) * toInfo.warpIdDivisor;
+    bool crossesActiveWarpDomain = fromActiveWarps < toActiveWarps;
+    if (!crossesActiveWarpDomain && *fromTy == *toTy && sameThreadTileCoordinates(
         effectiveThreadTileMap(fromInfo, blockTy, *fromTy, op.getContext()),
         effectiveThreadTileMap(toInfo, blockTy, *toTy, op.getContext()),
         *fromTy, op->getParentOfType<func::FuncOp>()

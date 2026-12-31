@@ -1403,14 +1403,23 @@ Value fullCopyCondition(CopyOp copy, OpBuilder &b) {
   if (!llvm::all_of(mask->getOperands(), uniform)) return {};
   auto shape = cast<RankedTensorType>(mask.getType()).getShape();
   for (unsigned axis = 0; axis < 2; ++axis) {
+    auto origin = bounds.value(axis ? mask.getColOrigin() : mask.getRowOrigin());
     auto limit = bounds.value(axis ? mask.getColLimit() : mask.getRowLimit());
     if (limit && limit->high < shape[axis]) return {}; // No complete tile possible.
+    if (origin && (origin->high < 0 ||
+                   (limit && origin->low > limit->high - shape[axis])))
+      return {}; // No complete tile possible.
   }
   for (unsigned i = 0; i < footprint->origins.size(); ++i) {
     // Also prove that materializing the composed origins cannot overflow.
-    if (!originBounds(footprint->origins[i], bounds) ||
-        (!footprint->rootType.isDynamicDim(i) &&
-         footprint->extents[i] > footprint->rootType.getDimSize(i))) return {};
+    auto ob = originBounds(footprint->origins[i], bounds);
+    if (!ob) return {};
+    if (!footprint->rootType.isDynamicDim(i)) {
+      int64_t dim = footprint->rootType.getDimSize(i);
+      if (footprint->extents[i] > dim || ob->high < 0 ||
+          ob->low > dim - footprint->extents[i])
+        return {};
+    }
     for (const auto &term : footprint->origins[i])
       if (!llvm::all_of(term.operands, uniform)) return {};
   }

@@ -1879,6 +1879,7 @@ int readDeepgenGraphIRAndConvertToWeftPipeline(int argc, char ** argv) {
 
   if (threadCompute && !cpsat.enabled()) {
     passes.addNestedPass<func::FuncOp>(weft::createThreadElideBackedgeBarrierPass());
+    passes.addNestedPass<func::FuncOp>(weft::createThreadGateInactiveWarpsPass());
   }
 
   // Storage planning and scheduling are complete. Expose wave setup before

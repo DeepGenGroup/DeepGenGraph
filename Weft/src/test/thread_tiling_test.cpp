@@ -140,6 +140,7 @@ int main(int argc, char **argv) {
   mlir::weft::registerLegacyThreadSchedulingPipelines();
   mlir::weft::registerFragmentSchedulingPipeline();
   mlir::registerPass([] { return mlir::weft::createThreadElideBackedgeBarrierPass(); });
+  mlir::registerPass([] { return mlir::weft::createThreadGateInactiveWarpsPass(); });
   mlir::registerPass([] { return mlir::weft::createThreadPrefetchPairedLDSPass(); });
   mlir::registerPass([] { return mlir::weft::createThreadScheduleSoftmaxFragmentsPass(); });
   mlir::registerPass([] { return mlir::weft::createIRDeepOptimizePass(); });
